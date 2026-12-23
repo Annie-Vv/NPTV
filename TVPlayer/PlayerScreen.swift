@@ -1,0 +1,741 @@
+import SwiftUI
+
+struct PlayerScreen: View {
+    @EnvironmentObject var store: Store
+    @ObservedObject var player: PlayerController
+    let channels: [Channel]
+    /// 返回手势进度（0 = 盖住整个屏幕，1 = 完全滑走）。频道列表页跟着轻微放大、变亮
+    @Binding var dragProgress: CGFloat
+    @Environment(\.dismiss) private var dismiss
+    @State private var showControls = true
+    @State private var showList = false
+    @State private var hideTask: Task<Void, Never>?
+    @State private var toast: String?
+    @State private var tab = 0            // 竖屏下方：0 节目单 1 频道
+    @State private var panel: Panel?      // 增强 / 线路 面板
+    // 滑动手势
+    @State private var dragZone: SwipeAction?
+    @State private var dragStartValue: CGFloat = 0
+    @State private var hud: (icon: String, value: CGFloat)?
+    @State private var isLand = Orientation.isLandscape
+    // 竖屏返回手势
+    @State private var dragX: CGFloat = 0
+    @State private var backDrag: Bool?    // nil 还没判断，true 是返回手势，false 不是
+
+    enum Panel { case enhance, lines }
+
+    /// 窗口真实安全区（整个页面忽略了安全区，GeometryReader 量出来是 0）
+    static var inset: UIEdgeInsets {
+        let w = Orientation.scene?.windows.first(where: { $0.isKeyWindow }) ?? Orientation.scene?.windows.first
+        return w?.safeAreaInsets ?? UIEdgeInsets(top: 47, left: 0, bottom: 34, right: 0)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let land = geo.size.width > geo.size.height
+            ZStack {
+                // 竖屏：状态栏和下方都用 App 背景，不留黑边；横屏：黑底全屏视频
+                Group {
+                    if land { Color.black } else { AppBackground() }
+                }
+                .ignoresSafeArea()
+                VStack(spacing: 0) {
+                    // 竖屏时视频放在状态栏 / 灵动岛下面，避免被遮住
+                    if !land { Color.clear.frame(height: Self.inset.top) }
+                    playerArea(land: land)
+                        .frame(width: geo.size.width, height: land ? geo.size.height : geo.size.width * 9 / 16)
+                        .clipped()
+                    if !land {
+                        infoPanel
+                            .padding(.bottom, Self.inset.bottom)
+                    }
+                }
+                if let p = panel { panelView(p, land: land).transition(.opacity) }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipShape(RoundedRectangle(cornerRadius: dragX > 0 ? 28 : 0, style: .continuous))
+            .shadow(color: .black.opacity(dragX > 0 ? 0.35 : 0), radius: 18, x: -4, y: 0)
+            .offset(x: land ? 0 : dragX)
+            .simultaneousGesture(backGesture(width: geo.size.width))
+        }
+        .ignoresSafeArea()
+        .statusBarHidden(isLand)
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                isLand = Orientation.isLandscape
+                if isLand { resetBack() }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            player.zapList = channels
+            scheduleHide()
+        }
+        // 总开关关掉：立即停止增强
+        .onChange(of: store.enhanceOn) { on in
+            if !on {
+                player.setEnhance(superRes: false, frameInterp: false)
+                if panel == .enhance { panel = nil }
+            }
+        }
+        // 增强状态变化（不支持 / 自动关闭 / 开始生效）弹提示
+        .onChange(of: player.enhanceStatus) { st in
+            if !st.isEmpty && st != L("画面增强准备中…") { flash(st) }
+        }
+        .onDisappear { Orientation.set(landscape: false); Orientation.unlock() }
+    }
+
+    // MARK: 竖屏返回：手指拖着整个播放页往右走，松手超过 35% 或甩得快就返回，否则弹回
+
+    private func backGesture(width: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
+            .onChanged { v in
+                guard !isLand, panel == nil else { return }
+                let dx = v.translation.width
+                let dy = v.translation.height
+                if backDrag == nil {
+                    let fromEdge = v.startLocation.x < 30
+                    if dx > 0 && (fromEdge || abs(dx) > abs(dy) * 1.6) {
+                        backDrag = true
+                    } else if abs(dy) > 8 || dx < -8 {
+                        backDrag = false
+                    }
+                }
+                guard backDrag == true else { return }
+                // 往左拖有阻尼，往右跟手
+                let x = dx >= 0 ? dx : -pow(-dx, 0.6)
+                dragX = x
+                dragProgress = min(max(x / max(width, 1), 0), 1)
+            }
+            .onEnded { v in
+                let was = backDrag
+                backDrag = nil
+                guard was == true, !isLand else { return }
+                let predicted = v.predictedEndTranslation.width
+                if dragX > width * 0.35 || (predicted > width * 0.6 && dragX > 24) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.92)) {
+                        dragX = width
+                        dragProgress = 1
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) { dismiss() }
+                    }
+                } else {
+                    resetBack()
+                }
+            }
+    }
+
+    private func resetBack() {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
+            dragX = 0
+            dragProgress = 0
+        }
+    }
+
+    // MARK: 视频区域（竖屏在上方 16:9，横屏铺满整个屏幕）
+
+    private func playerArea(land: Bool) -> some View {
+        GeometryReader { g in
+            ZStack {
+                VideoSurface(controller: player, mode: land ? store.fitMode : .fill)
+                    .allowsHitTesting(false)
+
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if showList { withAnimation { showList = false } }
+                        else { withAnimation { showControls.toggle() }; if showControls { scheduleHide() } }
+                    }
+                    .gesture(swipe(size: g.size, land: land))
+
+                if player.isBuffering {
+                    VStack(spacing: 10) {
+                        ProgressView().scaleEffect(1.3).tint(.white)
+                        Text(player.status).font(.footnote).foregroundColor(.white.opacity(0.8))
+                    }.allowsHitTesting(false)
+                } else if !player.isPlaying && !player.status.isEmpty {
+                    Text(player.status).foregroundColor(.white.opacity(0.85)).padding().allowsHitTesting(false)
+                }
+
+                if showControls { (land ? AnyView(landControls) : AnyView(portraitControls)).transition(.opacity) }
+                if land && showList { channelPanel.transition(.move(edge: .trailing)) }
+                if let h = hud { hudView(h.icon, h.value) }
+                if let t = toast {
+                    Text(t).font(.headline).padding(.horizontal, 18).padding(.vertical, 10)
+                        .liquidGlass(shape: .capsule, opacity: 0.5).allowsHitTesting(false)
+                        .transition(.scale(scale: 0.9).combined(with: .opacity))
+                }
+            }
+            // 左 / 中 / 右手势区域按物理位置算，阿拉伯语界面也不翻转
+            .environment(\.layoutDirection, .leftToRight)
+        }
+    }
+
+    // MARK: 滑动：左 / 中 / 右三块各管一个功能（只认竖着滑；横着滑是返回 / 打开频道列表）
+
+    private func swipe(size: CGSize, land: Bool) -> some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { v in
+                if backDrag == true { return }
+                if dragZone == nil {
+                    guard abs(v.translation.height) > abs(v.translation.width) else { return }
+                    let x = v.startLocation.x / max(size.width, 1)
+                    let z = x < 1.0 / 3 ? store.leftAction : (x > 2.0 / 3 ? store.rightAction : store.midAction)
+                    dragZone = z
+                    switch z {
+                    case .brightness: dragStartValue = UIScreen.main.brightness
+                    case .volume: dragStartValue = CGFloat(SystemVolume.value)
+                    default: break
+                    }
+                }
+                let delta = -v.translation.height / max(size.height * 0.8, 1)
+                switch dragZone ?? .off {
+                case .brightness:
+                    let b = min(max(dragStartValue + delta, 0), 1)
+                    UIScreen.main.brightness = b
+                    hud = ("sun.max.fill", b)
+                case .volume:
+                    let vol = min(max(dragStartValue + delta, 0), 1)
+                    SystemVolume.set(Float(vol))
+                    hud = ("speaker.wave.2.fill", vol)
+                default: break
+                }
+            }
+            .onEnded { v in
+                let zone = dragZone
+                dragZone = nil
+                if hud != nil { withAnimation(.easeOut(duration: 0.3)) { hud = nil } }
+                if zone == .zap, abs(v.translation.height) > 50 {
+                    var d = v.translation.height < 0 ? 1 : -1      // 上滑下一台
+                    if store.reverseZap { d = -d }
+                    zap(d)
+                } else if zone == nil, land, v.translation.width < -60, abs(v.translation.width) > abs(v.translation.height) {
+                    withAnimation { showList = true }   // 横屏左滑：打开频道列表
+                }
+            }
+    }
+
+    private func hudView(_ icon: String, _ value: CGFloat) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: icon).font(.title3)
+            ProgressView(value: Double(value)).tint(.white).frame(width: 120)
+            Text("\(Int(value * 100))").font(.footnote.monospacedDigit()).frame(width: 30)
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .liquidGlass(shape: .capsule, opacity: 0.5)
+        .allowsHitTesting(false)
+    }
+
+    // MARK: 横屏控制栏
+
+    private var landControls: some View {
+        VStack {
+            HStack(alignment: .top) {
+                Button { exitFull() } label: {
+                    Image(systemName: "chevron.left").font(.title3.weight(.semibold)).padding(10)
+                }
+                titleBlock
+                Spacer()
+                VStack(alignment: .trailing, spacing: 3) {
+                    statusLine(font: .caption)
+                    if store.enhanceOn && !player.enhanceStatus.isEmpty { enhanceBadge }
+                }
+                .padding(.top, 4)
+            }
+            .padding(.horizontal, 40).padding(.top, 16)
+            .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
+            Spacer()
+            HStack(spacing: 26) {
+                ctl("chevron.up", L("上一台")) { zap(-1) }
+                ctl(player.isPlaying ? "pause.fill" : "play.fill", player.isPlaying ? L("暂停") : L("播放")) { player.togglePause() }
+                ctl("chevron.down", L("下一台")) { zap(1) }
+                if (player.channel?.urls.count ?? 0) > 0 {
+                    ctl("point.3.connected.trianglepath.dotted", L("线路")) { openPanel(.lines) }
+                }
+                ctl(store.fitMode.icon, store.fitMode.title) {
+                    store.fitMode = store.fitMode.next
+                    flash(L("画面：") + store.fitMode.title)
+                }
+                if store.enhanceOn {
+                    ctl(enhanceIcon, L("增强"), tint: enhanceOnNow ? Color(red: 1, green: 0.85, blue: 0.4) : nil) { openPanel(.enhance) }
+                }
+                if let c = player.channel {
+                    ctl(store.isFav(c) ? "star.fill" : "star", L("收藏")) { store.toggleFav(c) }
+                }
+                ctl("list.bullet", L("频道")) { withAnimation { showList = true } }
+                ctl("rectangle.portrait", L("竖屏")) { Orientation.set(landscape: false) }
+            }
+            .padding(.horizontal, 26).padding(.vertical, 10)
+            .liquidGlass(shape: .capsule, opacity: 0.45)
+            .padding(.bottom, 18)
+            .frame(maxWidth: .infinity)
+        }
+        .foregroundColor(.white)
+    }
+
+    // MARK: 竖屏：视频上的小控制条
+
+    private var portraitControls: some View {
+        VStack {
+            HStack {
+                Button { dismiss() } label: {
+                    Image(systemName: "chevron.down").font(.title3.weight(.semibold)).padding(8)
+                }
+                Text(player.channel?.name ?? "").font(.subheadline.weight(.semibold))
+                Spacer()
+                VStack(alignment: .trailing, spacing: 2) {
+                    statusLine(font: .caption2)
+                    if store.enhanceOn && !player.enhanceStatus.isEmpty { enhanceBadge }
+                }
+            }
+            .padding(.horizontal, 8)
+            .background(LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
+            Spacer()
+            HStack(spacing: 18) {
+                Button { player.togglePause(); scheduleHide() } label: {
+                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.body.weight(.semibold))
+                        .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                }
+                Spacer()
+                Button { Orientation.set(landscape: true); scheduleHide() } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right").font(.body.weight(.semibold))
+                        .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                }
+            }
+            .padding(.horizontal, 12).padding(.bottom, 10)
+        }
+        .foregroundColor(.white)
+    }
+
+    /// 状态（线路 · 分辨率）+ 当前线路延迟
+    private func statusLine(font: Font) -> some View {
+        HStack(spacing: 6) {
+            Text(player.status).font(font.monospacedDigit()).opacity(0.85).lineLimit(1)
+            if let u = player.currentURL { LatencyBadge(url: u, compact: true) }
+        }
+    }
+
+    private var titleBlock: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(player.channel?.name ?? "").font(.headline)
+            if let c = player.channel {
+                let nn = store.nowNext(c)
+                if let n = nn.now { Text(L("正在播放：") + n.title).font(.caption) }
+                if let x = nn.next { Text("\(time(x.start)) \(x.title)").font(.caption).opacity(0.7) }
+            }
+        }
+    }
+
+    // MARK: 竖屏下方：频道信息 + 按钮 + 节目单 / 频道列表
+
+    private var infoPanel: some View {
+        VStack(spacing: 0) {
+            if let c = player.channel {
+                HStack(spacing: 12) {
+                    Logo(url: c.logo, name: c.name).frame(width: 56, height: 36)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(c.name).font(.headline)
+                            if let u = player.currentURL { LatencyBadge(url: u, compact: true) }
+                        }
+                        if let n = store.nowNext(c).now {
+                            Text(n.title).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
+                            HStack(spacing: 6) {
+                                ProgressView(value: progress(n)).tint(.red)
+                                Text("\(time(n.start))–\(time(n.stop))").font(.caption2.monospacedDigit()).foregroundColor(.secondary)
+                            }
+                        } else {
+                            Text(player.status).font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal).padding(.top, 12)
+
+                HStack {
+                    pctl("chevron.up", L("上一台")) { zap(-1) }
+                    pctl("chevron.down", L("下一台")) { zap(1) }
+                    pctl("point.3.connected.trianglepath.dotted", L("线路")) { openPanel(.lines) }
+                    pctl(store.isFav(c) ? "star.fill" : "star", L("收藏")) { store.toggleFav(c) }
+                    if store.enhanceOn {
+                        pctl(enhanceIcon, L("增强"), tint: enhanceOnNow ? Color(red: 1, green: 0.85, blue: 0.4) : nil) { openPanel(.enhance) }
+                    }
+                    pctl("arrow.up.left.and.arrow.down.right", L("全屏")) { Orientation.set(landscape: true) }
+                }
+                .padding(.vertical, 12)
+            }
+
+            Picker("", selection: $tab) {
+                Text(L("节目单")).tag(0)
+                Text(L("频道")).tag(1)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.bottom, 8)
+
+            if tab == 0 { schedule } else { portraitChannels }
+        }
+    }
+
+    private var schedule: some View {
+        let list = player.channel.map { store.upcoming($0) } ?? []
+        return Group {
+            if list.isEmpty {
+                VStack { Spacer(); Text(L("这个频道暂时没有节目单")).foregroundColor(.secondary); Spacer() }
+            } else {
+                List(Array(list.prefix(40).enumerated()), id: \.offset) { item in
+                    let i = item.offset
+                    let p = item.element
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        Text(time(p.start)).font(.subheadline.monospacedDigit())
+                            .foregroundColor(i == 0 ? .red : .secondary)
+                        Text(p.title).font(.subheadline.weight(i == 0 ? .semibold : .regular)).lineLimit(2)
+                        Spacer()
+                        if i == 0 { Text(L("直播中")).font(.caption2.weight(.semibold)).foregroundColor(.red) }
+                    }
+                    .listRowBackground(Color.clear)
+                }
+                .listStyle(.plain).modifier(ClearList())
+            }
+        }
+    }
+
+    private var portraitChannels: some View {
+        ScrollViewReader { proxy in
+            List(channels) { c in
+                HStack(spacing: 10) {
+                    Logo(url: c.logo, name: c.name).frame(width: 48, height: 30)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(c.name).foregroundColor(c.name == player.channel?.name ? .red : .primary)
+                        if let n = store.nowNext(c).now { Text(n.title).font(.caption).foregroundColor(.secondary).lineLimit(1) }
+                    }
+                    Spacer()
+                }
+                .id(c.name)
+                .listRowBackground(Color.clear)
+                .contentShape(Rectangle())
+                .onTapGesture { player.play(c); flash(c.name) }
+            }
+            .listStyle(.plain).modifier(ClearList())
+            .onAppear { if let n = player.channel?.name { proxy.scrollTo(n, anchor: .center) } }
+        }
+    }
+
+    private func pctl(_ icon: String, _ label: String, tint: Color? = nil, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon).font(.body.weight(.semibold))
+                    .frame(width: 46, height: 46)
+                    .liquidGlass(shape: .circle, opacity: 0.5)
+                Text(label).font(.caption2).foregroundColor(.white.opacity(0.8)).lineLimit(1).minimumScaleFactor(0.7)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(PressStyle())
+        .foregroundColor(tint ?? .white)
+    }
+
+    private func ctl(_ icon: String, _ label: String, tint: Color? = nil, _ action: @escaping () -> Void) -> some View {
+        Button { action(); scheduleHide() } label: {
+            VStack(spacing: 4) {
+                Image(systemName: icon).font(.title3)
+                Text(label).font(.caption2).lineLimit(1)
+            }
+            .foregroundColor(tint ?? .white)
+        }
+        .buttonStyle(PressStyle())
+    }
+
+    // MARK: 画面增强 / 线路面板（自己画的面板，不用系统菜单：播放时不会闪）
+
+    private var enhanceOnNow: Bool { player.wantSR || player.wantFI }
+    private var enhanceIcon: String { enhanceOnNow ? "wand.and.stars.inverse" : "wand.and.stars" }
+
+    private var enhanceBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "wand.and.stars").font(.caption2)
+            Text(player.enhanceStatus).font(.caption2.weight(.semibold)).lineLimit(1)
+        }
+        .foregroundColor(player.enhanceActive ? Color(red: 1, green: 0.85, blue: 0.4) : .white.opacity(0.75))
+        .padding(.horizontal, 8).padding(.vertical, 3)
+        .background(Capsule().fill(Color.black.opacity(0.45)))
+    }
+
+    private func openPanel(_ p: Panel) {
+        hideTask?.cancel()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { panel = p }
+    }
+
+    private func closePanel() {
+        withAnimation(.easeOut(duration: 0.2)) { panel = nil }
+        scheduleHide()
+    }
+
+    @ViewBuilder private func panelView(_ p: Panel, land: Bool) -> some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { closePanel() }
+            Group {
+                switch p {
+                case .enhance:
+                    EnhancePanel(sr: player.wantSR, fi: player.wantFI, status: player.enhanceStatus,
+                                 onSR: {
+                                     let v = !player.wantSR
+                                     player.setEnhance(superRes: v, frameInterp: player.wantFI)
+                                     flash(L("画质增强：") + (v ? L("开") : L("关")))
+                                 },
+                                 onFI: {
+                                     let v = !player.wantFI
+                                     player.setEnhance(superRes: player.wantSR, frameInterp: v)
+                                     flash(L("帧率增强：") + (v ? L("开") : L("关")))
+                                 },
+                                 onOff: {
+                                     player.setEnhance(superRes: false, frameInterp: false)
+                                     flash(L("画面增强：") + L("关"))
+                                 },
+                                 onClose: { closePanel() })
+                case .lines:
+                    if let c = player.channel {
+                        LinesPanel(channel: c, current: player.lineIndex,
+                                   onPick: { i in
+                                       player.play(c, line: i)
+                                       flash(player.lineLabel)
+                                       closePanel()
+                                   },
+                                   onClose: { closePanel() })
+                    }
+                }
+            }
+            .frame(maxWidth: land ? 420 : 360)
+            .padding(.horizontal, 20)
+            .transition(.scale(scale: 0.92).combined(with: .opacity))
+        }
+        .environment(\.layoutDirection, L10n.isRTL ? .rightToLeft : .leftToRight)
+    }
+
+    // MARK: 横屏右侧频道面板
+
+    private var channelPanel: some View {
+        HStack {
+            Spacer()
+            ScrollViewReader { proxy in
+                List(channels) { c in
+                    HStack {
+                        Logo(url: c.logo, name: c.name).frame(width: 48, height: 30)
+                        VStack(alignment: .leading) {
+                            Text(c.name).foregroundColor(c.name == player.channel?.name ? .red : .primary)
+                            if let n = store.nowNext(c).now { Text(n.title).font(.caption2).foregroundColor(.secondary).lineLimit(1) }
+                        }
+                    }
+                    .id(c.name)
+                    .listRowBackground(Color.clear)
+                    .contentShape(Rectangle())
+                    .onTapGesture { player.play(c); withAnimation { showList = false } }
+                }
+                .listStyle(.plain).modifier(ClearList())
+                .onAppear { if let n = player.channel?.name { proxy.scrollTo(n, anchor: .center) } }
+            }
+            .frame(width: 300)
+            .padding(.vertical, 12)
+            .liquidGlass(shape: .roundedRect(cornerRadius: 24), opacity: 0.55)
+            .padding(.trailing, 12).padding(.vertical, 12)
+        }
+    }
+
+    // MARK: 工具
+
+    private func exitFull() { Orientation.set(landscape: false) }
+
+    private func zap(_ d: Int) {
+        if let c = player.zap(d) { flash(c.name) }
+    }
+
+    private func flash(_ s: String) {
+        withAnimation { toast = s }
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await MainActor.run { withAnimation { if toast == s { toast = nil } } }
+        }
+    }
+
+    private func scheduleHide() {
+        hideTask?.cancel()
+        hideTask = Task {
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            if !Task.isCancelled { await MainActor.run { if panel == nil { withAnimation { showControls = false } } } }
+        }
+    }
+
+    private func progress(_ p: Programme) -> Double {
+        let total = p.stop.timeIntervalSince(p.start)
+        return total > 0 ? min(max(Date().timeIntervalSince(p.start) / total, 0), 1) : 0
+    }
+
+    private func time(_ d: Date) -> String { Fmt.hm.string(from: d) }
+}
+
+/// 画面增强面板：只依赖传进来的几个值，播放中的状态刷新不会让它闪
+struct EnhancePanel: View {
+    let sr: Bool
+    let fi: Bool
+    let status: String
+    let onSR: () -> Void
+    let onFI: () -> Void
+    let onOff: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Label(L("画面增强"), systemImage: "wand.and.stars").font(.headline)
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.footnote.weight(.bold)).padding(8)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
+                }
+            }
+            .padding(.bottom, 6)
+            row(L("画质增强（超分）"), L("低分辨率画面放大到更高分辨率"), on: sr, action: onSR)
+            Divider().background(Color.white.opacity(0.15))
+            row(L("帧率增强（补帧）"), L("25 / 30 帧补到 50 / 60 帧"), on: fi, action: onFI)
+            if !status.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle").font(.caption)
+                    Text(status).font(.caption).lineLimit(2)
+                }
+                .foregroundColor(.white.opacity(0.7))
+                .padding(.top, 8)
+            }
+            if sr || fi {
+                Button(action: onOff) {
+                    Text(L("全部关闭")).font(.subheadline.weight(.semibold)).foregroundColor(.red)
+                        .frame(maxWidth: .infinity).padding(.vertical, 10)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
+                }
+                .padding(.top, 10)
+            }
+        }
+        .foregroundColor(.white)
+        .padding(18)
+        .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
+    }
+
+    private func row(_ title: String, _ sub: String, on: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundColor(on ? Color(red: 1, green: 0.85, blue: 0.4) : .white.opacity(0.8))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.body.weight(.medium))
+                    Text(sub).font(.caption).foregroundColor(.white.opacity(0.6))
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 8)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressStyle())
+    }
+}
+
+/// 线路面板：每条线路的延迟，点一下切换
+struct LinesPanel: View {
+    let channel: Channel
+    let current: Int
+    let onPick: (Int) -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L("选择线路")).font(.headline)
+                Spacer()
+                Button {
+                    for u in channel.urls { Latency.shared.request(u, force: true) }
+                } label: {
+                    Label(L("测速"), systemImage: "speedometer").font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                }
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.footnote.weight(.bold)).padding(8)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
+                }
+            }
+            ScrollView {
+                VStack(spacing: 6) {
+                    ForEach(Array(channel.urls.enumerated()), id: \.offset) { item in
+                        Button { onPick(item.offset) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: item.offset == current ? "checkmark.circle.fill" : "circle")
+                                    .foregroundColor(item.offset == current ? .red : .white.opacity(0.6))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(LF("线路 %@", "\(item.offset + 1)")).font(.subheadline.weight(.semibold))
+                                    Text(host(item.element)).font(.caption2).foregroundColor(.white.opacity(0.55)).lineLimit(1)
+                                }
+                                Spacer(minLength: 6)
+                                LatencyBadge(url: item.element)
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.white.opacity(item.offset == current ? 0.14 : 0.06)))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressStyle())
+                    }
+                }
+            }
+            .frame(maxHeight: 320)
+            Text(L("延迟是手机连到线路服务器的响应时间，越小起播越快。")).font(.caption2).foregroundColor(.white.opacity(0.55))
+        }
+        .foregroundColor(.white)
+        .padding(18)
+        .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
+    }
+
+    private func host(_ u: String) -> String {
+        guard let url = URL(string: u), let h = url.host else { return "" }
+        if let p = url.port { return "\(h):\(p)" }
+        return h
+    }
+}
+
+/// 让列表背景透明，露出下面的玻璃 / 背景
+struct ClearList: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.scrollContentBackground(.hidden).listRowBackground(Color.clear)
+        } else {
+            content.onAppear { UITableView.appearance().backgroundColor = .clear }
+        }
+    }
+}
+
+/// 播放页盖在频道列表上面时背景透明：返回手势拖动时能看到下面的频道列表
+struct ClearCover: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content.presentationBackground(.clear)
+        } else {
+            content.background(ClearCoverBackground())
+        }
+    }
+}
+
+struct ClearCoverBackground: UIViewRepresentable {
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        DispatchQueue.main.async {
+            v.superview?.superview?.backgroundColor = .clear
+        }
+        return v
+    }
+    func updateUIView(_ uiView: UIView, context: Context) {}
+}

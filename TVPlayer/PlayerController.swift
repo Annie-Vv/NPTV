@@ -1,0 +1,629 @@
+import Foundation
+import UIKit
+import SwiftUI
+import AVFoundation
+import MediaPlayer
+import MobileVLCKit
+
+/// 播放引擎：VLC 内核，HLS / HTTP-TS（udpxy）/ HEVC 4K 都能播。
+/// 线路出错或卡住超过 10 秒自动切下一条线路。
+/// 所有 @Published 只在值真的变化时才赋值：播放中每秒好几次的时间回调不会让界面（菜单、面板）反复重绘闪烁。
+@MainActor
+final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
+    @Published private(set) var channel: Channel?
+    @Published private(set) var lineIndex = 0
+    @Published private(set) var status = ""
+    @Published private(set) var isPlaying = false
+    @Published private(set) var isBuffering = false
+    @Published private(set) var videoSize: CGSize = .zero
+
+    // 画面增强：用户在播放页打开的开关
+    @Published private(set) var wantSR = false
+    @Published private(set) var wantFI = false
+    /// 增强实际状态，例如“超分 576p→1152p”“补帧 25→50fps”“当前频道不支持”
+    @Published private(set) var enhanceStatus = ""
+    /// 增强是否真的在跑
+    @Published private(set) var enhanceActive = false
+
+    /// 换台用的频道列表（播放页设置；锁屏 / 耳机 / 控制中心的上一首、下一首也用它）
+    var zapList: [Channel] = []
+
+    /// 视频容器：里面放 VLC 的画面和增强后的画面，两者二选一显示
+    let videoView = UIView()
+    private let vlcView = UIView()
+    private let enhancedView = EnhancedVideoView(frame: .zero)
+    private var player = VLCMediaPlayer()
+    private var lastProgress = Date()
+    private var startedAt = Date()
+    private var watchdog: Timer?
+    private var triedLines = Set<Int>()
+    private var lastSnap = Date.distantPast
+    weak var store: Store?
+
+    // 增强管线
+    private var tapMode = false
+    private var tap: VLCFrameTap?
+    private var engine: AnyObject?          // EnhanceEngine（iOS 26）
+    private var retired: [AnyObject] = []   // 旧的回调对象多留一会儿，防止 VLC 线程还在用
+    private var unsupportedHere = false     // 这个频道已判定不支持，换台前不再尝试
+    private var thermalObserver: NSObjectProtocol?
+
+    // 暂停 / 后台
+    private var userPaused = false          // 用户手动暂停：看门狗不换线
+    private var inBackground = false        // 在后台：不做画面增强（不占 GPU）
+    private var resumeOnForeground = false  // 关闭后台播放时，回前台继续播
+    private var remoteReady = false
+    private var lastNowPlaying = ""
+
+    override init() {
+        super.init()
+        videoView.backgroundColor = .black
+        videoView.isUserInteractionEnabled = false
+        for v in [vlcView, enhancedView] as [UIView] {
+            v.frame = videoView.bounds
+            v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            v.isUserInteractionEnabled = false
+            videoView.addSubview(v)
+        }
+        vlcView.backgroundColor = .black
+        enhancedView.isHidden = true
+        player.drawable = vlcView
+        player.delegate = self
+        activateAudio()
+        thermalObserver = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
+                                                                 object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.checkThermal() }
+        }
+    }
+
+    // MARK: 只在变化时发布
+
+    private func setStatus(_ s: String) { if status != s { status = s } }
+    private func setPlaying(_ v: Bool) { if isPlaying != v { isPlaying = v } }
+    private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
+    private func setVideoSize(_ v: CGSize) { if videoSize != v { videoSize = v } }
+    private func setLine(_ i: Int) { if lineIndex != i { lineIndex = i } }
+    private func setEnhanceStatus(_ s: String) { if enhanceStatus != s { enhanceStatus = s } }
+    private func setEnhanceActive(_ v: Bool) { if enhanceActive != v { enhanceActive = v } }
+    private func setWant(_ sr: Bool, _ fi: Bool) {
+        if wantSR != sr { wantSR = sr }
+        if wantFI != fi { wantFI = fi }
+    }
+
+    /// 后台播放需要 .playback 音频会话（Info.plist 里已声明 audio 后台模式）
+    private func activateAudio() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .moviePlayback)
+        try? s.setActive(true)
+    }
+
+    // MARK: 画面增强
+
+    /// 播放页菜单：打开 / 关闭画质增强、帧率增强
+    func setEnhance(superRes: Bool, frameInterp: Bool) {
+        let enabled = store?.enhanceOn ?? false
+        setWant(enabled && superRes, enabled && frameInterp)
+        unsupportedHere = false
+        if !wantSR && !wantFI { setEnhanceStatus("") }
+        applyEnhance()
+    }
+
+    private var shouldTap: Bool {
+        guard !inBackground, store?.enhanceOn == true, wantSR || wantFI, !unsupportedHere else { return false }
+        guard #available(iOS 26.0, *) else { return false }
+        return (wantSR && Enhance.superResDevice) || (wantFI && Enhance.frameInterpDevice)
+    }
+
+    /// 根据开关决定要不要切换渲染方式（切换会重连当前线路，约 1 秒）
+    private func applyEnhance() {
+        if wantSR || wantFI {
+            if !Enhance.tapAvailable || !(Enhance.superResDevice || Enhance.frameInterpDevice) {
+                setEnhanceStatus(L("当前设备不支持（需要 iOS 26）"))
+                setWant(false, false)
+            } else if videoSize.height > 1080 {
+                setEnhanceStatus(L("当前频道不支持（4K）"))
+                unsupportedHere = true
+            } else if wantSR && !wantFI && videoSize.height >= 1080 {
+                setEnhanceStatus(L("已是 1080p，不需要超分"))
+                unsupportedHere = true
+            }
+        }
+        if shouldTap == tapMode {
+            if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.want(superRes: wantSR, frameInterp: wantFI) }
+            return
+        }
+        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil {
+            start(c.urls[lineIndex])
+        } else {
+            rebuildPlayer(tap: shouldTap)
+        }
+    }
+
+    /// 重建 VLC 播放器：普通渲染 或 帧回调模式
+    private func rebuildPlayer(tap useTap: Bool) {
+        player.stop()
+        player.delegate = nil
+        if let t = tap { t.onFrame = nil; retired.append(t) }
+        if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.stop(); e.renderer.clear() }
+        if let e = engine { retired.append(e) }
+        if retired.count > 8 { retired.removeFirst(retired.count - 8) }
+        tap = nil; engine = nil
+        setEnhanceActive(false)
+
+        player = VLCMediaPlayer()
+        player.delegate = self
+        tapMode = false
+        if useTap, #available(iOS 26.0, *) {
+            let t = VLCFrameTap()
+            let renderer = FrameRenderer(renderer: enhancedView.displayLayer.sampleBufferRenderer)
+            let e = EnhanceEngine(renderer: renderer)
+            e.want(superRes: wantSR, frameInterp: wantFI)
+            e.onMode = { [weak self] mode, w, h, fps in
+                Task { @MainActor in self?.modeChanged(mode, w: w, h: h, fps: fps) }
+            }
+            e.onDegrade = { [weak self] msg in
+                Task { @MainActor in self?.degrade(msg) }
+            }
+            t.onFrame = { [weak t, weak e] pb in
+                guard let t = t, let e = e else { return }
+                e.submit(pb, fps: t.fps)
+            }
+            if t.attach(to: player) {
+                tap = t; engine = e; tapMode = true
+                setEnhanceStatus(L("画面增强准备中…"))
+            } else {
+                setEnhanceStatus(L("当前设备不支持"))
+                setWant(false, false)
+            }
+        }
+        if !tapMode { player.drawable = vlcView }
+        vlcView.isHidden = tapMode
+        enhancedView.isHidden = !tapMode
+    }
+
+    @available(iOS 26.0, *)
+    private func modeChanged(_ mode: EnhanceEngine.Mode, w: Int, h: Int, fps: Double) {
+        guard tapMode else { return }
+        if let c = channel {
+            let info = VideoInfo(channel: c.name, width: w, height: h, fps: fps)
+            if store?.nowVideo != info { store?.nowVideo = info }
+        }
+        let f = fps > 0 ? Enhance.fpsText(fps) : "?"
+        let f2 = fps > 0 ? String(Int((fps * 2).rounded())) : "?"
+        var audioDelay = 0
+        var text = ""
+        switch mode {
+        case .off:
+            setEnhanceActive(false)
+            setEnhanceStatus(h > 1080 ? L("当前频道不支持（4K）") : LF("当前频道不支持（%@）", "\(h)p · \(f)fps"))
+            unsupportedHere = true
+            // 不支持就切回普通渲染，省电
+            if let c = channel, c.urls.indices.contains(lineIndex) { start(c.urls[lineIndex]) }
+            return
+        case .superRes(let s):
+            text = LF("超分 %@→%@", "\(h)p", "\(Int((Float(h) * s).rounded()))p")
+            if wantFI { text += " · " + L("补帧不支持") }
+        case .interp:
+            text = LF("补帧 %@→%@", f, f2 + "fps")
+            if wantSR { text += " · " + (h >= 1080 ? L("已是 1080p") : L("超分不支持")) }
+            audioDelay = Int((0.5 / max(fps, 1) + 0.012) * 1_000_000)
+        case .interpAndScale2x:
+            text = LF("超分 %@→%@", "\(h)p", "\(h * 2)p") + " · " + LF("补帧 %@→%@", f, f2 + "fps")
+            audioDelay = Int((0.5 / max(fps, 1) + 0.015) * 1_000_000)
+        }
+        setEnhanceActive(true)
+        setEnhanceStatus(text)
+        // 补帧让画面晚了约半帧 + 处理时间，声音同步往后挪
+        player.currentAudioPlaybackDelay = audioDelay
+    }
+
+    private func degrade(_ msg: String) {
+        setWant(false, false)
+        setEnhanceStatus(L(msg))
+        applyEnhance()
+    }
+
+    private func checkThermal() {
+        guard tapMode else { return }
+        let t = ProcessInfo.processInfo.thermalState
+        if t == .serious || t == .critical { degrade("手机温度较高，已关闭画面增强") }
+    }
+
+    // MARK: 播放
+
+    func play(_ c: Channel, line: Int? = nil) {
+        let isNewChannel = channel?.name != c.name
+        if channel != c { channel = c }
+        userPaused = false
+        resumeOnForeground = false
+        if isNewChannel {
+            triedLines = []
+            unsupportedHere = false
+            // 功能保持关闭：换台后增强回到关闭
+            if !(store?.enhanceKeep ?? false) || !(store?.enhanceOn ?? false) {
+                setWant(false, false)
+            }
+            setEnhanceStatus("")
+        }
+        let pref = store?.preferredLine[c.name] ?? 0
+        let idx = min(max(line ?? (isNewChannel ? pref : lineIndex), 0), max(c.urls.count - 1, 0))
+        setLine(idx)
+        triedLines.insert(idx)
+        if isNewChannel { lastSnap = Date().addingTimeInterval(-25) }
+        guard c.urls.indices.contains(idx) else { return }
+        start(c.urls[idx])
+        store?.markRecent(c)
+    }
+
+    private func start(_ s: String) {
+        let useTap = shouldTap
+        if useTap || tapMode { rebuildPlayer(tap: useTap) } else { player.stop() }
+        guard let url = URL(string: s) else { nextLine(reason: L("地址无效")); return }
+        activateAudio()
+        setupRemote()
+        let m = VLCMedia(url: url)
+        // 网络缓冲 1.5 秒：起播快，同时能扛住小抖动
+        m.addOptions([
+            "network-caching": 1500,
+            "live-caching": 1500,
+            "clock-jitter": 0,
+            "clock-synchro": 0,
+            "http-reconnect": true,
+        ])
+        player.media = m
+        setStatus(lineLabel + " " + L("连接中…"))
+        setPlaying(false)
+        setBuffering(true)
+        setVideoSize(.zero)
+        startedAt = Date()
+        lastProgress = Date()
+        player.play()
+        startWatchdog()
+    }
+
+    var lineLabel: String {
+        guard let c = channel else { return "" }
+        return c.urls.count > 1 ? LF("线路 %@", "\(lineIndex + 1)/\(c.urls.count)") : LF("线路 %@", "1")
+    }
+
+    /// 当前线路地址（测延迟用）
+    var currentURL: String? {
+        guard let c = channel, c.urls.indices.contains(lineIndex) else { return nil }
+        return c.urls[lineIndex]
+    }
+
+    func switchLine() {
+        guard let c = channel, c.urls.count > 1 else { return }
+        play(c, line: (lineIndex + 1) % c.urls.count)
+    }
+
+    /// 换台：d = +1 下一台，-1 上一台。返回换到的频道
+    @discardableResult
+    func zap(_ d: Int) -> Channel? {
+        let list = zapList.isEmpty ? (store?.channels ?? []) : zapList
+        guard !list.isEmpty else { return nil }
+        let i = list.firstIndex { $0.name == channel?.name } ?? 0
+        let c = list[(i + d + list.count * 2) % list.count]
+        play(c)
+        return c
+    }
+
+    private func nextLine(reason: String) {
+        guard let c = channel else { return }
+        if triedLines.count >= c.urls.count {
+            setStatus(LF("所有线路都无法播放（%@）", reason))
+            setBuffering(false)
+            watchdog?.invalidate()
+            return
+        }
+        var n = (lineIndex + 1) % c.urls.count
+        while triedLines.contains(n) { n = (n + 1) % c.urls.count }
+        setStatus(LF("%@，切换到线路 %@", reason, "\(n + 1)"))
+        play(c, line: n)
+    }
+
+    func stop() {
+        watchdog?.invalidate()
+        player.stop()
+        setPlaying(false)
+        setBuffering(false)
+        userPaused = false
+        resumeOnForeground = false
+        LiveNow.end()
+        clearNowPlaying()
+        // 功能保持关闭：退出播放后增强回到关闭
+        if !(store?.enhanceKeep ?? false) {
+            setWant(false, false)
+        }
+        setEnhanceStatus("")
+        if tapMode { rebuildPlayer(tap: false) }
+        channel = nil
+    }
+
+    func togglePause() {
+        if player.isPlaying {
+            player.pause()
+            userPaused = true
+            setPlaying(false)
+        } else {
+            resume()
+        }
+        pushLive()
+    }
+
+    private func resume() {
+        guard player.media != nil else { return }
+        userPaused = false
+        lastProgress = Date()
+        startedAt = Date()
+        activateAudio()
+        player.play()
+    }
+
+    // MARK: 后台播放
+
+    /// App 进入后台
+    func enterBackground() {
+        guard channel != nil, !inBackground else { return }
+        inBackground = true
+        let allow = store?.backgroundPlay ?? true
+        if !allow {
+            if player.isPlaying {
+                player.pause()
+                userPaused = true
+                setPlaying(false)
+                resumeOnForeground = true
+            }
+            pushLive()
+            return
+        }
+        // 继续播声音；画面增强先停掉（后台不能用 GPU），回到前台再恢复
+        if tapMode, let c = channel, c.urls.indices.contains(lineIndex) {
+            start(c.urls[lineIndex])
+        }
+    }
+
+    /// App 回到前台
+    func enterForeground() {
+        guard inBackground else { return }
+        inBackground = false
+        guard channel != nil else { return }
+        if resumeOnForeground {
+            resumeOnForeground = false
+            resume()
+        }
+        if shouldTap != tapMode { applyEnhance() }
+    }
+
+    // MARK: 锁屏 / 控制中心 / 耳机
+
+    private enum Remote { case play, pause, toggle, next, previous }
+
+    private func remote(_ r: Remote) -> MPRemoteCommandHandlerStatus {
+        guard channel != nil else { return .noActionableNowPlayingItem }
+        switch r {
+        case .play: if !player.isPlaying { togglePause() }
+        case .pause: if player.isPlaying { togglePause() }
+        case .toggle: togglePause()
+        case .next: zap(1)
+        case .previous: zap(-1)
+        }
+        return .success
+    }
+
+    private func setupRemote() {
+        guard !remoteReady else { return }
+        remoteReady = true
+        let rc = MPRemoteCommandCenter.shared()
+        let pairs: [(MPRemoteCommand, Remote)] = [
+            (rc.playCommand, .play), (rc.pauseCommand, .pause), (rc.togglePlayPauseCommand, .toggle),
+            (rc.nextTrackCommand, .next), (rc.previousTrackCommand, .previous),
+        ]
+        for (cmd, r) in pairs {
+            cmd.isEnabled = true
+            cmd.addTarget { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.remote(r) ?? .noActionableNowPlayingItem
+                }
+            }
+        }
+    }
+
+    private func updateNowPlaying() {
+        guard let c = channel else { return }
+        let now = store?.nowNext(c).now
+        let title = now?.title ?? L("直播中")
+        let key = "\(c.name)|\(title)|\(isPlaying)"
+        if key == lastNowPlaying { return }
+        lastNowPlaying = key
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: title,
+            MPMediaItemPropertyArtist: c.name,
+            MPMediaItemPropertyAlbumTitle: "NPTV",
+            MPNowPlayingInfoPropertyIsLiveStream: true,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+        ]
+        if let img = Thumbs.shared.cached(c.name) {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func clearNowPlaying() {
+        lastNowPlaying = ""
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+    }
+
+    /// 灵动岛 / 锁屏：内容没变就不会重复更新
+    private func pushLive() {
+        updateNowPlaying()
+        guard let c = channel, let st = store, st.liveActivity else { return }
+        let nn = st.nowNext(c)
+        let q = videoSize.height > 0 ? "\(Int(videoSize.height))p" : ""
+        LiveNow.show(channel: c.name, now: nn.now, next: nn.next, playing: isPlaying, quality: q)
+    }
+
+    private func startWatchdog() {
+        watchdog?.invalidate()
+        watchdog = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.check() }
+        }
+    }
+
+    private func check() {
+        guard channel != nil, player.media != nil else { return }
+        pushLive()
+        if userPaused { return }
+        let idle = Date().timeIntervalSince(lastProgress)
+        // 起播 15 秒内没画面，或播放中卡住 10 秒，换线
+        if !isPlaying && Date().timeIntervalSince(startedAt) > 15 { nextLine(reason: L("连接超时")) }
+        else if isPlaying && idle > 10 { nextLine(reason: L("画面卡住")) }
+    }
+
+    // MARK: VLCMediaPlayerDelegate
+
+    nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
+        Task { @MainActor in self.handleState() }
+    }
+
+    nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        Task { @MainActor in self.handleTime() }
+    }
+
+    private func handleTime() {
+        lastProgress = Date()
+        if !isPlaying {
+            setPlaying(true)
+            setBuffering(false)
+            userPaused = false
+            if let c = channel {
+                if store?.preferredLine[c.name] != lineIndex { store?.preferredLine[c.name] = lineIndex }
+                triedLines = [lineIndex]
+            }
+            pushLive()
+        }
+        let s = player.videoSize
+        if s != videoSize {
+            setVideoSize(s)
+            if let c = channel, s.height > 0 {
+                let info = VideoInfo(channel: c.name, width: Int(s.width), height: Int(s.height),
+                                     fps: tap?.fps ?? mediaFPS())
+                if store?.nowVideo != info { store?.nowVideo = info }
+            }
+        }
+        // 在后台不截图
+        if !inBackground {
+            // 增强模式下 VLC 截图可能失效：直接用最近一帧做预览图
+            if tapMode, Date().timeIntervalSince(lastSnap) > 30, let pb = tap?.latest, let c = channel {
+                lastSnap = Date()
+                let name = c.name
+                Task.detached(priority: .utility) {
+                    let img = FrameSnapshot.image(pb)
+                    await MainActor.run { if let img = img { Thumbs.shared.put(name, img) } }
+                }
+            }
+            // 正在看的频道每 30 秒顺手截一张，当作列表里的预览图
+            if !tapMode, Date().timeIntervalSince(lastSnap) > 30, player.hasVideoOut, let c = channel {
+                lastSnap = Date()
+                let path = NSTemporaryDirectory() + "cur-\(UUID().uuidString).png"
+                player.saveVideoSnapshot(at: path, withWidth: 480, andHeight: 0)
+                let name = c.name
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    if let img = UIImage(contentsOfFile: path) { Thumbs.shared.put(name, img) }
+                    try? FileManager.default.removeItem(atPath: path)
+                }
+            }
+        }
+        let res = videoSize.height > 0 ? " · \(Int(videoSize.height))p" : ""
+        setStatus(lineLabel + res)
+    }
+
+    /// 从媒体信息里读帧率（读不到返回 0）
+    private func mediaFPS() -> Double {
+        guard let tracks = player.media?.tracksInformation else { return 0 }
+        for t in tracks {
+            guard let d = t as? [AnyHashable: Any] else { continue }
+            let num = (d["frame_rate"] as? NSNumber)?.doubleValue ?? 0
+            let den = (d["frame_rate_den"] as? NSNumber)?.doubleValue ?? 0
+            if num > 0 && den > 0 { return num / den }
+        }
+        return 0
+    }
+
+    private func handleState() {
+        switch player.state {
+        case .error: nextLine(reason: L("线路出错"))
+        case .ended: nextLine(reason: L("线路中断"))
+        case .buffering: setBuffering(!isPlaying)
+        case .paused: setPlaying(false)
+        case .stopped: break
+        default: break
+        }
+    }
+}
+
+/// 视频容器：视频层按 16:9 摆放。
+/// 适应 = 完整显示（可能有黑边）；填充 = 等比放大铺满、裁掉边缘；拉伸 = 拉满整个区域、不裁切。
+/// 用容器的大小 + 缩放实现，VLC 画面和增强画面（AVSampleBufferDisplayLayer）都一样生效。
+final class VideoHost: UIView {
+    var mode: FitMode = .fill { didSet { if mode != oldValue { setNeedsLayout() } } }
+    var aspect: CGFloat = 16.0 / 9.0
+    weak var video: UIView?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard let v = video, bounds.width > 0, bounds.height > 0 else { return }
+        let b = bounds
+        let wider = b.width / b.height > aspect
+        var w: CGFloat
+        var h: CGFloat
+        var sx: CGFloat = 1
+        var sy: CGFloat = 1
+        switch mode {
+        case .fit:
+            if wider { h = b.height; w = h * aspect } else { w = b.width; h = w / aspect }
+        case .fill:
+            if wider { w = b.width; h = w / aspect } else { h = b.height; w = h * aspect }
+        case .stretch:
+            // 先按“适应”摆好 16:9 画面，再把短的一边拉满
+            if wider { h = b.height; w = h * aspect } else { w = b.width; h = w / aspect }
+            sx = b.width / w
+            sy = b.height / h
+        }
+        v.transform = .identity
+        v.bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        v.center = CGPoint(x: b.midX, y: b.midY)
+        if abs(sx - 1) > 0.001 || abs(sy - 1) > 0.001 { v.transform = CGAffineTransform(scaleX: sx, y: sy) }
+    }
+}
+
+struct VideoSurface: UIViewRepresentable {
+    let controller: PlayerController
+    var mode: FitMode
+    func makeUIView(context: Context) -> VideoHost {
+        let host = VideoHost()
+        host.backgroundColor = .black
+        host.clipsToBounds = true
+        host.isUserInteractionEnabled = false
+        let v = controller.videoView
+        v.removeFromSuperview()
+        v.translatesAutoresizingMaskIntoConstraints = true
+        v.autoresizingMask = []
+        host.addSubview(v)
+        host.video = v
+        host.mode = mode
+        return host
+    }
+    func updateUIView(_ uiView: VideoHost, context: Context) {
+        if uiView.video?.superview !== uiView {
+            let v = controller.videoView
+            v.removeFromSuperview()
+            v.autoresizingMask = []
+            uiView.addSubview(v)
+            uiView.video = v
+            uiView.setNeedsLayout()
+        }
+        uiView.mode = mode
+    }
+}

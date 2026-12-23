@@ -1,0 +1,39 @@
+workflows:
+  nptv-unsigned:
+    name: NPTV unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      cocoapods: default
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+    scripts:
+      - name: Tools
+        script: |
+          xcodebuild -version
+          brew install xcodegen || true
+      - name: Generate project
+        script: |
+          base64 -d -i icon.png.b64 -o TVPlayer/Assets.xcassets/AppIcon.appiconset/icon.png
+          xcodegen generate
+          pod install
+      - name: Build
+        script: |
+          xcodebuild -workspace NPTV.xcworkspace -scheme NPTV -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build > build.log 2>&1 || { grep -E "error:" build.log | sort -u | head -60; tail -40 build.log; exit 1; }
+      - name: Package unsigned IPA
+        script: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/NPTV.app Payload/
+          zip -qry NPTV-unsigned.ipa Payload
+          ls -lh NPTV-unsigned.ipa
+          shasum -a 256 NPTV-unsigned.ipa
+    artifacts:
+      - NPTV-unsigned.ipa
+      - build.log

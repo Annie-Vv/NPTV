@@ -1,0 +1,9 @@
+{
+  "version": "1.6.1",
+  "build": 10,
+  "minBuild": 10,
+  "force": true,
+  "notes": "• 优化订阅与节目单加载\n• 更新检查改用 NPTV 官方地址",
+  "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
+  "date": "2026-12-23"
+}
