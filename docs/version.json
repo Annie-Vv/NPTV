@@ -1,9 +1,9 @@
 {
-  "version": "1.6.3",
-  "build": 12,
-  "minBuild": 12,
+  "version": "1.7.0",
+  "build": 13,
+  "minBuild": 13,
   "force": true,
-  "notes": "• 修复播放时偶尔卡住后闪退的问题\n• 换台、换线路、退出播放更顺畅，不再卡界面",
+  "notes": "• 双内核播放：HLS 用系统内核（硬解、HDR10 / HLG、画中画、AirPlay），其他协议用 VLC\n• 支持 HLS、HTTP、RTMP、RTSP、UDP/RTP 组播转发\n• 画中画、AirPlay / DLNA 投屏\n• 线路显示 IPv6 标识\n• 设置和订阅页全新设计",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "date": "2026-12-23"
+  "date": "2026-12-24"
 }
