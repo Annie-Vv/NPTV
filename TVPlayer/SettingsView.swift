@@ -29,10 +29,9 @@ struct SettingsView: View {
                     NavigationLink { GestureSettingsView().environmentObject(store) } label: {
                         SettingRow(L("换台与滑动手势"), "hand.draw.fill", .orange)
                     }
-                    Picker(selection: $store.fitMode) {
-                        ForEach(FitMode.allCases) { Text($0.title).tag($0) }
-                    } label: {
-                        SettingRow(L("横屏画面"), "aspectratio.fill", .blue)
+                    NavigationLink { PictureSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("画面比例与分辨率"), "aspectratio.fill", .blue,
+                                   value: store.aspect.title + " · " + (store.maxRes == .auto ? L("最高") : store.maxRes.title))
                     }
                     Toggle(isOn: $store.backgroundPlay) {
                         SettingRow(L("后台播放"), "speaker.wave.2.fill", .green)
@@ -41,7 +40,15 @@ struct SettingsView: View {
                         SettingRow(L("回到桌面自动画中画"), "pip.fill", .teal)
                     }
                 } header: { Text(L("播放")) } footer: {
-                    Text(L("后台播放：回到桌面或锁屏继续播声音，锁屏和控制中心可暂停、换台。自动画中画：播放中回到桌面时自动变成小窗。"))
+                    Text(L("后台播放：回到桌面或锁屏继续播声音，锁屏和控制中心可暂停、换台。自动画中画：播放中回到桌面时自动变成小窗，需要一直把画面交给小窗准备，会稍微多耗一点电（4K 台不支持）。"))
+                }
+
+                Section {
+                    NavigationLink { GroupSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("我的分组"), "folder.fill", .yellow, value: store.myGroups.isEmpty ? L("未创建") : "\(store.myGroups.count)")
+                    }
+                } header: { Text(L("频道分组")) } footer: {
+                    Text(L("在首页长按频道选“加入分组”，或在这里新建。自建分组显示在首页和播放页频道列表的分组标签里。"))
                 }
 
                 Section {
@@ -597,5 +604,120 @@ struct EnhanceSettingsView: View {
         }
         .padding(.vertical, 4)
         .opacity(store.enhanceOn ? 1 : 0.5)
+    }
+}
+
+// MARK: - 画面比例与分辨率
+
+struct PictureSettingsView: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        List {
+            Section {
+                ForEach(AspectMode.allCases) { m in
+                    Button { store.aspect = m } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: m.icon).frame(width: 26).foregroundColor(.blue)
+                            Text(m.title).foregroundColor(.primary)
+                            Spacer()
+                            if store.aspect == m { Image(systemName: "checkmark").foregroundColor(.red).font(.body.weight(.semibold)) }
+                        }
+                    }
+                }
+            } header: { Text(L("画面比例")) } footer: {
+                Text(L("竖屏和横屏都用这个比例。原始比例：按画面本来的比例完整显示；16:9 / 4:3 / 21:9：强制按这个比例显示；铺满屏幕：放大填满、裁掉多出的边；拉伸铺满：拉伸到填满、不裁边。横屏播放时点画面按钮也能快速切换。"))
+            }
+            Section {
+                ForEach(MaxRes.allCases) { r in
+                    Button { store.maxRes = r } label: {
+                        HStack {
+                            Text(r.title).foregroundColor(.primary)
+                            Spacer()
+                            if store.maxRes == r { Image(systemName: "checkmark").foregroundColor(.red).font(.body.weight(.semibold)) }
+                        }
+                    }
+                }
+            } header: { Text(L("分辨率上限")) } footer: {
+                Text(L("对有多档清晰度的线路生效（自动选不超过这个分辨率的最高一档），调低可以省流量、弱网更不卡。只有一档清晰度的线路不受影响。从下一次起播开始生效。"))
+            }
+            Section {
+                Picker(selection: $store.fitMode) {
+                    ForEach(FitMode.allCases) { Text($0.title).tag($0) }
+                } label: { Text(L("横屏（原始比例时）")) }
+            } footer: {
+                Text(L("画面比例选“原始比例”时，横屏全屏用这个方式显示。"))
+            }
+        }
+        .navigationTitle(L("画面比例与分辨率"))
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 我的分组
+
+struct GroupSettingsView: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        List {
+            Section {
+                ForEach(store.myGroups, id: \.self) { g in
+                    NavigationLink { GroupEditView(group: g).environmentObject(store) } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "folder.fill").foregroundColor(.yellow)
+                            Text(g)
+                            Spacer()
+                            Text("\(store.channels(inMyGroup: g).count)").foregroundColor(.secondary)
+                        }
+                    }
+                }
+                .onDelete { idx in idx.map { store.myGroups[$0] }.forEach { store.deleteGroup($0) } }
+                .onMove { store.moveGroups(from: $0, to: $1) }
+                Button {
+                    NewGroupPrompt.ask { _ = store.createGroup($0) }
+                } label: {
+                    Label(L("新建分组…"), systemImage: "plus.circle.fill")
+                }
+            } footer: {
+                Text(L("左滑删除分组，右上角“编辑”可以调整顺序。删除分组不会影响订阅里的频道。"))
+            }
+        }
+        .navigationTitle(L("我的分组"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar { if !store.myGroups.isEmpty { EditButton() } }
+    }
+}
+
+struct GroupEditView: View {
+    @EnvironmentObject var store: Store
+    @State var group: String
+    @State private var search = ""
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    NewGroupPrompt.ask(title: L("重命名分组"), initial: group) { n in
+                        let t = n.trimmingCharacters(in: .whitespacesAndNewlines)
+                        store.renameGroup(group, to: t)
+                        if store.myGroups.contains(t) { group = t }
+                    }
+                } label: { Label(L("重命名"), systemImage: "pencil") }
+            }
+            Section {
+                ForEach(store.channels.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { c in
+                    Button { store.toggle(c, inGroup: group) } label: {
+                        HStack(spacing: 10) {
+                            Logo(url: c.logo, name: c.name).frame(width: 44, height: 28)
+                            Text(c.name).foregroundColor(.primary)
+                            Spacer()
+                            Image(systemName: store.inGroup(c, group) ? "checkmark.circle.fill" : "circle")
+                                .foregroundColor(store.inGroup(c, group) ? .red : .secondary)
+                        }
+                    }
+                }
+            } header: { Text(LF("已选 %@ 个频道", "\(store.channels(inMyGroup: group).count)")) }
+        }
+        .searchable(text: $search)
+        .navigationTitle(group)
+        .navigationBarTitleDisplayMode(.inline)
     }
 }

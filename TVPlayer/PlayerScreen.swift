@@ -148,8 +148,57 @@ struct PlayerBody: View {
     @State private var dragStartValue: CGFloat = 0
     @State private var hud: (icon: String, value: CGFloat)?
     @State private var isLand = Orientation.isLandscape
+    /// 频道列表里选中的分组（nil = 打开播放页时所在的列表）
+    @State private var listTab: String?
 
     enum Panel { case enhance, lines, cast }
+
+    /// 频道列表当前显示的频道
+    private var shownChannels: [Channel] {
+        guard let t = listTab else { return channels }
+        return store.list(forTab: t)
+    }
+
+    /// 频道列表上方的分组标签
+    private var groupChips: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(store.groupTabs, id: \.self) { t in
+                        let on = (listTab ?? currentTab) == t
+                        Button {
+                            withAnimation(.easeOut(duration: 0.2)) { listTab = t }
+                            withAnimation { proxy.scrollTo(t, anchor: .center) }
+                        } label: {
+                            Text(HomeView.groupTitle(t))
+                                .font(.caption.weight(on ? .bold : .medium))
+                                .foregroundColor(on ? .white : .white.opacity(0.75))
+                                .padding(.horizontal, 12).padding(.vertical, 6)
+                                .background(Capsule().fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.white.opacity(0.1)))
+                        }
+                        .buttonStyle(.plain)
+                        .id(t)
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .onAppear { proxy.scrollTo(listTab ?? currentTab, anchor: .center) }
+        }
+        .frame(height: 34)
+    }
+
+    /// 打开播放页时的列表对应哪个分组（找不到就当“全部”）
+    private var currentTab: String {
+        if channels.count == store.channels.count { return "全部" }
+        if let g = channels.first?.group, channels.allSatisfy({ $0.group == g }) { return g }
+        return store.groupTabs.first { store.list(forTab: $0).map(\.name) == channels.map(\.name) } ?? "全部"
+    }
+
+    /// 从分组列表里点台：换台顺序也跟着这个分组
+    private func pick(_ c: Channel) {
+        player.zapList = shownChannels
+        player.play(c)
+    }
 
     /// 窗口真实安全区（整个页面忽略了安全区，GeometryReader 量出来是 0）
     static var inset: UIEdgeInsets {
@@ -197,6 +246,7 @@ struct PlayerBody: View {
         }
         .onChange(of: panel) { p in back.panelOpen = p != nil }
         // 总开关关掉：立即停止增强
+        .onChange(of: store.aspect) { _ in player.applyAspect() }
         .onChange(of: store.enhanceOn) { on in
             if !on {
                 player.setEnhance(superRes: false, frameInterp: false)
@@ -215,7 +265,7 @@ struct PlayerBody: View {
     private func playerArea(land: Bool) -> some View {
         GeometryReader { g in
             ZStack {
-                VideoSurface(controller: player, mode: land ? store.fitMode : .fill)
+                VideoSurface(controller: player, mode: surfaceMode(land), aspect: surfaceAspect)
                     .allowsHitTesting(false)
 
                 Color.clear
@@ -333,9 +383,10 @@ struct PlayerBody: View {
                 if (player.channel?.urls.count ?? 0) > 0 {
                     ctl("point.3.connected.trianglepath.dotted", L("线路")) { openPanel(.lines) }
                 }
-                ctl(store.fitMode.icon, store.fitMode.title) {
-                    store.fitMode = store.fitMode.next
-                    flash(L("画面：") + store.fitMode.title)
+                ctl(store.aspect.icon, store.aspect.title) {
+                    let all = AspectMode.allCases
+                    store.aspect = all[((all.firstIndex(of: store.aspect) ?? 0) + 1) % all.count]
+                    flash(L("画面：") + store.aspect.title)
                 }
                 if store.enhanceOn {
                     ctl(enhanceIcon, L("增强"), tint: enhanceOnNow ? Color(red: 1, green: 0.85, blue: 0.4) : nil) { openPanel(.enhance) }
@@ -528,8 +579,10 @@ struct PlayerBody: View {
     }
 
     private var portraitChannels: some View {
+        VStack(spacing: 6) {
+        groupChips
         ScrollViewReader { proxy in
-            List(channels) { c in
+            List(shownChannels) { c in
                 HStack(spacing: 10) {
                     Logo(url: c.logo, name: c.name).frame(width: 48, height: 30)
                     VStack(alignment: .leading, spacing: 2) {
@@ -541,10 +594,11 @@ struct PlayerBody: View {
                 .id(c.name)
                 .listRowBackground(Color.clear)
                 .contentShape(Rectangle())
-                .onTapGesture { player.play(c); flash(c.name) }
+                .onTapGesture { pick(c); flash(c.name) }
             }
             .listStyle(.plain).modifier(ClearList())
             .onAppear { if let n = player.channel?.name { proxy.scrollTo(n, anchor: .center) } }
+        }
         }
     }
 
@@ -653,8 +707,10 @@ struct PlayerBody: View {
     private var channelPanel: some View {
         HStack {
             Spacer()
+            VStack(spacing: 6) {
+            groupChips.padding(.top, 10)
             ScrollViewReader { proxy in
-                List(channels) { c in
+                List(shownChannels) { c in
                     HStack {
                         Logo(url: c.logo, name: c.name).frame(width: 48, height: 30)
                         VStack(alignment: .leading) {
@@ -665,16 +721,35 @@ struct PlayerBody: View {
                     .id(c.name)
                     .listRowBackground(Color.clear)
                     .contentShape(Rectangle())
-                    .onTapGesture { player.play(c); withAnimation { showList = false } }
+                    .onTapGesture { pick(c); withAnimation { showList = false } }
                 }
                 .listStyle(.plain).modifier(ClearList())
                 .onAppear { if let n = player.channel?.name { proxy.scrollTo(n, anchor: .center) } }
+            }
             }
             .frame(width: 300)
             .padding(.vertical, 12)
             .liquidGlass(shape: .roundedRect(cornerRadius: 24), opacity: 0.55)
             .padding(.trailing, 12).padding(.vertical, 12)
         }
+    }
+
+    // MARK: 画面比例
+
+    /// 全局比例选了铺满 / 拉伸时竖屏横屏都用它；否则横屏用横屏按钮的模式，竖屏完整显示
+    private func surfaceMode(_ land: Bool) -> FitMode {
+        switch store.aspect {
+        case .fill: return .fill
+        case .stretch: return .stretch
+        case .auto: return land ? store.fitMode : .fit
+        default: return .fit      // 指定了 16:9 / 4:3 / 21:9：按这个比例完整显示
+        }
+    }
+    private var surfaceAspect: CGFloat {
+        if let r = store.aspect.ratio { return r }
+        let s = player.videoSize
+        if s.width > 0, s.height > 0 { return s.width / s.height }
+        return 16.0 / 9.0
     }
 
     // MARK: 工具

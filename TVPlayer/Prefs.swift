@@ -105,9 +105,70 @@ enum PlayKernel: String, CaseIterable, Identifiable {
     var title: String { L(rawValue) }
     var detail: String {
         switch self {
-        case .auto: return L("HLS 线路用系统内核（HDR、画中画、AirPlay 投屏），其他协议和系统播不了的线路自动交给 VLC")
+        case .auto: return L("全部先用 VLC：换台最快，不用等内核切换；投 AirPlay 时 HLS 线路自动换系统内核投画面")
         case .vlc: return L("全部用 VLC：兼容性最好，HTTP-TS、RTMP、RTSP、组播转发都能播")
         case .system: return L("尽量用系统内核（AVPlayer）：HDR / 杜比视界原生显示，播不了时仍会退回 VLC")
         }
     }
+}
+
+/// 全局画面比例（竖屏、横屏都用）
+enum AspectMode: String, CaseIterable, Identifiable {
+    case auto = "原始比例"
+    case r16x9 = "16:9"
+    case r4x3 = "4:3"
+    case r21x9 = "21:9"
+    case fill = "铺满屏幕"
+    case stretch = "拉伸铺满"
+    var id: String { rawValue }
+    var title: String { L(rawValue) }
+    /// 强制的比例（nil = 按画面原始比例）
+    var ratio: CGFloat? {
+        switch self {
+        case .r16x9: return 16.0 / 9.0
+        case .r4x3: return 4.0 / 3.0
+        case .r21x9: return 21.0 / 9.0
+        default: return nil
+        }
+    }
+    /// 交给 VLC 的比例字符串
+    var vlc: String? {
+        switch self {
+        case .r16x9: return "16:9"
+        case .r4x3: return "4:3"
+        case .r21x9: return "21:9"
+        default: return nil
+        }
+    }
+    var icon: String {
+        switch self {
+        case .auto: return "rectangle"
+        case .r16x9: return "aspectratio"
+        case .r4x3: return "aspectratio"
+        case .r21x9: return "aspectratio"
+        case .fill: return "arrow.up.left.and.arrow.down.right"
+        case .stretch: return "arrow.left.and.right.square"
+        }
+    }
+}
+
+/// 全局分辨率上限：多码率（自适应）线路按这个选档位；单码率线路不受影响
+enum MaxRes: String, CaseIterable, Identifiable {
+    case auto = "自动（最高）"
+    case uhd = "4K"
+    case fhd = "1080p"
+    case hd = "720p"
+    case sd = "480p"
+    var id: String { rawValue }
+    var title: String { L(rawValue) }
+    var height: Int {
+        switch self {
+        case .auto: return -1
+        case .uhd: return 2160
+        case .fhd: return 1080
+        case .hd: return 720
+        case .sd: return 480
+        }
+    }
+    var size: CGSize { height > 0 ? CGSize(width: CGFloat(height) * 16 / 9, height: CGFloat(height)) : .zero }
 }

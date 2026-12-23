@@ -105,6 +105,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         player.drawable = holder
         player.delegate = self
         activateAudio()
+        watchRoute()
         pip.onActive = { [weak self] on in self?.pipChanged(on) }
         pip.onRestore = { [weak self] in
             self?.restoring = true
@@ -178,9 +179,18 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         applyEnhance()
     }
 
+    /// 开了“回到桌面自动画中画”：VLC 一直把画面交给小窗准备（4K 台数据量太大，不做）
+    private var autoTap: Bool {
+        guard store?.autoPiP == true, PiPHub.supported, !pipTapFailed, Enhance.tapAvailable else { return false }
+        guard #available(iOS 17.0, *) else { return false }
+        let n = (channel?.name ?? "").uppercased()
+        return !(n.contains("4K") || n.contains("8K"))
+    }
+
     private var shouldTap: Bool {
         // VLC 画中画：后台也要继续把画面交出来
         if pipTap, !pipTapFailed, Enhance.tapAvailable, #available(iOS 17.0, *) { return true }
+        if autoTap && !(wantSR || wantFI) { return true }
         guard !inBackground, store?.enhanceOn == true, wantSR || wantFI, !unsupportedHere else { return false }
         guard #available(iOS 26.0, *) else { return false }
         return (wantSR && Enhance.superResDevice) || (wantFI && Enhance.frameInterpDevice)
@@ -346,7 +356,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if vlcOnly.contains(s) { return false }
         switch store?.kernel ?? .auto {
         case .vlc: return false
-        case .auto: return StreamProto.isHLS(s)
+        case .auto: return StreamProto.isHLS(s) && airPlayOn   // 平时全用 VLC：换台最快；AirPlay 时 HLS 换系统内核投画面
         case .system: return StreamProto.isHTTP(s)
         }
     }
@@ -367,6 +377,11 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     /// 这条线路用不用系统内核
+    /// 正在 AirPlay 到电视（系统内核才能投画面）
+    private var airPlayOn: Bool {
+        AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .airPlay }
+    }
+
     private func wantsSystem(_ s: String) -> Bool {
         if wantSR || wantFI || pipTap { return false }   // 画面增强、VLC 画中画都需要 VLC 交出画面
         // 画中画进行中：小窗是哪个内核的就尽量留在哪个内核，避免小窗画面和声音对不上
@@ -374,8 +389,30 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if vlcOnly.contains(s) { return false }
         switch store?.kernel ?? .auto {
         case .vlc: return false
-        case .auto: return StreamProto.isHLS(s)
+        case .auto: return StreamProto.isHLS(s) && airPlayOn   // 平时全用 VLC：换台最快；AirPlay 时 HLS 换系统内核投画面
         case .system: return StreamProto.isHTTP(s)
+        }
+    }
+
+    /// 全局画面比例交给 VLC（16:9 / 4:3 / 21:9 强制比例；其他按原始比例）
+    private static var aspectC: [String: UnsafeMutablePointer<CChar>] = [:]
+    func applyAspect() {
+        guard let a = store?.aspect.vlc else { player.videoAspectRatio = nil; return }
+        if Self.aspectC[a] == nil { Self.aspectC[a] = strdup(a) }
+        player.videoAspectRatio = Self.aspectC[a]
+    }
+
+    /// AirPlay 连上 / 断开：自动模式下 HLS 线路切换内核（投画面 / 回到 VLC）
+    private var routeObs: NSObjectProtocol?
+    private func watchRoute() {
+        guard routeObs == nil else { return }
+        routeObs = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self, self.store?.kernel == .auto, !self.pipActive, let u = self.currentURL,
+                      StreamProto.isHLS(u), let c = self.channel else { return }
+                let want = self.wantsSystem(u)
+                if want != (self.core == .system) { self.play(c, line: self.lineIndex) }
+            }
         }
     }
 
@@ -387,7 +424,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             enhancedView.isHidden = true
         }
         pip.use(system: e == .system, playerLayer: sysView.playerLayer, sampleLayer: enhancedView.displayLayer,
-                sampleReady: tapMode, auto: (store?.autoPiP ?? true) && (e == .system || pipTap))
+                sampleReady: tapMode, auto: (store?.autoPiP ?? false) && (e == .system || tapMode))
     }
 
     private func start(_ s: String) {
@@ -420,8 +457,13 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case "rtmp", "rtmps": opts["rtmp-caching"] = 1500   // 旧版 VLC 选项，不认识会忽略
         default: break
         }
+        // 分辨率上限：自适应（多档）线路按这个选档
+        let mh = store?.maxRes.height ?? -1
+        opts["preferred-resolution"] = mh
+        if mh > 0 { opts["adaptive-maxheight"] = mh }
         m.addOptions(opts)
         player.media = m
+        applyAspect()
         setStatus(lineLabel + " " + L("连接中…"))
         setPlaying(false)
         setBuffering(true)
@@ -440,6 +482,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         let item = AVPlayerItem(url: url)
         item.preferredForwardBufferDuration = 2   // 直播：少缓冲一点，起播快、延迟低
         item.preferredPeakBitRate = 0             // 不限码率：4K / 高码率档位也能选
+        if let r = store?.maxRes, r != .auto { item.preferredMaximumResolution = r.size }
         let p = AVPlayer(playerItem: item)
         p.allowsExternalPlayback = true            // AirPlay 投画面
         p.usesExternalPlaybackWhileExternalScreenIsActive = true
@@ -774,7 +817,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             }
         }
         // 继续播声音；画面增强先停掉（后台不能用 GPU），回到前台再恢复
-        if tapMode, !pipTap, let c = channel, c.urls.indices.contains(lineIndex) {
+        if tapMode, !pipTap, !autoTap, let c = channel, c.urls.indices.contains(lineIndex) {
             start(c.urls[lineIndex])
         }
     }
@@ -865,7 +908,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     private func startWatchdog() {
         watchdog?.invalidate()
-        watchdog = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+        watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.check() }
         }
     }
@@ -877,9 +920,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         let idle = Date().timeIntervalSince(lastProgress)
         // 起播 15 秒内没画面，或播放中卡住 10 秒，换线
         // 系统内核 10 秒没起来：同一条线路换 VLC 再试一次
-        if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 7, let u = currentURL { sysFailed(raw: u); return }
-        if !isPlaying && Date().timeIntervalSince(startedAt) > 15 { nextLine(reason: L("连接超时")) }
-        else if isPlaying && idle > 10 { nextLine(reason: L("画面卡住")) }
+        if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 4, let u = currentURL { sysFailed(raw: u); return }
+        // 起播 8 秒没画面、或播放中卡住 8 秒：马上换下一条线路
+        if !isPlaying && Date().timeIntervalSince(startedAt) > 8 { nextLine(reason: L("连接超时")) }
+        else if isPlaying && idle > 8 { nextLine(reason: L("画面卡住")) }
     }
 
     // MARK: VLCMediaPlayerDelegate
@@ -1022,6 +1066,7 @@ final class VideoHost: UIView {
 struct VideoSurface: UIViewRepresentable {
     let controller: PlayerController
     var mode: FitMode
+    var aspect: CGFloat = 16.0 / 9.0
     func makeUIView(context: Context) -> VideoHost {
         let host = VideoHost()
         host.backgroundColor = .black
@@ -1034,6 +1079,7 @@ struct VideoSurface: UIViewRepresentable {
         host.addSubview(v)
         host.video = v
         host.mode = mode
+        host.aspect = aspect
         return host
     }
     func updateUIView(_ uiView: VideoHost, context: Context) {
@@ -1046,5 +1092,6 @@ struct VideoSurface: UIViewRepresentable {
             uiView.setNeedsLayout()
         }
         uiView.mode = mode
+        if abs(uiView.aspect - aspect) > 0.001 { uiView.aspect = aspect; uiView.setNeedsLayout() }
     }
 }

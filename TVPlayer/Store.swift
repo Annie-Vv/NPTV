@@ -39,8 +39,15 @@ final class Store: ObservableObject {
     @Published var kernel: PlayKernel = .auto { didSet { save() } }
     /// VLC 内核用硬件解码（H.264 / H.265 VideoToolbox）
     @Published var hwDecode = true { didSet { save() } }
-    /// 回到桌面时自动画中画
-    @Published var autoPiP = true { didSet { save() } }
+    /// 回到桌面时自动画中画（需要 VLC 一直交出画面，稍微多耗电，默认关）
+    @Published var autoPiP = false { didSet { save() } }
+    /// 全局画面比例
+    @Published var aspect: AspectMode = .auto { didSet { save() } }
+    /// 全局分辨率上限
+    @Published var maxRes: MaxRes = .auto { didSet { save() } }
+    /// 自建分组：顺序 + 每组的频道名
+    @Published var myGroups: [String] = [] { didSet { save() } }
+    @Published var myGroupChannels: [String: [String]] = [:] { didSet { save() } }
     /// 界面语言（"" = 跟随系统）
     @Published var language = "" { didSet { L10n.apply(language); save() } }
 
@@ -76,7 +83,11 @@ final class Store: ObservableObject {
         language = ud.string(forKey: "lang") ?? ""
         kernel = PlayKernel(rawValue: ud.string(forKey: "kernel") ?? "") ?? .auto
         hwDecode = ud.object(forKey: "hwDec") as? Bool ?? true
-        autoPiP = ud.object(forKey: "autoPiP") as? Bool ?? true
+        autoPiP = ud.object(forKey: "autoPiP2") as? Bool ?? false
+        aspect = AspectMode(rawValue: ud.string(forKey: "aspect") ?? "") ?? .auto
+        maxRes = MaxRes(rawValue: ud.string(forKey: "maxRes") ?? "") ?? .auto
+        myGroups = ud.stringArray(forKey: "myGroups") ?? []
+        myGroupChannels = (ud.dictionary(forKey: "myGroupCh") as? [String: [String]]) ?? [:]
         L10n.apply(language)
         Thumbs.shared.enabled = previews
         Thumbs.shared.wifiOnly = previewsWifiOnly
@@ -109,7 +120,11 @@ final class Store: ObservableObject {
         ud.set(language, forKey: "lang")
         ud.set(kernel.rawValue, forKey: "kernel")
         ud.set(hwDecode, forKey: "hwDec")
-        ud.set(autoPiP, forKey: "autoPiP")
+        ud.set(autoPiP, forKey: "autoPiP2")
+        ud.set(aspect.rawValue, forKey: "aspect")
+        ud.set(maxRes.rawValue, forKey: "maxRes")
+        ud.set(myGroups, forKey: "myGroups")
+        ud.set(myGroupChannels, forKey: "myGroupCh")
         ud.set(leftAction.rawValue, forKey: "gL")
         ud.set(midAction.rawValue, forKey: "gM")
         ud.set(rightAction.rawValue, forKey: "gR")
@@ -305,6 +320,52 @@ final class Store: ObservableObject {
         if recents.count > 20 { recents.removeLast(recents.count - 20) }
     }
     func channel(named n: String) -> Channel? { channels.first { $0.name == n } }
+
+    // MARK: 自建分组
+
+    func createGroup(_ name: String) -> String? {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty else { return nil }
+        if !myGroups.contains(n) { myGroups.append(n); myGroupChannels[n] = myGroupChannels[n] ?? [] }
+        return n
+    }
+    func deleteGroup(_ name: String) {
+        myGroups.removeAll { $0 == name }
+        myGroupChannels[name] = nil
+    }
+    func renameGroup(_ old: String, to new: String) {
+        let n = new.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !n.isEmpty, n != old, !myGroups.contains(n), let i = myGroups.firstIndex(of: old) else { return }
+        myGroupChannels[n] = myGroupChannels[old] ?? []
+        myGroupChannels[old] = nil
+        myGroups[i] = n
+    }
+    func moveGroups(from: IndexSet, to: Int) { myGroups.move(fromOffsets: from, toOffset: to) }
+    func inGroup(_ c: Channel, _ g: String) -> Bool { myGroupChannels[g]?.contains(c.name) ?? false }
+    func toggle(_ c: Channel, inGroup g: String) {
+        var list = myGroupChannels[g] ?? []
+        if let i = list.firstIndex(of: c.name) { list.remove(at: i) } else { list.append(c.name) }
+        myGroupChannels[g] = list
+    }
+    func channels(inMyGroup g: String) -> [Channel] { (myGroupChannels[g] ?? []).compactMap { channel(named: $0) } }
+
+    /// 分组标签：全部 / 收藏 / 最近 / 自建分组（"my:" 前缀）/ 订阅里的分组
+    var groupTabs: [String] {
+        var t = ["全部"]
+        if !favorites.isEmpty { t.append("收藏") }
+        if !recents.isEmpty { t.append("最近") }
+        return t + myGroups.map { "my:" + $0 } + groups
+    }
+    func list(forTab g: String) -> [Channel] {
+        switch g {
+        case "全部": return channels
+        case "收藏": return favorites.compactMap { channel(named: $0) }
+        case "最近": return recents.compactMap { channel(named: $0) }
+        default:
+            if g.hasPrefix("my:") { return channels(inMyGroup: String(g.dropFirst(3))) }
+            return channels.filter { $0.group == g }
+        }
+    }
 
     // MARK: 节目单
 

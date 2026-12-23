@@ -145,21 +145,8 @@ struct HomeView: View {
     var goConfig: () -> Void = {}
     @State private var group = "全部"   // 内部用中文键：全部 / 收藏 / 最近 / 订阅里的分组名
 
-    private var groupTabs: [String] {
-        var t = ["全部"]
-        if !store.favorites.isEmpty { t.append("收藏") }
-        if !store.recents.isEmpty { t.append("最近") }
-        return t + store.groups
-    }
-
-    private var list: [Channel] {
-        switch group {
-        case "全部": return store.channels
-        case "收藏": return store.favorites.compactMap { store.channel(named: $0) }
-        case "最近": return store.recents.compactMap { store.channel(named: $0) }
-        default: return store.channels.filter { $0.group == group }
-        }
-    }
+    private var groupTabs: [String] { store.groupTabs }
+    private var list: [Channel] { store.list(forTab: group) }
 
     var body: some View {
         ZStack {
@@ -188,7 +175,8 @@ struct HomeView: View {
 
     /// 内置分组名（全部 / 收藏 / 最近 / 其他）翻译；订阅里来的分组名原样显示
     static func groupTitle(_ g: String) -> String {
-        ["全部", "收藏", "最近", "其他"].contains(g) ? L(g) : g
+        if g.hasPrefix("my:") { return String(g.dropFirst(3)) }
+        return ["全部", "收藏", "最近", "其他"].contains(g) ? L(g) : g
     }
 
     // 分组：没选中的是液态玻璃胶囊；选中的是实心红色渐变 + 白字，浅色 / 深色模式都看得清
@@ -261,6 +249,7 @@ struct ChannelGrid: View {
                             Button { store.toggleFav(c) } label: {
                                 Label(store.isFav(c) ? L("取消收藏") : L("收藏"), systemImage: store.isFav(c) ? "star.slash" : "star")
                             }
+                            GroupMenuItems(channel: c)
                         }
                 }
             }
@@ -742,5 +731,42 @@ actor LogoCache {
         }
         failed.insert(url)
         return nil
+    }
+}
+
+/// 频道长按菜单里的“加入分组”
+struct GroupMenuItems: View {
+    @EnvironmentObject var store: Store
+    let channel: Channel
+    var body: some View {
+        Menu {
+            ForEach(store.myGroups, id: \.self) { g in
+                Button { store.toggle(channel, inGroup: g) } label: {
+                    if store.inGroup(channel, g) { Label(g, systemImage: "checkmark") } else { Text(g) }
+                }
+            }
+            Button { NewGroupPrompt.ask { n in if let g = store.createGroup(n), !store.inGroup(channel, g) { store.toggle(channel, inGroup: g) } } } label: {
+                Label(L("新建分组…"), systemImage: "plus")
+            }
+        } label: {
+            Label(L("加入分组"), systemImage: "folder.badge.plus")
+        }
+    }
+}
+
+/// 输入分组名的弹窗（iOS 15 也能用的 UIAlertController）
+enum NewGroupPrompt {
+    @MainActor static func ask(title: String = L("新建分组"), initial: String = "", done: @escaping (String) -> Void) {
+        let a = UIAlertController(title: title, message: nil, preferredStyle: .alert)
+        a.addTextField { $0.placeholder = L("分组名称"); $0.text = initial; $0.clearButtonMode = .whileEditing }
+        a.addAction(UIAlertAction(title: L("取消"), style: .cancel))
+        a.addAction(UIAlertAction(title: L("好"), style: .default) { _ in
+            let t = a.textFields?.first?.text ?? ""
+            if !t.trimmingCharacters(in: .whitespaces).isEmpty { done(t) }
+        })
+        guard let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first(where: { $0.activationState == .foregroundActive }) ?? UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+              var top = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController ?? scene.windows.first?.rootViewController else { return }
+        while let p = top.presentedViewController { top = p }
+        top.present(a, animated: true)
     }
 }
