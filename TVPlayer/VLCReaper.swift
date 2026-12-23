@@ -8,7 +8,8 @@ import MobileVLCKit
 /// 10 秒后被系统看门狗杀掉（崩溃日志 0x8BADF00D，libvlc_media_player_destroy → pthread_join）。
 /// 这里把 stop 和最后一次释放都放到后台串行队列，主线程永远不等 VLC。
 enum VLCReaper {
-    private static let queue = DispatchQueue(label: "nptv.vlc.reaper", qos: .utility)
+    /// 并发队列：每个旧播放器各自 stop，不会排在前一个（卡在网络上的）后面，旧声音不再拖着播
+    private static let queue = DispatchQueue(label: "nptv.vlc.reaper", qos: .userInitiated, attributes: .concurrent)
 
     private final class Box: @unchecked Sendable {
         var player: VLCMediaPlayer?
@@ -21,10 +22,13 @@ enum VLCReaper {
     @MainActor
     static func retire(_ p: VLCMediaPlayer, keep: [AnyObject] = [], done: (@MainActor () -> Void)? = nil) {
         p.delegate = nil
+        // 先立刻静音：换台时旧频道的声音马上消失（静音不等线程，主线程安全）
+        p.audio?.isMuted = true
         let box = Box(p, keep)
-        queue.async { box.player?.stop() }
-        // 稍等调用方在主线程放掉自己的引用，确保最后一次释放发生在后台
-        queue.asyncAfter(deadline: .now() + 0.3) {
+        queue.async {
+            box.player?.stop()
+            // 稍等调用方在主线程放掉自己的引用，确保最后一次释放发生在后台
+            Thread.sleep(forTimeInterval: 0.3)
             box.player = nil          // libvlc 销毁（等线程退出）在后台完成
             box.keep.removeAll()
             if let d = done { DispatchQueue.main.async { d() } }

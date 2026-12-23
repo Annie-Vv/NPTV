@@ -145,6 +145,16 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
             c.delegate = self
             layerPiP = c
         }
+        if !system, sampleReady, sampleLayer.controlTimebase == nil {
+            // 画面时间戳用的是主机时钟：给显示层同一个时钟，小窗里的画面按时显示、和声音对齐
+            var tb: CMTimebase?
+            CMTimebaseCreateWithSourceClock(allocator: kCFAllocatorDefault, sourceClock: CMClockGetHostTimeClock(), timebaseOut: &tb)
+            if let tb = tb {
+                CMTimebaseSetTime(tb, time: CMClockGetTime(CMClockGetHostTimeClock()))
+                CMTimebaseSetRate(tb, rate: 1)
+                sampleLayer.controlTimebase = tb
+            }
+        }
         if !system, sampleReady, bufferPiP == nil {
             let src = AVPictureInPictureController.ContentSource(sampleBufferDisplayLayer: sampleLayer, playbackDelegate: self)
             let c = AVPictureInPictureController(contentSource: src)

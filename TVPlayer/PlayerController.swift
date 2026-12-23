@@ -217,6 +217,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         retirePlayer()
         tap = nil; engine = nil
         setEnhanceActive(false)
+        if #available(iOS 17.0, *) { enhancedView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false, completionHandler: nil) }
 
         player.delegate = self
         tapMode = false
@@ -331,13 +332,45 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         triedLines.insert(idx)
         if isNewChannel { lastSnap = Date().addingTimeInterval(-25) }
         guard c.urls.indices.contains(idx) else { return }
+        // 系统内核的小窗里换到系统播不了的线路：改用 VLC 交出画面，小窗换到 VLC 画面上
+        let sysPiP = pipActive && core == .system
+        if sysPiP && !(StreamProto.isHTTP(c.urls[idx]) && wantsSystemIgnoringPiP(c.urls[idx])) {
+            pipTap = true
+        }
         start(c.urls[idx])
+        if sysPiP && core == .vlc { swapPiPToVLC() }
         store?.markRecent(c)
+    }
+
+    private func wantsSystemIgnoringPiP(_ s: String) -> Bool {
+        if vlcOnly.contains(s) { return false }
+        switch store?.kernel ?? .auto {
+        case .vlc: return false
+        case .auto: return StreamProto.isHLS(s)
+        case .system: return StreamProto.isHTTP(s)
+        }
+    }
+
+    /// 小窗从系统画面换到 VLC 画面：关掉旧小窗（不当作用户关闭），画面出来后在 VLC 画面上重开
+    private var swappingPiP = false
+    private func swapPiPToVLC() {
+        guard tapMode else { pip.stop(); return }
+        swappingPiP = true
+        pip.stop()
+        pendingPiP = 25
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            self?.tryPendingPiP()
+            try? await Task.sleep(nanoseconds: 8_000_000_000)
+            self?.swappingPiP = false
+        }
     }
 
     /// 这条线路用不用系统内核
     private func wantsSystem(_ s: String) -> Bool {
         if wantSR || wantFI || pipTap { return false }   // 画面增强、VLC 画中画都需要 VLC 交出画面
+        // 画中画进行中：小窗是哪个内核的就尽量留在哪个内核，避免小窗画面和声音对不上
+        if pipActive && core == .vlc { return false }
         if vlcOnly.contains(s) { return false }
         switch store?.kernel ?? .auto {
         case .vlc: return false
@@ -405,7 +438,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         activateAudio()
         setupRemote()
         let item = AVPlayerItem(url: url)
-        item.preferredForwardBufferDuration = 3   // 直播：少缓冲一点，起播快、延迟低
+        item.preferredForwardBufferDuration = 2   // 直播：少缓冲一点，起播快、延迟低
         item.preferredPeakBitRate = 0             // 不限码率：4K / 高码率档位也能选
         let p = AVPlayer(playerItem: item)
         p.allowsExternalPlayback = true            // AirPlay 投画面
@@ -577,9 +610,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func tryPendingPiP() {
-        guard pendingPiP > 0, !pipActive, channel != nil else { pendingPiP = 0; return }
+        guard pendingPiP > 0, !pipActive, channel != nil else { pendingPiP = 0; if !pipActive && swappingPiP && !screenVisible { swappingPiP = false; stop() }; return }
         if pip.possible {
             pendingPiP = 0
+            swappingPiP = false
             pip.start()
             return
         }
@@ -596,6 +630,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             Thumbs.shared.paused = true
             return
         }
+        // 内核切换时换小窗：不是用户关的，别停
+        if swappingPiP { return }
         // 画中画关掉了：如果播放页也不在（之前关掉了播放页），就停止播放；点“还原”回来的不停
         if !screenVisible && !restoring { stop() }
         restoring = false
@@ -732,7 +768,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         // （等一下再断开：自动画中画是在这之后才报告开始的）
         if core == .system {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 700_000_000)
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
                 guard let self = self, self.inBackground, !self.pipActive, !self.pip.isActive, self.core == .system else { return }
                 self.sysView.playerLayer.player = nil
             }
@@ -841,7 +877,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         let idle = Date().timeIntervalSince(lastProgress)
         // 起播 15 秒内没画面，或播放中卡住 10 秒，换线
         // 系统内核 10 秒没起来：同一条线路换 VLC 再试一次
-        if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 10, let u = currentURL { sysFailed(raw: u); return }
+        if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 7, let u = currentURL { sysFailed(raw: u); return }
         if !isPlaying && Date().timeIntervalSince(startedAt) > 15 { nextLine(reason: L("连接超时")) }
         else if isPlaying && idle > 10 { nextLine(reason: L("画面卡住")) }
     }
