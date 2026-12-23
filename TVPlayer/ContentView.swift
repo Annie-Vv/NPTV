@@ -35,8 +35,9 @@ struct RootView: View {
             .environment(\.locale, L10n.locale)
             .preferredColorScheme(store.appearance.scheme)
             .onChange(of: playing?.name) { n in
-                Thumbs.shared.paused = n != nil
-                if n == nil { prefetchThumbs() }
+                if n != nil { player.screenVisible = true }
+                Thumbs.shared.paused = n != nil || player.pipActive
+                if n == nil && !player.pipActive { prefetchThumbs() }
             }
             .onChange(of: store.channels.count) { _ in prefetchThumbs() }
             .onChange(of: scenePhase) { ph in
@@ -48,8 +49,16 @@ struct RootView: View {
                 default: break
                 }
             }
+            // 点了画中画：播放页收起，小窗继续播；从小窗点“还原”再打开播放页
+            .onChange(of: player.pipActive) { on in
+                if on, scenePhase == .active, playing != nil { playing = nil }
+                if !on && playing == nil { Thumbs.shared.paused = false; prefetchThumbs() }
+            }
             .onAppear {
                 player.store = store
+                player.restoreUI = {
+                    if playing == nil, let c = player.channel { playing = c }
+                }
                 LiveNow.endAll()
                 prefetchThumbs()
                 Updater.shared.autoCheckIfNeeded()
@@ -61,7 +70,9 @@ struct RootView: View {
                 player.stop()
             }
             .fullScreenCover(item: $playing, onDismiss: {
-                player.stop()
+                player.screenVisible = false
+                // 画中画中关掉播放页：小窗继续播
+                if !player.pipActive { player.stop() }
                 coverDrag.progress = 0
             }) { _ in
                 PlayerScreen(player: player, channels: zapList.isEmpty ? store.channels : zapList, drag: coverDrag)
@@ -316,52 +327,97 @@ struct ConfigView: View {
     @State private var newName = ""
     @State private var newURL = ""
 
+    private var urlOK: Bool {
+        let u = newURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return u.hasPrefix("http://") || u.hasPrefix("https://")
+    }
+    private var current: Subscription? { store.subscriptions.first { $0.id == store.currentSubID } }
+
     var body: some View {
         NavigationView {
             Form {
+                // 当前订阅状态
+                if !store.subscriptions.isEmpty {
+                    Section {
+                        statusCard
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                    }
+                }
+
                 Section {
                     ForEach(store.subscriptions) { s in
                         Button {
                             Task { await store.select(s) }
                         } label: {
-                            HStack {
+                            HStack(spacing: 12) {
+                                Image(systemName: s.id == store.currentSubID ? "dot.radiowaves.left.and.right" : "list.bullet.rectangle")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(.white)
+                                    .frame(width: 32, height: 32)
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(s.id == store.currentSubID ? Color.red : Color.gray))
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(s.name).foregroundColor(.primary)
-                                    Text(s.url).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                                    Text(s.name).foregroundColor(.primary).font(.body.weight(.medium)).lineLimit(1)
+                                    Text(URL(string: s.url)?.host ?? s.url).font(.caption).foregroundColor(.secondary).lineLimit(1)
                                 }
                                 Spacer()
-                                if s.id == store.currentSubID { Image(systemName: "checkmark.circle.fill").foregroundColor(.red) }
+                                if s.id == store.currentSubID {
+                                    Text(L("使用中")).font(.caption2.weight(.bold)).foregroundColor(.red)
+                                        .padding(.horizontal, 7).padding(.vertical, 3)
+                                        .background(Capsule().fill(Color.red.opacity(0.12)))
+                                }
                             }
+                            .padding(.vertical, 2)
                         }
                     }
                     .onDelete { idx in store.removeSubscriptions(at: idx) }
                     if store.subscriptions.isEmpty {
-                        Text(L("还没有订阅")).foregroundColor(.secondary)
+                        VStack(spacing: 8) {
+                            Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 30, weight: .semibold))
+                                .foregroundColor(.red.opacity(0.8))
+                            Text(L("还没有订阅")).font(.headline)
+                            Text(L("在下面填入 m3u / txt 订阅地址，名称可以不填。")).font(.caption).foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 14)
                     }
                 } header: { Text(L("订阅")) } footer: {
-                    Text(store.subscriptions.isEmpty ? L("在下面填入 m3u / txt 订阅地址，名称可以不填。") : L("点一下切换，左滑删除。"))
+                    if !store.subscriptions.isEmpty { Text(L("点一下切换，左滑删除。")) }
                 }
-                Section(L("添加订阅")) {
-                    TextField(L("名称"), text: $newName)
-                    TextField(L("m3u / txt 订阅地址"), text: $newURL)
-                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    Button(L("添加")) {
+
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: "tag").foregroundColor(.secondary).frame(width: 20)
+                        TextField(L("名称（可不填）"), text: $newName)
+                    }
+                    HStack(spacing: 10) {
+                        Image(systemName: "link").foregroundColor(.secondary).frame(width: 20)
+                        TextField(L("m3u / txt 订阅地址"), text: $newURL)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button {
+                            if let t = UIPasteboard.general.string { newURL = t.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        } label: {
+                            Image(systemName: "doc.on.clipboard").foregroundColor(.red)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                    Button {
                         store.addSubscription(name: newName, url: newURL)
                         newName = ""; newURL = ""
-                    }.disabled(!newURL.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("http"))
-                }
-                Section {
-                    Button { Task { await store.reload() } } label: {
-                        HStack {
-                            Label(L("立即刷新频道和节目单"), systemImage: "arrow.clockwise")
-                            Spacer()
-                            if store.loading { ProgressView() }
-                        }
+                    } label: {
+                        Text(L("添加"))
+                            .font(.body.weight(.semibold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity).padding(.vertical, 10)
+                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(urlOK ? Color.red : Color.gray.opacity(0.4)))
                     }
-                    .disabled(store.loading)
-                    LabeledRow(L("频道数"), "\(store.channels.count)")
-                    LabeledRow(L("上次刷新"), store.lastRefresh.map { Fmt.hm.string(from: $0) } ?? "—")
-                    if let e = store.error { Text(e).font(.footnote).foregroundColor(.orange) }
+                    .disabled(!urlOK)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                } header: { Text(L("添加订阅")) } footer: {
+                    Text(L("订阅里的线路支持 HLS、HTTP、RTMP、RTSP、UDP/RTP 组播转发等协议；同名频道会合并成一个频道的多条线路。"))
                 }
             }
             .modifier(ClearList())
@@ -369,6 +425,55 @@ struct ConfigView: View {
             .navigationTitle(L("配置"))
         }
         .navigationViewStyle(.stack)
+    }
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L("当前订阅")).font(.caption).foregroundColor(.secondary)
+                    Text(current?.name ?? "—").font(.title3.weight(.bold)).lineLimit(1)
+                }
+                Spacer()
+                Button { Task { await store.reload() } } label: {
+                    HStack(spacing: 6) {
+                        if store.loading { ProgressView().scaleEffect(0.8).tint(.white) }
+                        else { Image(systemName: "arrow.clockwise") }
+                        Text(store.loading ? L("刷新中") : L("刷新"))
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 14).padding(.vertical, 8)
+                    .background(Capsule().fill(Color.red))
+                }
+                .buttonStyle(.borderless)
+                .disabled(store.loading)
+            }
+            HStack(spacing: 0) {
+                stat("\(store.channels.count)", L("频道"))
+                Divider().frame(height: 28)
+                stat("\(store.channels.filter { !store.programmes(for: $0).isEmpty }.count)", L("有节目单"))
+                Divider().frame(height: 28)
+                stat(store.lastRefresh.map { Fmt.hm.string(from: $0) } ?? "—", L("上次刷新"))
+            }
+            if let e = store.error {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(e).fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.footnote).foregroundColor(.orange)
+            }
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+    }
+
+    private func stat(_ v: String, _ t: String) -> some View {
+        VStack(spacing: 2) {
+            Text(v).font(.headline.monospacedDigit()).lineLimit(1)
+            Text(t).font(.caption2).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 }
 

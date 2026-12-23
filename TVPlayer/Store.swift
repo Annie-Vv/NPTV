@@ -35,6 +35,12 @@ final class Store: ObservableObject {
     @Published var liveActivity = true { didSet { save(); if !liveActivity { LiveNow.end() } } }
     /// 切到后台 / 锁屏后继续播放声音
     @Published var backgroundPlay = true { didSet { save() } }
+    /// 播放内核：自动（HLS 用系统内核，其他用 VLC）/ VLC / 系统
+    @Published var kernel: PlayKernel = .auto { didSet { save() } }
+    /// VLC 内核用硬件解码（H.264 / H.265 VideoToolbox）
+    @Published var hwDecode = true { didSet { save() } }
+    /// 回到桌面时自动画中画
+    @Published var autoPiP = true { didSet { save() } }
     /// 界面语言（"" = 跟随系统）
     @Published var language = "" { didSet { L10n.apply(language); save() } }
 
@@ -68,6 +74,9 @@ final class Store: ObservableObject {
         enhanceKeep = ud.bool(forKey: "enhKeep")
         backgroundPlay = ud.object(forKey: "bgPlay") as? Bool ?? true
         language = ud.string(forKey: "lang") ?? ""
+        kernel = PlayKernel(rawValue: ud.string(forKey: "kernel") ?? "") ?? .auto
+        hwDecode = ud.object(forKey: "hwDec") as? Bool ?? true
+        autoPiP = ud.object(forKey: "autoPiP") as? Bool ?? true
         L10n.apply(language)
         Thumbs.shared.enabled = previews
         Thumbs.shared.wifiOnly = previewsWifiOnly
@@ -98,6 +107,9 @@ final class Store: ObservableObject {
         ud.set(enhanceKeep, forKey: "enhKeep")
         ud.set(backgroundPlay, forKey: "bgPlay")
         ud.set(language, forKey: "lang")
+        ud.set(kernel.rawValue, forKey: "kernel")
+        ud.set(hwDecode, forKey: "hwDec")
+        ud.set(autoPiP, forKey: "autoPiP")
         ud.set(leftAction.rawValue, forKey: "gL")
         ud.set(midAction.rawValue, forKey: "gM")
         ud.set(rightAction.rawValue, forKey: "gR")

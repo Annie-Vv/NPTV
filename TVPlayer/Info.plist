@@ -46,7 +46,7 @@
 		<true/>
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>用于播放局域网内的直播源</string>
+	<string>用于播放局域网内的直播源，以及搜索同一 Wi-Fi 下的电视、盒子进行 DLNA 投屏</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

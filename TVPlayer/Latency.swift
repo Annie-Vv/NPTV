@@ -14,6 +14,7 @@ final class Latency {
 
     static let timeout = -1          // 超时 / 失败
     private var results: [String: (ms: Int, at: Date)] = [:]
+    private var v6: [String: Bool] = [:]
     private var queue: [String] = []
     private var running = Set<String>()
     private let maxRunning = 4
@@ -32,6 +33,17 @@ final class Latency {
 
     /// 缓存里的结果：nil = 还没测；-1 = 超时；其他 = 毫秒
     func value(_ url: String) -> Int? { results[url]?.ms }
+
+    /// 这条线路是不是走 IPv6 连上的（nil = 还不知道）。地址本身是 IPv6 的直接判定。
+    func isIPv6(_ url: String) -> Bool? {
+        if Self.literalV6(url) { return true }
+        return v6[url]
+    }
+
+    nonisolated static func literalV6(_ url: String) -> Bool {
+        guard let h = URL(string: url)?.host else { return url.contains("://[") }
+        return h.contains(":")
+    }
 
     func isMeasuring(_ url: String) -> Bool { running.contains(url) || queue.contains(url) }
 
@@ -60,32 +72,40 @@ final class Latency {
             running.insert(u)
             let s = session
             Task { [weak self] in
-                let ms = await Self.measure(u, session: s)
-                self?.finish(u, ms)
+                let r = await Self.measure(u, session: s)
+                self?.finish(u, r.ms, r.v6)
             }
         }
     }
 
-    private func finish(_ url: String, _ ms: Int) {
+    private func finish(_ url: String, _ ms: Int, _ isV6: Bool?) {
         running.remove(url)
         results[url] = (ms, Date())
+        if let b = isV6 { v6[url] = b }
         changed.send(url)
         pump()
     }
 
-    private nonisolated static func measure(_ s: String, session: URLSession) async -> Int {
-        guard let u = URL(string: s) ?? URL(string: s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s) else { return -1 }
+    private nonisolated static func measure(_ s: String, session: URLSession) async -> (ms: Int, v6: Bool?) {
+        guard let u = URL(string: s) ?? URL(string: s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s) else { return (-1, nil) }
         var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         req.setValue("Mozilla/5.0 (iPhone) TVPlayer", forHTTPHeaderField: "User-Agent")
+        let catcher = MetricsCatcher()
         let t0 = Date()
         do {
-            let (bytes, resp) = try await session.bytes(for: req)
+            let (bytes, resp) = try await session.bytes(for: req, delegate: catcher)
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             bytes.task.cancel()
-            if let h = resp as? HTTPURLResponse, h.statusCode >= 400 { return -1 }
-            return max(ms, 1)
+            // 连接用的是哪个地址：系统在任务结束后才给，最多等 0.5 秒
+            var v6: Bool?
+            for _ in 0..<10 {
+                if let a = catcher.remote { v6 = a.contains(":"); break }
+                try? await Task.sleep(nanoseconds: 50_000_000)
+            }
+            if let h = resp as? HTTPURLResponse, h.statusCode >= 400 { return (-1, v6) }
+            return (max(ms, 1), v6)
         } catch {
-            return -1
+            return (-1, catcher.remote.map { $0.contains(":") })
         }
     }
 
@@ -112,28 +132,51 @@ struct LatencyBadge: View {
     /// 出现时自动测速
     var auto = true
     @State private var ms: Int?
+    @State private var v6 = false
 
     var body: some View {
         HStack(spacing: 3) {
             Circle().fill(Latency.color(ms)).frame(width: 5, height: 5)
-            Text(Latency.text(ms))
+            Text(StreamProto.isHTTP(url) ? Latency.text(ms) : StreamProto.label(url))
                 .font(.system(size: compact ? 9 : 11, weight: .semibold).monospacedDigit())
                 .lineLimit(1)
+            if v6 {
+                Text("IPv6")
+                    .font(.system(size: compact ? 8 : 9, weight: .heavy))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 3).padding(.vertical, 1)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(Color(red: 0.2, green: 0.55, blue: 1)))
+            }
         }
         .foregroundColor(.white)
         .padding(.horizontal, compact ? 5 : 7).padding(.vertical, compact ? 2 : 3)
         .background(Capsule().fill(Color.black.opacity(0.5)))
         .onAppear {
             ms = Latency.shared.value(url)
+            v6 = Latency.shared.isIPv6(url) ?? false
             if auto { Latency.shared.request(url) }
         }
         .onDisappear { if auto { Latency.shared.cancel(url) } }
         .onReceive(Latency.shared.changed.filter { [url] u in u == url }.receive(on: RunLoop.main)) { _ in
             ms = Latency.shared.value(url)
+            v6 = Latency.shared.isIPv6(url) ?? false
         }
         .onChange(of: url) { u in
             ms = Latency.shared.value(u)
+            v6 = Latency.shared.isIPv6(u) ?? false
             if auto { Latency.shared.request(u) }
         }
+    }
+}
+
+/// 记下这次请求实际连到的服务器地址（判断走的是不是 IPv6）
+final class MetricsCatcher: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var addr: String?
+    var remote: String? { lock.lock(); defer { lock.unlock() }; return addr }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
+        let a = metrics.transactionMetrics.last(where: { $0.remoteAddress != nil })?.remoteAddress
+        lock.lock(); addr = a; lock.unlock()
     }
 }

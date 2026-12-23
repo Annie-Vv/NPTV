@@ -3,72 +3,95 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var store: Store
 
+    private var version: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let b = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        return b.isEmpty ? v : "\(v) (\(b))"
+    }
+
     var body: some View {
         NavigationView {
             Form {
+                // 顶部：App 卡片 + 本机播放能力一览
                 Section {
-                    Picker(L("外观"), selection: $store.appearance) {
-                        ForEach(Appearance.allCases) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    NavigationLink { LanguageSettingsView().environmentObject(store) } label: {
-                        HStack {
-                            Label(L("语言"), systemImage: "globe")
-                            Spacer()
-                            Text((AppLanguage(rawValue: store.language) ?? .system).nativeName).foregroundColor(.secondary)
-                        }
-                    }
-                } header: { Text(L("外观与语言")) } footer: { Text(L("默认跟随系统的深色 / 浅色模式和系统语言。播放页始终是深色。")) }
-                Section {
-                    Toggle(isOn: $store.liveActivity) {
-                        Label(L("灵动岛与锁屏实时显示"), systemImage: "capsule.inset.filled")
-                    }
-                } header: { Text(L("实时活动")) } footer: {
-                    Text(L("播放时在灵动岛和锁屏显示频道、正在播的节目和进度，换台、换节目自动更新，退出播放就消失。需要 iOS 16.2 以上，并在系统设置里允许 NPTV 的“实时活动”。"))
+                    SettingsHeader(version: version)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
                 }
+
                 Section {
-                    NavigationLink { GestureSettingsView().environmentObject(store) } label: {
-                        Label(L("换台与滑动手势"), systemImage: "hand.draw")
+                    NavigationLink { PlaybackSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("播放内核与解码"), "cpu", .red, value: store.kernel.title)
                     }
                     NavigationLink { EnhanceSettingsView().environmentObject(store) } label: {
-                        HStack {
-                            Label(L("画面增强"), systemImage: "wand.and.stars")
-                            Spacer()
-                            Text(store.enhanceOn ? L("已启用") : L("已关闭")).foregroundColor(.secondary)
-                        }
+                        SettingRow(L("画面增强"), "wand.and.stars", .purple, value: store.enhanceOn ? L("已启用") : L("已关闭"))
+                    }
+                    NavigationLink { GestureSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("换台与滑动手势"), "hand.draw.fill", .orange)
                     }
                     Picker(selection: $store.fitMode) {
                         ForEach(FitMode.allCases) { Text($0.title).tag($0) }
                     } label: {
-                        Label(L("横屏画面"), systemImage: "aspectratio")
+                        SettingRow(L("横屏画面"), "aspectratio.fill", .blue)
                     }
                     Toggle(isOn: $store.backgroundPlay) {
-                        Label(L("后台播放"), systemImage: "speaker.wave.2.circle")
+                        SettingRow(L("后台播放"), "speaker.wave.2.fill", .green)
+                    }
+                    Toggle(isOn: $store.autoPiP) {
+                        SettingRow(L("回到桌面自动画中画"), "pip.fill", .teal)
                     }
                 } header: { Text(L("播放")) } footer: {
-                    Text(L("横屏画面：适应＝完整显示，可能有黑边；填充＝等比放大铺满屏幕，裁掉一点边缘；拉伸＝拉满屏幕，不裁切。后台播放：回到桌面或锁屏后继续播放声音，可在锁屏和控制中心暂停、换台。"))
+                    Text(L("后台播放：回到桌面或锁屏继续播声音，锁屏和控制中心可暂停、换台。自动画中画：播放中回到桌面时自动变成小窗。"))
                 }
+
                 Section {
-                    Toggle(L("频道预览图"), isOn: $store.previews)
-                    Toggle(L("仅在 Wi-Fi 下更新预览图"), isOn: $store.previewsWifiOnly).disabled(!store.previews)
-                } header: { Text(L("频道列表")) } footer: {
-                    Text(L("预览图是后台连一下线路截的画面：屏幕上看得到的台每 5 分钟更新，其他台 30 分钟更新一次。每张大约用 2–4 MB 流量，建议只在 Wi-Fi 下更新。频道卡片右上角是线路延迟，10 分钟测一次。"))
+                    Picker(selection: $store.appearance) {
+                        ForEach(Appearance.allCases) { Text($0.title).tag($0) }
+                    } label: {
+                        SettingRow(L("外观"), "circle.lefthalf.filled", .indigo)
+                    }
+                    NavigationLink { LanguageSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("语言"), "globe", .blue, value: (AppLanguage(rawValue: store.language) ?? .system).nativeName)
+                    }
+                    Toggle(isOn: $store.liveActivity) {
+                        SettingRow(L("灵动岛与锁屏实时显示"), "capsule.inset.filled", .pink)
+                    }
+                } header: { Text(L("外观与显示")) } footer: {
+                    Text(L("实时活动需要 iOS 16.2 以上，并在系统设置里允许 NPTV 的“实时活动”。播放页始终是深色。"))
                 }
+
+                Section {
+                    Toggle(isOn: $store.previews) {
+                        SettingRow(L("频道预览图"), "photo.on.rectangle.angled", .cyan)
+                    }
+                    Toggle(isOn: $store.previewsWifiOnly) {
+                        SettingRow(L("仅在 Wi-Fi 下更新预览图"), "wifi", .blue)
+                    }
+                    .disabled(!store.previews)
+                } header: { Text(L("频道列表")) } footer: {
+                    Text(L("屏幕上看得到的台每 5 分钟截一次图，其他台 30 分钟一次，每张约 2–4 MB 流量。卡片右上角是线路延迟，走 IPv6 的线路会标 IPv6。"))
+                }
+
                 Section {
                     NavigationLink { StorageSettingsView() } label: {
-                        Label(L("存储与缓存"), systemImage: "internaldrive")
+                        SettingRow(L("存储与缓存"), "internaldrive.fill", .gray)
                     }
-                    Button(L("清除最近观看")) { store.recents = [] }
-                    Button(L("重置线路记忆")) { store.preferredLine = [:] }
+                    Button { store.recents = [] } label: {
+                        SettingRow(L("清除最近观看"), "clock.arrow.circlepath", .orange)
+                    }
+                    Button { store.preferredLine = [:] } label: {
+                        SettingRow(L("重置线路记忆"), "arrow.triangle.branch", .orange)
+                    }
                 } header: { Text(L("存储")) }
-                Section(L("关于")) {
+
+                Section {
                     LabeledRow(L("频道数"), "\(store.channels.count)")
                     LabeledRow(L("有节目单的频道"), "\(store.channels.filter { !store.programmes(for: $0).isEmpty }.count)")
                     LabeledRow(L("上次刷新"), store.lastRefresh.map { Fmt.hm.string(from: $0) } ?? "—")
-                    LabeledRow(L("版本"), Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "")
+                    LabeledRow(L("版本"), version)
                     UpdateSettingsRows()
-                    Text(L("线路出错或卡住会自动换下一条线路；播放时屏幕左/中/右三块可以分别滑动调亮度、换台、音量（可在“换台与滑动手势”里改），横屏左滑打开频道列表，竖屏向右滑返回。"))
-                        .font(.footnote).foregroundColor(.secondary)
+                } header: { Text(L("关于")) } footer: {
+                    Text(L("线路出错或卡住会自动换下一条；播放时左 / 中 / 右三块可分别滑动调亮度、换台、音量，横屏左滑打开频道列表，竖屏向右滑返回。"))
                 }
             }
             .modifier(ClearList())
@@ -76,6 +99,198 @@ struct SettingsView: View {
             .navigationTitle(L("设置"))
         }
         .navigationViewStyle(.stack)
+    }
+}
+
+/// 设置行：彩色图标块 + 标题 + 当前值
+struct SettingRow: View {
+    let title: String
+    let icon: String
+    let color: Color
+    var value: String?
+
+    init(_ title: String, _ icon: String, _ color: Color, value: String? = nil) {
+        self.title = title; self.icon = icon; self.color = color; self.value = value
+    }
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 29, height: 29)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(color))
+            Text(title).foregroundColor(.primary)
+            if let v = value {
+                Spacer(minLength: 8)
+                Text(v).foregroundColor(.secondary).lineLimit(1)
+            }
+        }
+    }
+}
+
+/// 设置页顶部卡片
+struct SettingsHeader: View {
+    let version: String
+    @State private var v6 = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 14) {
+                AppIconImage().frame(width: 58, height: 58)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("NPTV")
+                        .font(.system(size: 26, weight: .heavy, design: .rounded))
+                        .foregroundStyle(LinearGradient(colors: [Color(red: 1, green: 0.3, blue: 0.35), Color(red: 0.62, green: 0.35, blue: 1)],
+                                                        startPoint: .leading, endPoint: .trailing))
+                    Text("v\(version)").font(.subheadline).foregroundColor(.secondary)
+                }
+                Spacer()
+            }
+            // 本机能力
+            FlowChips(items: chips)
+        }
+        .padding(16)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+        .onAppear { v6 = Capability.hasGlobalIPv6() }
+    }
+
+    private var chips: [(String, Bool)] {
+        [
+            ("HLS · HTTP · RTMP · RTSP", true),
+            ("H.264 " + L("硬解"), Capability.h264Hardware),
+            ("H.265 " + L("硬解"), Capability.hevcHardware),
+            ("HDR · HLG", Capability.hdrDisplay),
+            (L("画中画"), Capability.pip),
+            ("AirPlay · DLNA", true),
+            ("IPv6", v6),
+        ]
+    }
+}
+
+/// 自动换行的能力标签
+struct FlowChips: View {
+    let items: [(String, Bool)]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(rows, id: \.self) { row in
+                HStack(spacing: 6) {
+                    ForEach(row, id: \.self) { i in chip(items[i].0, items[i].1) }
+                }
+            }
+        }
+    }
+    // 简单按字数分行，避免引入 iOS 16 的 Layout
+    private var rows: [[Int]] {
+        var out: [[Int]] = [[]]
+        var w = 0
+        for (i, it) in items.enumerated() {
+            let len = it.0.count + 4
+            if w + len > 34 && !out[out.count - 1].isEmpty { out.append([]); w = 0 }
+            out[out.count - 1].append(i); w += len
+        }
+        return out
+    }
+    private func chip(_ t: String, _ ok: Bool) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: ok ? "checkmark" : "minus").font(.system(size: 8, weight: .heavy))
+            Text(t).font(.system(size: 11, weight: .semibold)).lineLimit(1)
+        }
+        .foregroundColor(ok ? Color(red: 0.95, green: 0.3, blue: 0.4) : .secondary)
+        .padding(.horizontal, 8).padding(.vertical, 4)
+        .background(Capsule().fill(ok ? Color.red.opacity(0.12) : Color.secondary.opacity(0.12)))
+    }
+}
+
+/// 读 App 图标
+struct AppIconImage: View {
+    var body: some View {
+        Group {
+            if let img = Self.icon {
+                Image(uiImage: img).resizable()
+            } else {
+                LinearGradient(colors: [.red, .purple], startPoint: .topLeading, endPoint: .bottomTrailing)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+    }
+    static let icon: UIImage? = {
+        guard let icons = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+              let primary = icons["CFBundlePrimaryIcon"] as? [String: Any],
+              let files = primary["CFBundleIconFiles"] as? [String],
+              let name = files.last else { return UIImage(named: "AppIcon") }
+        return UIImage(named: name)
+    }()
+}
+
+/// 播放内核与解码
+struct PlaybackSettingsView: View {
+    @EnvironmentObject var store: Store
+    @State private var v6 = false
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(PlayKernel.allCases) { k in
+                    Button { store.kernel = k } label: {
+                        HStack(alignment: .top, spacing: 12) {
+                            Image(systemName: store.kernel == k ? "checkmark.circle.fill" : "circle")
+                                .font(.title3)
+                                .foregroundColor(store.kernel == k ? .red : .secondary)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(k.title).foregroundColor(.primary).font(.body.weight(.medium))
+                                Text(k.detail).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                        .padding(.vertical, 3)
+                    }
+                }
+            } header: { Text(L("播放内核")) } footer: {
+                Text(L("切换后从下一次起播开始生效。画面增强和 VLC 线路的画中画需要 VLC 内核，开启时会自动使用 VLC。"))
+            }
+
+            Section {
+                Toggle(isOn: $store.hwDecode) {
+                    SettingRow(L("硬件解码"), "cpu.fill", .red)
+                }
+            } header: { Text(L("解码")) } footer: {
+                Text(L("H.264 / H.265（HEVC）用手机的视频解码芯片解码，省电、不发热，4K 也流畅。系统内核始终硬解；关闭后 VLC 改用软件解码，只在个别线路花屏时再试。"))
+            }
+
+            Section {
+                CapRow(L("流媒体协议"), "HLS · HTTP(S) · RTMP · RTSP · UDP/RTP · MMS · SRT", true)
+                CapRow(L("H.264 硬件解码"), Capability.h264Hardware ? L("支持") : L("不支持"), Capability.h264Hardware)
+                CapRow(L("H.265 硬件解码"), Capability.hevcHardware ? L("支持") : L("不支持"), Capability.hevcHardware)
+                CapRow("4K", L("支持（3840×2160）"), true)
+                CapRow(L("HDR10 / HLG 显示"), Capability.hdrDisplay ? L("支持（系统内核的 HLS 线路）") : L("这台设备不支持"), Capability.hdrDisplay)
+                CapRow(L("画中画"), Capability.pip ? L("支持") : L("不支持"), Capability.pip)
+                CapRow("AirPlay", L("系统内核投画面，VLC 投声音"), true)
+                CapRow("DLNA", L("投到同一 Wi-Fi 的电视、盒子"), true)
+                CapRow(L("IPv6 网络"), v6 ? L("当前网络有 IPv6") : L("当前网络没有 IPv6"), v6)
+            } header: { Text(L("本机播放能力")) } footer: {
+                Text(L("HDR / HLG 只有系统内核能按原样显示；VLC 播放的 HDR 线路会转成普通画面。播放时视频右上角会标出分辨率、编码、HDR 和当前内核。"))
+            }
+        }
+        .modifier(ClearList())
+        .background(AppBackground())
+        .navigationTitle(L("播放内核与解码"))
+        .onAppear { v6 = Capability.hasGlobalIPv6() }
+    }
+}
+
+struct CapRow: View {
+    let title: String
+    let value: String
+    let ok: Bool
+    init(_ t: String, _ v: String, _ ok: Bool) { title = t; value = v; self.ok = ok }
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: ok ? "checkmark.circle.fill" : "xmark.circle")
+                .foregroundColor(ok ? .green : .secondary)
+            Text(title)
+            Spacer(minLength: 8)
+            Text(value).font(.footnote).foregroundColor(.secondary).multilineTextAlignment(.trailing)
+        }
     }
 }
 

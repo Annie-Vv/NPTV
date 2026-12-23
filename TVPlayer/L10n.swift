@@ -83,8 +83,11 @@ enum L10n {
     static func lookup(_ zh: String) -> String {
         let c = code
         if c == "zh-Hans" { return zh }
-        guard let i = index[c], let row = L10nTable.table[zh], i < row.count, !row[i].isEmpty else { return zh }
-        return row[i]
+        guard let i = index[c], let row = L10nTable.table[zh] else { return zh }
+        if i < row.count, !row[i].isEmpty { return row[i] }
+        // 新加的文字还没有这门语言：用英文
+        if row.count > 1, !row[1].isEmpty { return row[1] }
+        return zh
     }
 }
 

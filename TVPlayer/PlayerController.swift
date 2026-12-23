@@ -3,9 +3,14 @@ import UIKit
 import SwiftUI
 import AVFoundation
 import MediaPlayer
+import AVKit
+import CoreMedia
 import MobileVLCKit
 
-/// 播放引擎：VLC 内核，HLS / HTTP-TS（udpxy）/ HEVC 4K 都能播。
+/// 播放引擎：两个内核。
+/// 系统内核（AVPlayer）：HLS 线路默认用它，硬件解码，HDR10 / HLG / 杜比视界原生显示，画中画、AirPlay 投画面。
+/// VLC 内核：HTTP-TS（udpxy）、RTMP、RTSP、UDP/RTP 组播转发、TS 里的 H.265 等系统播不了的都交给它（VideoToolbox 硬解）。
+/// 系统内核播不了的线路自动退回 VLC 再试，不算换线。
 /// 线路出错或卡住超过 10 秒自动切下一条线路。
 /// 所有 @Published 只在值真的变化时才赋值：播放中每秒好几次的时间回调不会让界面（菜单、面板）反复重绘闪烁。
 @MainActor
@@ -25,6 +30,21 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 增强是否真的在跑
     @Published private(set) var enhanceActive = false
 
+    enum Core { case vlc, system }
+    /// 当前用的内核
+    @Published private(set) var core: Core = .vlc
+    /// 当前线路的编码和动态范围（H.265 · HLG 之类）
+    @Published private(set) var format = StreamFormat()
+    /// 画中画进行中
+    @Published private(set) var pipActive = false
+    /// AirPlay 投画面中
+    @Published private(set) var externalActive = false
+    /// 画中画里点“还原”：重新打开播放页
+    var restoreUI: (() -> Void)?
+    /// 播放页是否在屏幕上（关掉播放页但画中画还在时继续播）
+    var screenVisible = false
+    let pip = PiPHub()
+
     /// 换台用的频道列表（播放页设置；锁屏 / 耳机 / 控制中心的上一首、下一首也用它）
     var zapList: [Channel] = []
 
@@ -32,6 +52,19 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     let videoView = UIView()
     private let vlcView = UIView()
     private let enhancedView = EnhancedVideoView(frame: .zero)
+    private let sysView = PlayerLayerView(frame: .zero)
+    // 系统内核
+    private var sys: AVPlayer?
+    private var sysObs: [NSKeyValueObservation] = []
+    private var sysTimeObs: Any?
+    private var sysNotes: [NSObjectProtocol] = []
+    private var lastSysTime = CMTime.invalid
+    private var vlcOnly = Set<String>()     // 系统内核播不了的线路，之后直接用 VLC
+    // VLC 画中画：把 VLC 画面交给 AVSampleBufferDisplayLayer
+    private var pipTap = false
+    private var pipTapFailed = false
+    private var pendingPiP = 0              // 等画面出来后自动开画中画（剩余尝试次数）
+    private var restoring = false
     private var player = VLCMediaPlayer()
     private var holder = UIView()            // 当前播放器的画面容器；旧播放器带着旧容器在后台回收
     private var lastProgress = Date()
@@ -59,7 +92,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         super.init()
         videoView.backgroundColor = .black
         videoView.isUserInteractionEnabled = false
-        for v in [vlcView, enhancedView] as [UIView] {
+        for v in [vlcView, enhancedView, sysView] as [UIView] {
             v.frame = videoView.bounds
             v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             v.isUserInteractionEnabled = false
@@ -67,10 +100,20 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         }
         vlcView.backgroundColor = .black
         enhancedView.isHidden = true
+        sysView.isHidden = true
         holder = makeHolder()
         player.drawable = holder
         player.delegate = self
         activateAudio()
+        pip.onActive = { [weak self] on in self?.pipChanged(on) }
+        pip.onRestore = { [weak self] in
+            self?.restoring = true
+            self?.restoreUI?()
+        }
+        pip.onSetPlaying = { [weak self] play in
+            guard let self = self else { return }
+            if play != self.engineIsPlaying { self.togglePause() }
+        }
         thermalObserver = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
                                                                  object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.checkThermal() }
@@ -101,7 +144,12 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     // MARK: 只在变化时发布
 
     private func setStatus(_ s: String) { if status != s { status = s } }
-    private func setPlaying(_ v: Bool) { if isPlaying != v { isPlaying = v } }
+    private func setPlaying(_ v: Bool) {
+        if isPlaying != v { isPlaying = v }
+        pip.setPaused(!v && userPaused)
+    }
+    private func setFormat(_ f: StreamFormat) { if format != f { format = f } }
+    private func setExternal(_ v: Bool) { if externalActive != v { externalActive = v } }
     private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
     private func setVideoSize(_ v: CGSize) { if videoSize != v { videoSize = v } }
     private func setLine(_ i: Int) { if lineIndex != i { lineIndex = i } }
@@ -131,6 +179,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private var shouldTap: Bool {
+        // VLC 画中画：后台也要继续把画面交出来
+        if pipTap, !pipTapFailed, Enhance.tapAvailable, #available(iOS 17.0, *) { return true }
         guard !inBackground, store?.enhanceOn == true, wantSR || wantFI, !unsupportedHere else { return false }
         guard #available(iOS 26.0, *) else { return false }
         return (wantSR && Enhance.superResDevice) || (wantFI && Enhance.frameInterpDevice)
@@ -154,7 +204,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.want(superRes: wantSR, frameInterp: wantFI) }
             return
         }
-        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil {
+        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil || core == .system {
             start(c.urls[lineIndex])
         } else {
             rebuildPlayer(tap: shouldTap)
@@ -170,7 +220,18 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
         player.delegate = self
         tapMode = false
-        if useTap, #available(iOS 26.0, *) {
+        let enhanceWanted = (wantSR || wantFI) && store?.enhanceOn == true && !unsupportedHere && !inBackground
+        if useTap, !enhanceWanted, #available(iOS 17.0, *) {
+            // 只为画中画：画面原样送进显示层
+            let t = VLCFrameTap()
+            let renderer = FrameRenderer(renderer: enhancedView.displayLayer.sampleBufferRenderer)
+            t.onFrame = { pb in renderer.show(pb) }
+            if t.attach(to: player) {
+                tap = t; tapMode = true
+            } else {
+                pipTap = false; pipTapFailed = true
+            }
+        } else if useTap, #available(iOS 26.0, *) {
             let t = VLCFrameTap()
             let renderer = FrameRenderer(renderer: enhancedView.displayLayer.sampleBufferRenderer)
             let e = EnhanceEngine(renderer: renderer)
@@ -250,6 +311,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     func play(_ c: Channel, line: Int? = nil) {
         let isNewChannel = channel?.name != c.name
+        // 换台时如果不在画中画，回到普通渲染（省电）
+        if isNewChannel && !pipActive { pipTap = false }
         if channel != c { channel = c }
         userPaused = false
         resumeOnForeground = false
@@ -272,21 +335,59 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         store?.markRecent(c)
     }
 
+    /// 这条线路用不用系统内核
+    private func wantsSystem(_ s: String) -> Bool {
+        if wantSR || wantFI || pipTap { return false }   // 画面增强、VLC 画中画都需要 VLC 交出画面
+        if vlcOnly.contains(s) { return false }
+        switch store?.kernel ?? .auto {
+        case .vlc: return false
+        case .auto: return StreamProto.isHLS(s)
+        case .system: return StreamProto.isHTTP(s)
+        }
+    }
+
+    private func setCore(_ e: Core) {
+        if core != e { core = e }
+        sysView.isHidden = e != .system
+        if e == .system {
+            vlcView.isHidden = true
+            enhancedView.isHidden = true
+        }
+        pip.use(system: e == .system, playerLayer: sysView.playerLayer, sampleLayer: enhancedView.displayLayer,
+                sampleReady: tapMode, auto: (store?.autoPiP ?? true) && (e == .system || pipTap))
+    }
+
     private func start(_ s: String) {
+        retireSystem()
+        setFormat(StreamFormat())
+        if wantsSystem(s), let url = URL(string: s) {
+            if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC
+            startSystem(url, raw: s)
+            return
+        }
         let useTap = shouldTap
         rebuildPlayer(tap: useTap)   // 每次起播都换新播放器，旧的在后台回收，换台/换线不再卡主线程
+        setCore(.vlc)
         guard let url = URL(string: s) else { nextLine(reason: L("地址无效")); return }
         activateAudio()
         setupRemote()
         let m = VLCMedia(url: url)
         // 网络缓冲 1.5 秒：起播快，同时能扛住小抖动
-        m.addOptions([
+        var opts: [String: Any] = [
             "network-caching": 1500,
             "live-caching": 1500,
             "clock-jitter": 0,
             "clock-synchro": 0,
             "http-reconnect": true,
-        ])
+        ]
+        // 硬件解码：H.264 / H.265 走 VideoToolbox，不支持的编码再用软解
+        opts["codec"] = (store?.hwDecode ?? true) ? "videotoolbox,avcodec,all" : "avcodec,all"
+        switch StreamProto.scheme(s) {
+        case "rtsp": opts["rtsp-tcp"] = true
+        case "rtmp", "rtmps": opts["rtmp-caching"] = 1500   // 旧版 VLC 选项，不认识会忽略
+        default: break
+        }
+        m.addOptions(opts)
         player.media = m
         setStatus(lineLabel + " " + L("连接中…"))
         setPlaying(false)
@@ -296,6 +397,208 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         lastProgress = Date()
         player.play()
         startWatchdog()
+    }
+
+    // MARK: 系统内核（AVPlayer）
+
+    private func startSystem(_ url: URL, raw: String) {
+        activateAudio()
+        setupRemote()
+        let item = AVPlayerItem(url: url)
+        item.preferredForwardBufferDuration = 3   // 直播：少缓冲一点，起播快、延迟低
+        item.preferredPeakBitRate = 0             // 不限码率：4K / 高码率档位也能选
+        let p = AVPlayer(playerItem: item)
+        p.allowsExternalPlayback = true            // AirPlay 投画面
+        p.usesExternalPlaybackWhileExternalScreenIsActive = true
+        p.automaticallyWaitsToMinimizeStalling = true
+        sys = p
+        sysView.playerLayer.player = p
+        setCore(.system)
+        sysObs = [
+            item.observe(\.status, options: [.new]) { [weak self] it, _ in
+                let st = it.status
+                Task { @MainActor in self?.sysStatus(st, raw: raw) }
+            },
+            item.observe(\.presentationSize, options: [.new]) { [weak self] it, _ in
+                let sz = it.presentationSize
+                Task { @MainActor in self?.sysSize(sz) }
+            },
+            p.observe(\.timeControlStatus, options: [.new]) { [weak self] pl, _ in
+                let st = pl.timeControlStatus
+                Task { @MainActor in self?.sysTCS(st) }
+            },
+            p.observe(\.isExternalPlaybackActive, options: [.new]) { [weak self] pl, _ in
+                let on = pl.isExternalPlaybackActive
+                Task { @MainActor in self?.setExternal(on) }
+            },
+        ]
+        sysTimeObs = p.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 2), queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.sysTick() }
+        }
+        let nc = NotificationCenter.default
+        sysNotes = [
+            nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.sysFailed(raw: raw) }
+            },
+            nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self = self, self.core == .system, self.currentURL == raw else { return }
+                    self.nextLine(reason: L("线路中断"))
+                }
+            },
+        ]
+        setStatus(lineLabel + " " + L("连接中…"))
+        setPlaying(false)
+        setBuffering(true)
+        setVideoSize(.zero)
+        startedAt = Date()
+        lastProgress = Date()
+        p.play()
+        startWatchdog()
+    }
+
+    private func retireSystem() {
+        guard let p = sys else { return }
+        sysObs.forEach { $0.invalidate() }
+        sysObs = []
+        if let o = sysTimeObs { p.removeTimeObserver(o) }
+        sysTimeObs = nil
+        sysNotes.forEach { NotificationCenter.default.removeObserver($0) }
+        sysNotes = []
+        p.pause()
+        p.replaceCurrentItem(with: nil)
+        sysView.playerLayer.player = nil
+        sys = nil
+        lastSysTime = .invalid
+        setExternal(false)
+    }
+
+    private func sysStatus(_ st: AVPlayerItem.Status, raw: String) {
+        guard core == .system, currentURL == raw else { return }
+        if st == .failed { sysFailed(raw: raw) }
+        else if st == .readyToPlay { readSysFormat() }
+    }
+
+    /// 系统内核播不了（比如 TS 里的 H.265、奇怪的封装），同一条线路换 VLC 再试，不算换线
+    private func sysFailed(raw: String) {
+        guard core == .system, currentURL == raw else { return }
+        vlcOnly.insert(raw)
+        start(raw)
+    }
+
+    private func sysTCS(_ st: AVPlayer.TimeControlStatus) {
+        guard core == .system else { return }
+        switch st {
+        case .playing: setBuffering(false)
+        case .waitingToPlayAtSpecifiedRate: if !isPlaying { setBuffering(true) }
+        case .paused: setPlaying(false)
+        @unknown default: break
+        }
+    }
+
+    private func sysTick() {
+        guard core == .system, let p = sys, p.timeControlStatus == .playing else { return }
+        let t = p.currentTime()
+        if t == lastSysTime { return }
+        lastSysTime = t
+        progressed()
+        if videoSize.height <= 0, let sz = p.currentItem?.presentationSize, sz.height > 0 { sysSize(sz) }
+        let res = videoSize.height > 0 ? " · \(Int(videoSize.height))p" : ""
+        setStatus(lineLabel + res)
+    }
+
+    private func sysSize(_ s: CGSize) {
+        guard core == .system, s.height > 0, s != videoSize else { return }
+        setVideoSize(s)
+        if let c = channel {
+            let info = VideoInfo(channel: c.name, width: Int(s.width), height: Int(s.height), fps: sysFPS())
+            if store?.nowVideo != info { store?.nowVideo = info }
+        }
+        readSysFormat()
+    }
+
+    private func sysFPS() -> Double {
+        guard let tracks = sys?.currentItem?.tracks else { return 0 }
+        for t in tracks {
+            if let a = t.assetTrack, a.mediaType == .video, a.nominalFrameRate > 0 { return Double(a.nominalFrameRate) }
+        }
+        return 0
+    }
+
+    /// 编码和动态范围：先看视频轨的格式描述，HLS 拿不到时看当前档位的属性
+    private func readSysFormat() {
+        guard let item = sys?.currentItem else { return }
+        for t in item.tracks {
+            guard let a = t.assetTrack, a.mediaType == .video, !a.formatDescriptions.isEmpty else { continue }
+            let fds = a.formatDescriptions as! [CMFormatDescription]
+            if let fd = fds.first { setFormat(StreamFormat.from(fd)); return }
+        }
+        guard let asset = item.asset as? AVURLAsset else { return }
+        let vs = asset.variants
+        guard !vs.isEmpty else { return }
+        let h = videoSize.height
+        let v = vs.first(where: { ($0.videoAttributes?.presentationSize.height ?? 0) == h && h > 0 })
+            ?? vs.max(by: { ($0.peakBitRate ?? 0) < ($1.peakBitRate ?? 0) })
+        guard let attrs = v?.videoAttributes else { return }
+        var f = StreamFormat()
+        if let cc = attrs.codecTypes.first { f.codec = StreamFormat.codecName(StreamFormat.fourCC(cc.uint32Value)) }
+        switch attrs.videoRange {
+        case .pq: f.range = "HDR10"
+        case .hlg: f.range = "HLG"
+        default: f.range = "SDR"
+        }
+        setFormat(f)
+    }
+
+    // MARK: 画中画
+
+    var pipSupported: Bool { PiPHub.supported }
+
+    /// 播放页的画中画按钮。返回要提示给用户的文字（nil = 不用提示）
+    @discardableResult
+    func togglePiP() -> String? {
+        if pipActive { pip.stop(); return nil }
+        guard channel != nil else { return nil }
+        guard PiPHub.supported else { return L("这台设备不支持画中画") }
+        if core == .system || tapMode {
+            if tapMode { pipTap = true }   // 画面增强中开画中画：到后台也保持交出画面
+            pip.start()
+            if !pip.possible { pendingPiP = 10; tryPendingPiP() }
+            return nil
+        }
+        // VLC 线路：切到“把画面交出来”的模式（重连一下当前线路），画面出来后自动进入画中画
+        guard #available(iOS 17.0, *), Enhance.tapAvailable, !pipTapFailed else { return L("这条线路暂时不支持画中画") }
+        pipTap = true
+        if let c = channel, c.urls.indices.contains(lineIndex) { start(c.urls[lineIndex]) }
+        guard tapMode else { pipTap = false; return L("这条线路暂时不支持画中画") }
+        pendingPiP = 25
+        tryPendingPiP()
+        return L("正在准备画中画…")
+    }
+
+    private func tryPendingPiP() {
+        guard pendingPiP > 0, !pipActive, channel != nil else { pendingPiP = 0; return }
+        if pip.possible {
+            pendingPiP = 0
+            pip.start()
+            return
+        }
+        pendingPiP -= 1
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            self?.tryPendingPiP()
+        }
+    }
+
+    private func pipChanged(_ on: Bool) {
+        if pipActive != on { pipActive = on }
+        if on {
+            Thumbs.shared.paused = true
+            return
+        }
+        // 画中画关掉了：如果播放页也不在（之前关掉了播放页），就停止播放；点“还原”回来的不停
+        if !screenVisible && !restoring { stop() }
+        restoring = false
     }
 
     var lineLabel: String {
@@ -341,6 +644,12 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     func stop() {
         watchdog?.invalidate()
+        pendingPiP = 0
+        pipTap = false
+        if pipActive { pip.stop() }
+        retireSystem()
+        setFormat(StreamFormat())
+        setCore(.vlc)
         if player.media != nil || tapMode {
             if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.stop(); e.renderer.clear() }
             retirePlayer()
@@ -366,10 +675,21 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         channel = nil
     }
 
+    /// 内核是不是正在播
+    var engineIsPlaying: Bool {
+        core == .system ? (sys?.rate ?? 0) > 0 : player.isPlaying
+    }
+
+    private func pauseEngine() {
+        if core == .system { sys?.pause() } else { player.pause() }
+    }
+
+    private var hasMedia: Bool { core == .system ? sys != nil : player.media != nil }
+
     func togglePause() {
-        if player.isPlaying {
-            player.pause()
+        if engineIsPlaying {
             userPaused = true
+            pauseEngine()
             setPlaying(false)
         } else {
             resume()
@@ -378,12 +698,13 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func resume() {
-        guard player.media != nil else { return }
+        guard hasMedia else { return }
         userPaused = false
         lastProgress = Date()
         startedAt = Date()
         activateAudio()
-        player.play()
+        if core == .system { sys?.play() } else { player.play() }
+        pip.setPaused(false)
     }
 
     // MARK: 后台播放
@@ -392,11 +713,13 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     func enterBackground() {
         guard channel != nil, !inBackground else { return }
         inBackground = true
+        // 画中画中：什么都不动，继续播
+        if pipActive || pip.isActive { return }
         let allow = store?.backgroundPlay ?? true
         if !allow {
-            if player.isPlaying {
-                player.pause()
+            if engineIsPlaying {
                 userPaused = true
+                pauseEngine()
                 setPlaying(false)
                 resumeOnForeground = true
             }
@@ -405,8 +728,17 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             LiveNow.end()
             return
         }
+        // 系统内核：画面层和播放器断开，系统才会让声音在后台继续播
+        // （等一下再断开：自动画中画是在这之后才报告开始的）
+        if core == .system {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard let self = self, self.inBackground, !self.pipActive, !self.pip.isActive, self.core == .system else { return }
+                self.sysView.playerLayer.player = nil
+            }
+        }
         // 继续播声音；画面增强先停掉（后台不能用 GPU），回到前台再恢复
-        if tapMode, let c = channel, c.urls.indices.contains(lineIndex) {
+        if tapMode, !pipTap, let c = channel, c.urls.indices.contains(lineIndex) {
             start(c.urls[lineIndex])
         }
     }
@@ -415,6 +747,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     func enterForeground() {
         guard inBackground else { return }
         inBackground = false
+        if core == .system, let p = sys, sysView.playerLayer.player !== p { sysView.playerLayer.player = p }
         guard channel != nil else { return }
         if resumeOnForeground {
             resumeOnForeground = false
@@ -431,8 +764,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func remote(_ r: Remote) -> MPRemoteCommandHandlerStatus {
         guard channel != nil else { return .noActionableNowPlayingItem }
         switch r {
-        case .play: if !player.isPlaying { togglePause() }
-        case .pause: if player.isPlaying { togglePause() }
+        case .play: if !engineIsPlaying { togglePause() }
+        case .pause: if engineIsPlaying { togglePause() }
         case .toggle: togglePause()
         case .next: zap(1)
         case .previous: zap(-1)
@@ -502,11 +835,13 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func check() {
-        guard channel != nil, player.media != nil else { return }
+        guard channel != nil, hasMedia else { return }
         pushLive()
         if userPaused { return }
         let idle = Date().timeIntervalSince(lastProgress)
         // 起播 15 秒内没画面，或播放中卡住 10 秒，换线
+        // 系统内核 10 秒没起来：同一条线路换 VLC 再试一次
+        if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 10, let u = currentURL { sysFailed(raw: u); return }
         if !isPlaying && Date().timeIntervalSince(startedAt) > 15 { nextLine(reason: L("连接超时")) }
         else if isPlaying && idle > 10 { nextLine(reason: L("画面卡住")) }
     }
@@ -521,7 +856,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         Task { @MainActor in self.handleTime() }
     }
 
-    private func handleTime() {
+    /// 画面在走：第一次走起来时记住这条能播的线路
+    private func progressed() {
         lastProgress = Date()
         if !isPlaying {
             setPlaying(true)
@@ -533,9 +869,15 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             }
             pushLive()
         }
+    }
+
+    private func handleTime() {
+        guard core == .vlc else { return }
+        progressed()
         let s = player.videoSize
         if s != videoSize {
             setVideoSize(s)
+            setFormat(vlcFormat())
             if let c = channel, s.height > 0 {
                 let info = VideoInfo(channel: c.name, width: Int(s.width), height: Int(s.height),
                                      fps: tap?.fps ?? mediaFPS())
@@ -582,7 +924,19 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         return 0
     }
 
+    /// VLC 线路的编码（VLC 会把 HDR 转成普通画面显示，所以不标 HDR）
+    private func vlcFormat() -> StreamFormat {
+        guard let tracks = player.media?.tracksInformation else { return StreamFormat() }
+        for t in tracks {
+            guard let d = t as? [AnyHashable: Any], (d["type"] as? String) == "video" else { continue }
+            let cc = (d["codec"] as? NSNumber)?.uint32Value ?? 0
+            return StreamFormat(codec: StreamFormat.codecName(StreamFormat.vlcFourCC(cc)), range: "")
+        }
+        return StreamFormat()
+    }
+
     private func handleState() {
+        guard core == .vlc else { return }
         switch player.state {
         case .error: nextLine(reason: L("线路出错"))
         case .ended: nextLine(reason: L("线路中断"))

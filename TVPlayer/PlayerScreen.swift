@@ -149,7 +149,7 @@ struct PlayerBody: View {
     @State private var hud: (icon: String, value: CGFloat)?
     @State private var isLand = Orientation.isLandscape
 
-    enum Panel { case enhance, lines }
+    enum Panel { case enhance, lines, cast }
 
     /// 窗口真实安全区（整个页面忽略了安全区，GeometryReader 量出来是 0）
     static var inset: UIEdgeInsets {
@@ -317,9 +317,11 @@ struct PlayerBody: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 3) {
                     statusLine(font: .caption)
+                    FormatBadges(player: player)
                     if store.enhanceOn && !player.enhanceStatus.isEmpty { enhanceBadge }
                 }
                 .padding(.top, 4)
+                topIcons.padding(.leading, 6)
             }
             .padding(.horizontal, 40).padding(.top, 16)
             .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
@@ -379,7 +381,19 @@ struct PlayerBody: View {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.body.weight(.semibold))
                         .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
                 }
+                FormatBadges(player: player)
                 Spacer()
+                if player.pipSupported {
+                    Button { pipTapped() } label: {
+                        Image(systemName: player.pipActive ? "pip.exit" : "pip.enter").font(.body.weight(.semibold))
+                            .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                    }
+                }
+                Button { openPanel(.cast) } label: {
+                    Image(systemName: castIcon).font(.body.weight(.semibold))
+                        .foregroundColor(casting ? Self.castTint : .white)
+                        .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                }
                 Button { Orientation.set(landscape: true); scheduleHide() } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right").font(.body.weight(.semibold))
                         .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
@@ -388,6 +402,36 @@ struct PlayerBody: View {
             .padding(.horizontal, 12).padding(.bottom, 10)
         }
         .foregroundColor(.white)
+    }
+
+    // MARK: 画中画 / 投屏
+
+    static let castTint = Color(red: 1, green: 0.38, blue: 0.48)
+    @ObservedObject var dlna = DLNA.shared
+    private var casting: Bool { player.externalActive || dlna.current != nil }
+    private var castIcon: String { casting ? "tv.inset.filled" : "airplayvideo" }
+
+    private func pipTapped() {
+        if let msg = player.togglePiP() { flash(msg) }
+        scheduleHide()
+    }
+
+    /// 横屏右上角：画中画、投屏
+    private var topIcons: some View {
+        HStack(spacing: 4) {
+            if player.pipSupported {
+                Button { pipTapped() } label: {
+                    Image(systemName: player.pipActive ? "pip.exit" : "pip.enter").font(.title3)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+            }
+            Button { openPanel(.cast) } label: {
+                Image(systemName: castIcon).font(.title3)
+                    .foregroundColor(casting ? Self.castTint : .white)
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+        }
+        .buttonStyle(PressStyle())
     }
 
     /// 状态（线路 · 分辨率）+ 当前线路延迟
@@ -583,6 +627,8 @@ struct PlayerBody: View {
                                      flash(L("画面增强：") + L("关"))
                                  },
                                  onClose: { closePanel() })
+                case .cast:
+                    CastPanel(player: player, onClose: { closePanel() }, flash: { flash($0) })
                 case .lines:
                     if let c = player.channel {
                         LinesPanel(channel: c, current: player.lineIndex,
@@ -761,7 +807,16 @@ struct LinesPanel: View {
                                     .foregroundColor(item.offset == current ? .red : .white.opacity(0.6))
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(LF("线路 %@", "\(item.offset + 1)")).font(.subheadline.weight(.semibold))
-                                    Text(host(item.element)).font(.caption2).foregroundColor(.white.opacity(0.55)).lineLimit(1)
+                                    HStack(spacing: 4) {
+                                        let proto = StreamProto.label(item.element)
+                                        if !proto.isEmpty {
+                                            Text(proto).font(.system(size: 9, weight: .bold))
+                                                .padding(.horizontal, 4).padding(.vertical, 1)
+                                                .background(RoundedRectangle(cornerRadius: 3).stroke(Color.white.opacity(0.4), lineWidth: 0.8))
+                                        }
+                                        Text(host(item.element)).font(.caption2).lineLimit(1)
+                                    }
+                                    .foregroundColor(.white.opacity(0.55))
                                 }
                                 Spacer(minLength: 6)
                                 LatencyBadge(url: item.element)
@@ -776,7 +831,7 @@ struct LinesPanel: View {
                 }
             }
             .frame(maxHeight: 320)
-            Text(L("延迟是手机连到线路服务器的响应时间，越小起播越快。")).font(.caption2).foregroundColor(.white.opacity(0.55))
+            Text(L("延迟是手机连到线路服务器的响应时间，越小起播越快。测速后走 IPv6 连接的线路会标 IPv6。")).font(.caption2).foregroundColor(.white.opacity(0.55))
         }
         .foregroundColor(.white)
         .padding(18)
@@ -787,6 +842,158 @@ struct LinesPanel: View {
         guard let url = URL(string: u), let h = url.host else { return "" }
         if let p = url.port { return "\(h):\(p)" }
         return h
+    }
+}
+
+/// 当前线路的格式标签：4K / 1080p · H.265 · HDR10 / HLG · 内核
+struct FormatBadges: View {
+    @ObservedObject var player: PlayerController
+
+    var body: some View {
+        HStack(spacing: 4) {
+            let h = Int(player.videoSize.height)
+            if h >= 2000 { tag("4K", gold: true) }
+            else if h >= 1400 { tag("2K") }
+            else if h > 0 { tag("\(h)p") }
+            if !player.format.codec.isEmpty { tag(player.format.codec) }
+            if player.format.isHDR { tag(player.format.range, gold: true) }
+            if player.channel != nil { tag(player.core == .system ? L("系统") : "VLC", dim: true) }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func tag(_ t: String, gold: Bool = false, dim: Bool = false) -> some View {
+        Text(t)
+            .font(.system(size: 9, weight: .heavy))
+            .foregroundColor(gold ? .black : .white.opacity(dim ? 0.7 : 0.95))
+            .padding(.horizontal, 5).padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(gold ? Color(red: 1, green: 0.82, blue: 0.35) : Color.black.opacity(0.45))
+            )
+            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).stroke(Color.white.opacity(gold ? 0 : 0.25), lineWidth: 0.6))
+            .lineLimit(1)
+    }
+}
+
+/// 投屏面板：AirPlay（系统）+ DLNA（电视 / 盒子）
+struct CastPanel: View {
+    @ObservedObject var player: PlayerController
+    @ObservedObject var dlna = DLNA.shared
+    let onClose: () -> Void
+    let flash: (String) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(L("投屏"), systemImage: "airplayvideo").font(.headline)
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark").font(.footnote.weight(.bold)).padding(8)
+                        .background(Circle().fill(Color.white.opacity(0.12)))
+                }
+            }
+
+            // AirPlay
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.1))
+                    RoutePicker().frame(width: 30, height: 30)
+                }
+                .frame(width: 44, height: 44)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("AirPlay").font(.body.weight(.semibold))
+                    Text(airplayHint).font(.caption).foregroundColor(.white.opacity(0.6)).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                if player.externalActive {
+                    Text(L("投屏中")).font(.caption.weight(.bold)).foregroundColor(PlayerScreen.castTint)
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.06)))
+
+            // DLNA
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("DLNA").font(.body.weight(.semibold))
+                    Text(L("电视 / 盒子")).font(.caption).foregroundColor(.white.opacity(0.6))
+                    Spacer()
+                    Button { dlna.search() } label: {
+                        HStack(spacing: 5) {
+                            if dlna.searching { ProgressView().scaleEffect(0.7).tint(.white) }
+                            else { Image(systemName: "arrow.clockwise") }
+                            Text(dlna.searching ? L("搜索中") : L("搜索设备"))
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 6)
+                        .background(Capsule().fill(Color.white.opacity(0.12)))
+                    }
+                    .disabled(dlna.searching)
+                }
+                if let cur = dlna.current {
+                    HStack {
+                        Image(systemName: "tv.inset.filled").foregroundColor(PlayerScreen.castTint)
+                        Text(LF("正在投到 %@", cur.name)).font(.subheadline).lineLimit(1)
+                        Spacer()
+                        Button { dlna.stop() } label: {
+                            Text(L("停止投屏")).font(.caption.weight(.bold)).foregroundColor(.red)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Capsule().fill(Color.white.opacity(0.1)))
+                        }
+                    }
+                }
+                ScrollView {
+                    VStack(spacing: 6) {
+                        ForEach(dlna.devices) { d in
+                            Button { cast(d) } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "tv").frame(width: 22)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(d.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                        if !d.model.isEmpty {
+                                            Text(d.model).font(.caption2).foregroundColor(.white.opacity(0.55)).lineLimit(1)
+                                        }
+                                    }
+                                    Spacer()
+                                    if dlna.current == d { Image(systemName: "checkmark").foregroundColor(PlayerScreen.castTint) }
+                                    else if dlna.busy { ProgressView().scaleEffect(0.7).tint(.white) }
+                                }
+                                .padding(.horizontal, 12).padding(.vertical, 10)
+                                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.06)))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(PressStyle())
+                            .disabled(dlna.busy)
+                        }
+                    }
+                }
+                .frame(maxHeight: 200)
+                if let m = dlna.message {
+                    Text(m).font(.caption).foregroundColor(.white.opacity(0.7)).fixedSize(horizontal: false, vertical: true)
+                } else if dlna.devices.isEmpty && !dlna.searching {
+                    Text(L("点“搜索设备”查找同一 Wi-Fi 下支持 DLNA 的电视、盒子。投过去后由电视自己拉流播放。"))
+                        .font(.caption).foregroundColor(.white.opacity(0.55)).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(12)
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.06)))
+        }
+        .foregroundColor(.white)
+        .padding(18)
+        .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
+        .onAppear { if dlna.devices.isEmpty { dlna.search() } }
+    }
+
+    private var airplayHint: String {
+        player.core == .system
+            ? L("当前线路用系统内核，投到 Apple TV / 支持 AirPlay 的电视会投画面")
+            : L("当前线路用 VLC 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA")
+    }
+
+    private func cast(_ d: DLNADevice) {
+        guard let u = player.currentURL else { return }
+        dlna.cast(u, title: player.channel?.name ?? "NPTV", to: d)
     }
 }
 

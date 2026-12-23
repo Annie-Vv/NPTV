@@ -57,7 +57,7 @@ enum M3UParser {
             } else if line.contains(","), !line.contains("#genre#") {
                 // txt 格式：名称,地址
                 let parts = line.split(separator: ",", maxSplits: 1).map(String.init)
-                guard parts.count == 2, parts[1].hasPrefix("http") || parts[1].hasPrefix("rtmp") || parts[1].hasPrefix("rtsp") else { continue }
+                guard parts.count == 2, StreamProto.isStream(parts[1]) else { continue }
                 let name = parts[0]
                 for u in parts[1].components(separatedBy: "#") where !u.isEmpty {
                     if var c = map[name] { c.urls.append(u); map[name] = c }
@@ -74,5 +74,28 @@ enum M3UParser {
         guard let end = rest.firstIndex(of: "\"") else { return nil }
         let v = String(rest[..<end])
         return v.isEmpty ? nil : v
+    }
+}
+
+/// 支持的流媒体协议
+enum StreamProto {
+    static let schemes = ["http", "https", "rtmp", "rtmps", "rtsp", "rtp", "udp", "mms", "mmsh", "srt"]
+    static func isStream(_ s: String) -> Bool {
+        let l = s.lowercased()
+        return schemes.contains { l.hasPrefix($0 + "://") }
+    }
+    static func scheme(_ s: String) -> String { URL(string: s)?.scheme?.lowercased() ?? "" }
+    static func isHTTP(_ s: String) -> Bool { let x = scheme(s); return x == "http" || x == "https" }
+    /// HLS：地址里带 .m3u8
+    static func isHLS(_ s: String) -> Bool { isHTTP(s) && s.lowercased().contains(".m3u8") }
+    /// 显示用的协议名
+    static func label(_ s: String) -> String {
+        let x = scheme(s)
+        if isHLS(s) { return "HLS" }
+        switch x {
+        case "http", "https": return "HTTP"
+        case "": return ""
+        default: return x.uppercased()
+        }
     }
 }

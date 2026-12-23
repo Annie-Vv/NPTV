@@ -95,3 +95,19 @@ enum Appearance: String, CaseIterable, Identifiable {
         }
     }
 }
+
+/// 播放内核
+enum PlayKernel: String, CaseIterable, Identifiable {
+    case auto = "自动"
+    case vlc = "VLC"
+    case system = "系统"
+    var id: String { rawValue }
+    var title: String { L(rawValue) }
+    var detail: String {
+        switch self {
+        case .auto: return L("HLS 线路用系统内核（HDR、画中画、AirPlay 投屏），其他协议和系统播不了的线路自动交给 VLC")
+        case .vlc: return L("全部用 VLC：兼容性最好，HTTP-TS、RTMP、RTSP、组播转发都能播")
+        case .system: return L("尽量用系统内核（AVPlayer）：HDR / 杜比视界原生显示，播不了时仍会退回 VLC")
+        }
+    }
+}
