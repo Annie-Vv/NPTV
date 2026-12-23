@@ -1,9 +1,9 @@
 {
-  "version": "1.7.0",
-  "build": 13,
-  "minBuild": 13,
+  "version": "1.7.1",
+  "build": 14,
+  "minBuild": 14,
   "force": true,
-  "notes": "• 双内核播放：HLS 用系统内核（硬解、HDR10 / HLG、画中画、AirPlay），其他协议用 VLC\n• 支持 HLS、HTTP、RTMP、RTSP、UDP/RTP 组播转发\n• 画中画、AirPlay / DLNA 投屏\n• 线路显示 IPv6 标识\n• 设置和订阅页全新设计",
+  "notes": "• 修复换台时串音（旧频道的声音残留）\n• 换台更快，减少卡顿转圈\n• 画中画画面和声音同步，换台后小窗跟着切换\n• 双内核播放、HDR10 / HLG、画中画、AirPlay / DLNA 投屏、IPv6 标识",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "date": "2026-12-24"
 }
