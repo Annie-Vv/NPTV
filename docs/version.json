@@ -1,9 +1,9 @@
 {
-  "version": "1.6.1",
-  "build": 10,
-  "minBuild": 10,
+  "version": "1.6.2",
+  "build": 11,
+  "minBuild": 11,
   "force": true,
-  "notes": "• 优化订阅与节目单加载\n• 更新检查改用 NPTV 官方地址",
+  "notes": "• 横屏控制栏按钮点按更灵敏\n• 竖屏滑动返回更跟手、更流畅\n• 从后台划掉 App 后灵动岛自动消失",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "date": "2026-12-23"
 }
