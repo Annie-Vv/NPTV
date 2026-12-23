@@ -37,6 +37,19 @@ enum LiveNow {
         last = nil
     }
 
+    /// 从后台划掉 App 时调用：系统只给很短时间，这里同步等最多 1.5 秒把灵动岛 / 锁屏实时活动关掉
+    nonisolated static func endAllBlocking() {
+        guard #available(iOS 16.2, *) else { return }
+        let sem = DispatchSemaphore(value: 0)
+        Task.detached(priority: .userInitiated) {
+            for a in Activity<NowPlayingAttributes>.activities {
+                await a.end(nil, dismissalPolicy: .immediate)
+            }
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 1.5)
+    }
+
     /// 启动时清掉上次异常退出留下的
     static func endAll() {
         guard #available(iOS 16.2, *) else { return }

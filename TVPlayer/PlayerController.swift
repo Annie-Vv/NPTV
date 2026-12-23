@@ -374,7 +374,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
                 setPlaying(false)
                 resumeOnForeground = true
             }
-            pushLive()
+            // 后台不播放时 App 很快会被系统挂起，挂起后再被划掉系统不会通知我们，
+            // 所以这时就把灵动岛收掉，回到前台继续播放时再显示
+            LiveNow.end()
             return
         }
         // 继续播声音；画面增强先停掉（后台不能用 GPU），回到前台再恢复
@@ -392,6 +394,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             resumeOnForeground = false
             resume()
         }
+        pushLive()
         if shouldTap != tapMode { applyEnhance() }
     }
 
@@ -458,6 +461,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func pushLive() {
         updateNowPlaying()
         guard let c = channel, let st = store, st.liveActivity else { return }
+        // 在后台暂停了：App 随时会被挂起，挂起后被划掉不会有通知，先收掉灵动岛
+        if inBackground && !isPlaying && userPaused { LiveNow.end(); return }
         let nn = st.nowNext(c)
         let q = videoSize.height > 0 ? "\(Int(videoSize.height))p" : ""
         LiveNow.show(channel: c.name, now: nn.now, next: nn.next, playing: isPlaying, quality: q)

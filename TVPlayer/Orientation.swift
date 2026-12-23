@@ -5,6 +5,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         Self.lock
     }
+
+    /// 在后台播放时从多任务里划掉 App：关掉灵动岛 / 锁屏实时活动，不留残影
+    func applicationWillTerminate(_ application: UIApplication) {
+        LiveNow.endAllBlocking()
+    }
 }
 
 /// 横竖屏切换（iOS 16+ 用新接口，iOS 15 用旧办法）

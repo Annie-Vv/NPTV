@@ -22,14 +22,12 @@ struct RootView: View {
     @State private var playing: Channel?
     @State private var zapList: [Channel] = []
     /// 播放页返回手势的进度（0 = 播放页盖住，1 = 滑走）
-    @State private var coverDrag: CGFloat = 0
+    @State private var coverDrag = CoverDrag()
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        tabs
-            // 播放页往右拖时，下面的频道列表从略小、略暗慢慢恢复，像系统返回一样
-            .scaleEffect(playing == nil ? 1 : 0.94 + 0.06 * coverDrag)
-            .overlay(Color.black.opacity(playing == nil ? 0 : 0.35 * (1 - coverDrag)).allowsHitTesting(false).ignoresSafeArea())
+        // 播放页往右拖时，下面的频道列表从略小、略暗慢慢恢复，像系统返回一样（只有这一层跟着手势刷新）
+        CoverScale(drag: coverDrag, active: playing != nil, content: tabs)
             .background(AppBackground())
             .overlay(UpdateLayer())
             .id(store.language)   // 换语言：整个界面重建，所有文字立即更新
@@ -64,9 +62,9 @@ struct RootView: View {
             }
             .fullScreenCover(item: $playing, onDismiss: {
                 player.stop()
-                coverDrag = 0
+                coverDrag.progress = 0
             }) { _ in
-                PlayerScreen(player: player, channels: zapList.isEmpty ? store.channels : zapList, dragProgress: $coverDrag)
+                PlayerScreen(player: player, channels: zapList.isEmpty ? store.channels : zapList, drag: coverDrag)
                     .environmentObject(store)
                     .liquidGlassVersion(.v27)
                     .modifier(ClearCover())

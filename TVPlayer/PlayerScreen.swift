@@ -1,11 +1,141 @@
 import SwiftUI
 
+/// 返回手势的状态。普通 class、不是 ObservableObject：拖动时改它不会让播放页重新计算
+final class BackDragState {
+    /// nil 还没判断，true 是返回手势，false 不是
+    var active: Bool?
+    /// 增强 / 线路面板开着时不响应返回手势
+    var panelOpen = false
+}
+
+/// 播放页往右拖时下面频道列表的缩放进度（0 = 播放页盖住，1 = 滑走）。
+/// 只有 CoverScale 订阅它，拖动时首页那一大堆频道卡片不会每帧重算
+final class CoverDrag: ObservableObject {
+    @Published var progress: CGFloat = 0
+}
+
+/// 频道列表跟着返回手势从略小、略暗恢复，像系统返回一样
+struct CoverScale<Content: View>: View {
+    @ObservedObject var drag: CoverDrag
+    let active: Bool
+    let content: Content
+
+    var body: some View {
+        content
+            .scaleEffect(active ? 0.94 + 0.06 * drag.progress : 1)
+            .overlay(Color.black.opacity(active ? 0.35 * (1 - drag.progress) : 0)
+                        .allowsHitTesting(false).ignoresSafeArea())
+    }
+}
+
+/// 播放页外壳：只负责竖屏返回手势（位移 + 边缘阴影）。
+/// 真正的播放页在 PlayerBody 里，拖动时它的输入不变，SwiftUI 不会每帧重算视频、节目单和频道列表，跟手更顺
 struct PlayerScreen: View {
+    let player: PlayerController
+    let channels: [Channel]
+    let drag: CoverDrag
+    @Environment(\.dismiss) private var dismiss
+    @State private var back = BackDragState()
+    @State private var dragX: CGFloat = 0
+    @State private var isLand = Orientation.isLandscape
+
+    var body: some View {
+        GeometryReader { geo in
+            let land = geo.size.width > geo.size.height
+            ZStack(alignment: .topLeading) {
+                PlayerBody(player: player, channels: channels, back: back)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                // 左边缘感应条：节目单 / 频道列表会吃掉横向滑动，贴着左边缘起手的一律当返回手势
+                if !land {
+                    let top = PlayerBody.inset.top + geo.size.width * 9 / 16
+                    Color.clear
+                        .frame(width: 22, height: max(geo.size.height - top, 0))
+                        .contentShape(Rectangle())
+                        .gesture(backGesture(width: geo.size.width, edge: true))
+                        .offset(y: top)
+                }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            // 便宜的边缘阴影：一条渐变，不对整页（含视频）做实时阴影和圆角裁切
+            .background(alignment: .leading) {
+                LinearGradient(colors: [.clear, .black.opacity(0.35)], startPoint: .leading, endPoint: .trailing)
+                    .frame(width: 18)
+                    .offset(x: -18)
+                    .opacity(dragX > 0 ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+            .offset(x: land ? 0 : dragX)
+            .simultaneousGesture(backGesture(width: geo.size.width, edge: false))
+        }
+        .ignoresSafeArea()
+        .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                isLand = Orientation.isLandscape
+                if isLand { resetBack() }
+            }
+        }
+    }
+
+    // MARK: 竖屏返回：手指拖着整个播放页往右走，松手超过 25% 或往右甩就返回，否则弹回
+
+    private func backGesture(width: CGFloat, edge: Bool) -> some Gesture {
+        DragGesture(minimumDistance: edge ? 4 : 10, coordinateSpace: .global)
+            .onChanged { v in
+                guard !isLand, !back.panelOpen else { return }
+                let dx = v.translation.width
+                let dy = v.translation.height
+                if back.active == nil {
+                    let fromEdge = edge || v.startLocation.x < 36
+                    if dx > 0 && (fromEdge || abs(dx) > abs(dy) * 1.3) {
+                        back.active = true
+                    } else if abs(dy) > 10 || dx < -8 {
+                        back.active = false
+                    }
+                }
+                guard back.active == true else { return }
+                // 往左拖有阻尼，往右跟手
+                let x = dx >= 0 ? dx : -pow(-dx, 0.6)
+                var t = Transaction()
+                t.disablesAnimations = true
+                withTransaction(t) { dragX = x }
+                drag.progress = min(max(x / max(width, 1), 0), 1)
+            }
+            .onEnded { v in
+                let was = back.active
+                back.active = nil
+                guard was == true, !isLand else { return }
+                let predicted = v.predictedEndTranslation.width
+                let speedOK = predicted - v.translation.width > 60   // 松手时还在往右甩
+                if dragX > width * 0.25 || (speedOK && predicted > width * 0.4 && dragX > 16) {
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        dragX = width
+                        drag.progress = 1
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        var t = Transaction()
+                        t.disablesAnimations = true
+                        withTransaction(t) { dismiss() }
+                    }
+                } else {
+                    resetBack()
+                }
+            }
+    }
+
+    private func resetBack() {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+            dragX = 0
+            drag.progress = 0
+        }
+    }
+}
+
+/// 真正的播放页
+struct PlayerBody: View {
     @EnvironmentObject var store: Store
     @ObservedObject var player: PlayerController
     let channels: [Channel]
-    /// 返回手势进度（0 = 盖住整个屏幕，1 = 完全滑走）。频道列表页跟着轻微放大、变亮
-    @Binding var dragProgress: CGFloat
+    let back: BackDragState
     @Environment(\.dismiss) private var dismiss
     @State private var showControls = true
     @State private var showList = false
@@ -18,9 +148,6 @@ struct PlayerScreen: View {
     @State private var dragStartValue: CGFloat = 0
     @State private var hud: (icon: String, value: CGFloat)?
     @State private var isLand = Orientation.isLandscape
-    // 竖屏返回手势
-    @State private var dragX: CGFloat = 0
-    @State private var backDrag: Bool?    // nil 还没判断，true 是返回手势，false 不是
 
     enum Panel { case enhance, lines }
 
@@ -53,17 +180,14 @@ struct PlayerScreen: View {
                 if let p = panel { panelView(p, land: land).transition(.opacity) }
             }
             .frame(width: geo.size.width, height: geo.size.height)
-            .clipShape(RoundedRectangle(cornerRadius: dragX > 0 ? 28 : 0, style: .continuous))
-            .shadow(color: .black.opacity(dragX > 0 ? 0.35 : 0), radius: 18, x: -4, y: 0)
-            .offset(x: land ? 0 : dragX)
-            .simultaneousGesture(backGesture(width: geo.size.width))
         }
         .ignoresSafeArea()
         .statusBarHidden(isLand)
+        // 横屏：底部 / 边缘的系统手势让位给控制栏（点按钮不会被系统先拦一下），并隐藏底部横条
+        .modifier(LandscapeSystemGestures(on: isLand))
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 isLand = Orientation.isLandscape
-                if isLand { resetBack() }
             }
         }
         .preferredColorScheme(.dark)
@@ -71,6 +195,7 @@ struct PlayerScreen: View {
             player.zapList = channels
             scheduleHide()
         }
+        .onChange(of: panel) { p in back.panelOpen = p != nil }
         // 总开关关掉：立即停止增强
         .onChange(of: store.enhanceOn) { on in
             if !on {
@@ -83,56 +208,6 @@ struct PlayerScreen: View {
             if !st.isEmpty && st != L("画面增强准备中…") { flash(st) }
         }
         .onDisappear { Orientation.set(landscape: false); Orientation.unlock() }
-    }
-
-    // MARK: 竖屏返回：手指拖着整个播放页往右走，松手超过 35% 或甩得快就返回，否则弹回
-
-    private func backGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 10, coordinateSpace: .global)
-            .onChanged { v in
-                guard !isLand, panel == nil else { return }
-                let dx = v.translation.width
-                let dy = v.translation.height
-                if backDrag == nil {
-                    let fromEdge = v.startLocation.x < 30
-                    if dx > 0 && (fromEdge || abs(dx) > abs(dy) * 1.6) {
-                        backDrag = true
-                    } else if abs(dy) > 8 || dx < -8 {
-                        backDrag = false
-                    }
-                }
-                guard backDrag == true else { return }
-                // 往左拖有阻尼，往右跟手
-                let x = dx >= 0 ? dx : -pow(-dx, 0.6)
-                dragX = x
-                dragProgress = min(max(x / max(width, 1), 0), 1)
-            }
-            .onEnded { v in
-                let was = backDrag
-                backDrag = nil
-                guard was == true, !isLand else { return }
-                let predicted = v.predictedEndTranslation.width
-                if dragX > width * 0.35 || (predicted > width * 0.6 && dragX > 24) {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.92)) {
-                        dragX = width
-                        dragProgress = 1
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.26) {
-                        var t = Transaction()
-                        t.disablesAnimations = true
-                        withTransaction(t) { dismiss() }
-                    }
-                } else {
-                    resetBack()
-                }
-            }
-    }
-
-    private func resetBack() {
-        withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
-            dragX = 0
-            dragProgress = 0
-        }
     }
 
     // MARK: 视频区域（竖屏在上方 16:9，横屏铺满整个屏幕）
@@ -179,7 +254,7 @@ struct PlayerScreen: View {
     private func swipe(size: CGSize, land: Bool) -> some Gesture {
         DragGesture(minimumDistance: 12)
             .onChanged { v in
-                if backDrag == true { return }
+                if back.active == true { return }
                 if dragZone == nil {
                     guard abs(v.translation.height) > abs(v.translation.width) else { return }
                     let x = v.startLocation.x / max(size.width, 1)
@@ -249,7 +324,7 @@ struct PlayerScreen: View {
             .padding(.horizontal, 40).padding(.top, 16)
             .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
             Spacer()
-            HStack(spacing: 26) {
+            HStack(spacing: 6) {
                 ctl("chevron.up", L("上一台")) { zap(-1) }
                 ctl(player.isPlaying ? "pause.fill" : "play.fill", player.isPlaying ? L("暂停") : L("播放")) { player.togglePause() }
                 ctl("chevron.down", L("下一台")) { zap(1) }
@@ -269,9 +344,13 @@ struct PlayerScreen: View {
                 ctl("list.bullet", L("频道")) { withAnimation { showList = true } }
                 ctl("rectangle.portrait", L("竖屏")) { Orientation.set(landscape: false) }
             }
-            .padding(.horizontal, 26).padding(.vertical, 10)
+            .padding(.horizontal, 20).padding(.vertical, 6)
             .liquidGlass(shape: .capsule, opacity: 0.45)
-            .padding(.bottom, 18)
+            // 按钮之间的空隙也算控制栏：点到空隙不会穿透到视频把控制栏关掉，只重新计时
+            .contentShape(Capsule())
+            .onTapGesture { scheduleHide() }
+            // 抬到底部横条（系统手势区）上面，避免点按钮先被系统拦住
+            .padding(.bottom, max(Self.inset.bottom, 12) + 8)
             .frame(maxWidth: .infinity)
         }
         .foregroundColor(.white)
@@ -443,9 +522,13 @@ struct PlayerScreen: View {
         Button { action(); scheduleHide() } label: {
             VStack(spacing: 4) {
                 Image(systemName: icon).font(.title3)
+                    .frame(height: 24)
                 Text(label).font(.caption2).lineLimit(1)
             }
             .foregroundColor(tint ?? .white)
+            // 整块都能点（以前只有图标和文字的笔画能点到，点偏一点就没反应）
+            .frame(minWidth: 56, minHeight: 54)
+            .contentShape(Rectangle())
         }
         .buttonStyle(PressStyle())
     }
@@ -738,4 +821,18 @@ struct ClearCoverBackground: UIViewRepresentable {
         return v
     }
     func updateUIView(_ uiView: UIView, context: Context) {}
+}
+
+/// 横屏播放时：屏幕边缘（尤其底部横条附近）的系统手势要滑两次才触发，点控制栏立刻响应；同时隐藏底部横条
+struct LandscapeSystemGestures: ViewModifier {
+    let on: Bool
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content
+                .defersSystemGestures(on: on ? .all : [])
+                .persistentSystemOverlays(on ? .hidden : .automatic)
+        } else {
+            content
+        }
+    }
 }
