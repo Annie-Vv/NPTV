@@ -1,9 +1,9 @@
 {
-  "version": "1.7.1",
-  "build": 14,
-  "minBuild": 14,
+  "version": "1.7.2",
+  "build": 15,
+  "minBuild": 15,
   "force": true,
-  "notes": "• 修复换台时串音（旧频道的声音残留）\n• 换台更快，减少卡顿转圈\n• 画中画画面和声音同步，换台后小窗跟着切换\n• 双内核播放、HDR10 / HLG、画中画、AirPlay / DLNA 投屏、IPv6 标识",
+  "notes": "• 换台更快：默认全部用 VLC 直接起播，不再等内核切换；线路坏了 8 秒内自动换线\n• 新增频道分组：长按频道加入分组，播放页频道列表可按分组切换\n• 新增全局画面比例（原始 / 16:9 / 4:3 / 21:9 / 铺满 / 拉伸）和分辨率上限\n• 修复换台串音、画中画不同步",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "date": "2026-12-24"
 }
