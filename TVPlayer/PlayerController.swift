@@ -33,6 +33,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private let vlcView = UIView()
     private let enhancedView = EnhancedVideoView(frame: .zero)
     private var player = VLCMediaPlayer()
+    private var holder = UIView()            // 当前播放器的画面容器；旧播放器带着旧容器在后台回收
     private var lastProgress = Date()
     private var startedAt = Date()
     private var watchdog: Timer?
@@ -44,7 +45,6 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var tapMode = false
     private var tap: VLCFrameTap?
     private var engine: AnyObject?          // EnhanceEngine（iOS 26）
-    private var retired: [AnyObject] = []   // 旧的回调对象多留一会儿，防止 VLC 线程还在用
     private var unsupportedHere = false     // 这个频道已判定不支持，换台前不再尝试
     private var thermalObserver: NSObjectProtocol?
 
@@ -67,13 +67,35 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         }
         vlcView.backgroundColor = .black
         enhancedView.isHidden = true
-        player.drawable = vlcView
+        holder = makeHolder()
+        player.drawable = holder
         player.delegate = self
         activateAudio()
         thermalObserver = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
                                                                  object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.checkThermal() }
         }
+    }
+
+    private func makeHolder() -> UIView {
+        let h = UIView(frame: vlcView.bounds)
+        h.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        h.isUserInteractionEnabled = false
+        h.backgroundColor = .clear
+        vlcView.addSubview(h)
+        return h
+    }
+
+    /// 换下当前播放器：主线程不等待，stop/销毁都在后台
+    private func retirePlayer() {
+        var keep: [AnyObject] = []
+        if let t = tap { t.onFrame = nil; keep.append(t) }
+        if let e = engine { keep.append(e) }
+        let old = player, oldHolder = holder
+        oldHolder.isHidden = true
+        player = VLCMediaPlayer()
+        holder = makeHolder()
+        VLCReaper.retire(old, keep: keep) { oldHolder.removeFromSuperview() }
     }
 
     // MARK: 只在变化时发布
@@ -141,16 +163,11 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     /// 重建 VLC 播放器：普通渲染 或 帧回调模式
     private func rebuildPlayer(tap useTap: Bool) {
-        player.stop()
-        player.delegate = nil
-        if let t = tap { t.onFrame = nil; retired.append(t) }
         if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.stop(); e.renderer.clear() }
-        if let e = engine { retired.append(e) }
-        if retired.count > 8 { retired.removeFirst(retired.count - 8) }
+        retirePlayer()
         tap = nil; engine = nil
         setEnhanceActive(false)
 
-        player = VLCMediaPlayer()
         player.delegate = self
         tapMode = false
         if useTap, #available(iOS 26.0, *) {
@@ -176,7 +193,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
                 setWant(false, false)
             }
         }
-        if !tapMode { player.drawable = vlcView }
+        if !tapMode { player.drawable = holder }
         vlcView.isHidden = tapMode
         enhancedView.isHidden = !tapMode
     }
@@ -257,7 +274,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     private func start(_ s: String) {
         let useTap = shouldTap
-        if useTap || tapMode { rebuildPlayer(tap: useTap) } else { player.stop() }
+        rebuildPlayer(tap: useTap)   // 每次起播都换新播放器，旧的在后台回收，换台/换线不再卡主线程
         guard let url = URL(string: s) else { nextLine(reason: L("地址无效")); return }
         activateAudio()
         setupRemote()
@@ -324,7 +341,16 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     func stop() {
         watchdog?.invalidate()
-        player.stop()
+        if player.media != nil || tapMode {
+            if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.stop(); e.renderer.clear() }
+            retirePlayer()
+            tap = nil; engine = nil; tapMode = false
+            setEnhanceActive(false)
+            player.delegate = self
+            player.drawable = holder
+            vlcView.isHidden = false
+            enhancedView.isHidden = true
+        }
         setPlaying(false)
         setBuffering(false)
         userPaused = false

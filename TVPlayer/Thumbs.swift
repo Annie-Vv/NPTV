@@ -165,7 +165,7 @@ final class Thumbs {
 /// 一次截图：静音连上线路，出画面 1 秒后截一帧，15 秒内没截到就放弃
 @MainActor
 final class SnapJob {
-    private let player = VLCMediaPlayer()
+    private var player: VLCMediaPlayer! = VLCMediaPlayer()
     private let view = UIView(frame: CGRect(x: -1000, y: 0, width: 320, height: 180))
     private let path = NSTemporaryDirectory() + "snap-\(UUID().uuidString).png"
     private var timer: Timer?
@@ -195,6 +195,7 @@ final class SnapJob {
     }
 
     private func tick() {
+        guard let player = player else { return }
         if Date().timeIntervalSince(started) > 10 { finish(nil); return }
         if firstFrame == nil, player.hasVideoOut { firstFrame = Date() }
         if let f = firstFrame, !requested, Date().timeIntervalSince(f) > 0.3 {
@@ -207,9 +208,11 @@ final class SnapJob {
     private func finish(_ img: UIImage?) {
         timer?.invalidate()
         timer = nil
-        let p = player
-        DispatchQueue.global(qos: .utility).async { p.stop() }
-        view.removeFromSuperview()
+        if let p = player {
+            player = nil
+            let v = view
+            VLCReaper.retire(p) { v.removeFromSuperview() }   // 截图播放器也在后台停止/销毁
+        }
         try? FileManager.default.removeItem(atPath: path)
         let d = done
         done = nil
