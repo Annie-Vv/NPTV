@@ -18,3 +18,13 @@ iOS 直播播放器，支持添加任意 m3u / txt 订阅。SwiftUI + VLC 内核
 - 横屏 适应 / 填充 / 拉伸，深色 / 浅色 / 跟随系统，15 种界面语言，缓存清理
 
 每次推送到 main，GitHub Actions 自动编译未签名 IPA，发布在 Releases 里。
+
+## 许可
+
+NPTV 以 [GNU 通用公共许可证 v3.0（GPL-3.0）](LICENSE.md) 开源，Copyright © 2026 Annie-Vv。你可以自由使用、修改和分发；分发修改后的版本时，必须同样以 GPL-3.0 开源并保留版权声明。
+
+第三方组件：
+
+- [MobileVLCKit](https://code.videolan.org/videolan/VLCKit)（VideoLAN，LGPL-2.1）— 播放内核
+
+NPTV 只是播放器，本身不提供任何频道或节目内容；订阅源由用户自行添加，请遵守当地法律法规。
