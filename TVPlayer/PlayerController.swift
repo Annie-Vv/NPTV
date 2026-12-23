@@ -541,7 +541,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             ?? vs.max(by: { ($0.peakBitRate ?? 0) < ($1.peakBitRate ?? 0) })
         guard let attrs = v?.videoAttributes else { return }
         var f = StreamFormat()
-        if let cc = attrs.codecTypes.first { f.codec = StreamFormat.codecName(StreamFormat.fourCC(cc.uint32Value)) }
+        if let cc = attrs.codecTypes.first { f.codec = StreamFormat.codecName(StreamFormat.fourCC(UInt32(cc))) }
         switch attrs.videoRange {
         case .pq: f.range = "HDR10"
         case .hlg: f.range = "HLG"

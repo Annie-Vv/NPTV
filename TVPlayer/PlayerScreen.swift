@@ -907,7 +907,7 @@ struct CastPanel: View {
                 }
                 Spacer(minLength: 0)
                 if player.externalActive {
-                    Text(L("投屏中")).font(.caption.weight(.bold)).foregroundColor(PlayerScreen.castTint)
+                    Text(L("投屏中")).font(.caption.weight(.bold)).foregroundColor(PlayerBody.castTint)
                 }
             }
             .padding(12)
@@ -933,7 +933,7 @@ struct CastPanel: View {
                 }
                 if let cur = dlna.current {
                     HStack {
-                        Image(systemName: "tv.inset.filled").foregroundColor(PlayerScreen.castTint)
+                        Image(systemName: "tv.inset.filled").foregroundColor(PlayerBody.castTint)
                         Text(LF("正在投到 %@", cur.name)).font(.subheadline).lineLimit(1)
                         Spacer()
                         Button { dlna.stop() } label: {
@@ -956,7 +956,7 @@ struct CastPanel: View {
                                         }
                                     }
                                     Spacer()
-                                    if dlna.current == d { Image(systemName: "checkmark").foregroundColor(PlayerScreen.castTint) }
+                                    if dlna.current == d { Image(systemName: "checkmark").foregroundColor(PlayerBody.castTint) }
                                     else if dlna.busy { ProgressView().scaleEffect(0.7).tint(.white) }
                                 }
                                 .padding(.horizontal, 12).padding(.vertical, 10)
