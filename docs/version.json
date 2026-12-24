@@ -1,9 +1,13 @@
 {
-  "version": "1.8.4",
-  "build": 27,
-  "minBuild": 27,
+  "version": "1.8.5",
+  "build": 28,
+  "minBuild": 28,
   "force": true,
-  "notes": "• 新增影视：支持苹果CMS源、TVBox配置导入、搜索、收藏、历史、续播\n• 影视直连播放，起播更快，自动跳过插播广告，卡顿自动重连/换线路\n• 影视运行日志、源一键检测\n• 新增 AetherEngine 播放内核（直播和影视均可选）",
+  "notes": "• 更新改为 App 内直接下载：自动测速选最快线路，断线自动换线续传，下完弹出分享选 LCSign → 更新工作区\n• 新增 AetherEngine 影视内核\n• 影视直连播放、自动跳广告、运行日志",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-30/NPTV-unsigned.ipa",
+  "size": 47562401,
+  "sha256": "23ff2b00e30a1fb43f1612b863bfd33a7099be80b38d44e98bfacb3ced9f824f",
+  "mirrors": [],
   "date": "2026-12-25"
 }
