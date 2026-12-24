@@ -141,5 +141,25 @@ enum L10nVOD {
         if t["自动跳过插播广告"] == nil { t["自动跳过插播广告"] = ["自動跳過插播廣告", "Skip Inserted Ads"] }
         if t["线路 %@ 较慢，已切换到更快的 %@"] == nil { t["线路 %@ 较慢，已切换到更快的 %@"] = ["線路 %@ 較慢，已切換到更快的 %@", "Line %@ is slow, switched to faster %@"] }
         if t["预检不通过：%@"] == nil { t["预检不通过：%@"] = ["預檢未通過：%@", "Preflight failed: %@"] }
+        // 应用内更新下载
+        if t["下载完成 → 选择 LCSign → 更新工作区 → 签名安装"] == nil { t["下载完成 → 选择 LCSign → 更新工作区 → 签名安装"] = ["下載完成 → 選擇 LCSign → 更新工作區 → 簽名安裝", "When done → choose LCSign → Update Workspace → Sign & Install"] }
+        if t["复制下载链接"] == nil { t["复制下载链接"] = ["複製下載連結", "Copy Download Link"] }
+        if t["下载链接已复制"] == nil { t["下载链接已复制"] = ["下載連結已複製", "Download link copied"] }
+        if t["正在选择最快的下载线路…"] == nil { t["正在选择最快的下载线路…"] = ["正在選擇最快的下載線路…", "Finding the fastest download route…"] }
+        if t["正在校验安装包…"] == nil { t["正在校验安装包…"] = ["正在校驗安裝包…", "Verifying package…"] }
+        if t["打开分享，选择 LCSign"] == nil { t["打开分享，选择 LCSign"] = ["打開分享，選擇 LCSign", "Open Share Sheet, choose LCSign"] }
+        if t["线路：%@"] == nil { t["线路：%@"] = ["線路：%@", "Route: %@"] }
+        if t["下载失败，请检查网络后重试"] == nil { t["下载失败，请检查网络后重试"] = ["下載失敗，請檢查網路後重試", "Download failed. Check your network and try again"] }
+        if t["在浏览器中下载"] == nil { t["在浏览器中下载"] = ["在瀏覽器中下載", "Download in Browser"] }
+        if t["无法保存安装包"] == nil { t["无法保存安装包"] = ["無法儲存安裝包", "Couldn't save the package"] }
+        if t["%@ 太慢，换线路"] == nil { t["%@ 太慢，换线路"] = ["%@ 太慢，換線路", "%@ is too slow, switching route"] }
+        if t["安装包不完整"] == nil { t["安装包不完整"] = ["安裝包不完整", "Package is incomplete"] }
+        if t["安装包大小不对"] == nil { t["安装包大小不对"] = ["安裝包大小不對", "Package size mismatch"] }
+        if t["无法读取安装包"] == nil { t["无法读取安装包"] = ["無法讀取安裝包", "Couldn't read the package"] }
+        if t["下载到的不是安装包"] == nil { t["下载到的不是安装包"] = ["下載到的不是安裝包", "Downloaded file is not a package"] }
+        if t["安装包校验失败"] == nil { t["安装包校验失败"] = ["安裝包校驗失敗", "Package checksum mismatch"] }
+        if t["线路返回网页"] == nil { t["线路返回网页"] = ["線路回傳網頁", "Route returned a web page"] }
+        if t["无效响应"] == nil { t["无效响应"] = ["無效回應", "Invalid response"] }
+        if t["无法写入文件"] == nil { t["无法写入文件"] = ["無法寫入檔案", "Couldn't write file"] }
     }
 }

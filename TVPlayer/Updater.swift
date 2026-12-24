@@ -11,8 +11,16 @@ struct UpdateManifest: Codable, Equatable, Sendable {
     var notes: String
     var url: String
     var date: String
+    /// 1.8.5 起：安装包直链（App 内下载用），可选
+    var ipa: String?
+    /// 安装包字节数，可选
+    var size: Int64?
+    /// 安装包 sha256（小写十六进制），可选
+    var sha256: String?
+    /// 额外的下载加速前缀，可选
+    var mirrors: [String]?
 
-    enum CodingKeys: String, CodingKey { case version, build, minBuild, force, notes, url, date }
+    enum CodingKeys: String, CodingKey { case version, build, minBuild, force, notes, url, date, ipa, size, sha256, mirrors }
 
     static let defaultURL = "https://github.com/Annie-Vv/tvplayer/releases/latest"
 
@@ -26,6 +34,16 @@ struct UpdateManifest: Codable, Equatable, Sendable {
         notes = (try? c.decode(String.self, forKey: .notes)) ?? ""
         url = (try? c.decode(String.self, forKey: .url)) ?? Self.defaultURL
         date = (try? c.decode(String.self, forKey: .date)) ?? ""
+        ipa = (try? c.decodeIfPresent(String.self, forKey: .ipa)) ?? nil
+        if let n = try? c.decode(Int64.self, forKey: .size) {
+            size = n
+        } else if let t = try? c.decode(String.self, forKey: .size), let n = Int64(t) {
+            size = n
+        } else {
+            size = nil
+        }
+        sha256 = (try? c.decodeIfPresent(String.self, forKey: .sha256)) ?? nil
+        mirrors = (try? c.decodeIfPresent([String].self, forKey: .mirrors)) ?? nil
     }
 
     private static func int(_ c: KeyedDecodingContainer<CodingKeys>, _ k: CodingKeys) -> Int {
@@ -42,6 +60,13 @@ struct UpdateManifest: Codable, Equatable, Sendable {
 
     var link: URL {
         URL(string: url) ?? URL(string: Self.defaultURL)!
+    }
+
+    /// App 内下载用的安装包地址（清单里没有就是 nil，走老办法打开网页）
+    var ipaURL: URL? {
+        guard let s = ipa?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty,
+              let u = URL(string: s), let sc = u.scheme?.lowercased(), sc == "https" || sc == "http" else { return nil }
+        return u
     }
 }
 
@@ -122,18 +147,21 @@ final class Updater: ObservableObject {
             }
         } else {
             available = nil
+            UpdateDownloader.purgeStale()
             if manual { showToast(LF("已是最新版本 (v%@)", Self.currentVersion)) }
         }
     }
 
     /// 稍后：这次打开不再提醒，下次启动再说
     func later() {
+        UpdateDownloader.shared.cancel()
         if let m = available { laterBuild = m.build }
         available = nil
     }
 
     /// 跳过此版本
     func skip() {
+        UpdateDownloader.shared.cancel()
         if let m = available { UserDefaults.standard.set(m.build, forKey: "updSkip") }
         available = nil
     }
@@ -320,6 +348,126 @@ private struct PrimaryButton: View {
     }
 }
 
+/// 立即更新：App 内下载安装包 → 系统分享给签名工具（LCSign：更新工作区 → 签名安装）
+/// 清单里没有 ipa 字段时退回老办法（打开发布页）
+struct UpdateDownloadPanel: View {
+    let manifest: UpdateManifest
+    let openLink: () -> Void
+    @ObservedObject private var dl = UpdateDownloader.shared
+
+    init(manifest: UpdateManifest, openLink: @escaping () -> Void) {
+        self.manifest = manifest
+        self.openLink = openLink
+    }
+
+    private var mine: Bool { dl.build == manifest.build }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if manifest.ipaURL == nil {
+                PrimaryButton(title: L("立即更新")) { openLink() }
+            } else {
+                stateView
+                Text(L("下载完成 → 选择 LCSign → 更新工作区 → 签名安装"))
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button(L("复制下载链接")) { UpdateDownloader.shared.copyLink(manifest) }
+                    .font(.footnote.weight(.medium))
+                    .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    @ViewBuilder private var stateView: some View {
+        if !mine {
+            PrimaryButton(title: L("立即更新")) { UpdateDownloader.shared.start(manifest) }
+        } else {
+            switch dl.phase {
+            case .idle:
+                PrimaryButton(title: L("立即更新")) { UpdateDownloader.shared.start(manifest) }
+            case .probing:
+                busyRow(L("正在选择最快的下载线路…"))
+            case .downloading:
+                progressView
+            case .verifying:
+                busyRow(L("正在校验安装包…"))
+            case .done:
+                PrimaryButton(title: L("打开分享，选择 LCSign")) { UpdateDownloader.shared.reshare() }
+            case .failed:
+                failedView
+            }
+        }
+    }
+
+    private func busyRow(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+            Text(text)
+                .font(.subheadline)
+                .foregroundColor(.primary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 13)
+    }
+
+    private var progressView: some View {
+        VStack(spacing: 8) {
+            ProgressView(value: dl.fraction)
+                .tint(Color(red: 1, green: 0.27, blue: 0.38))
+            HStack {
+                Text(sizeText)
+                Spacer()
+                Text(speedText)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundColor(.secondary)
+            HStack {
+                Text(LF("线路：%@", dl.sourceName))
+                    .lineLimit(1)
+                Spacer()
+                Button(L("取消")) { UpdateDownloader.shared.cancel() }
+                    .foregroundColor(.secondary)
+            }
+            .font(.caption)
+            .foregroundColor(.secondary)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private var failedView: some View {
+        VStack(spacing: 8) {
+            Text(dl.message.isEmpty ? L("下载失败，请检查网络后重试") : L(dl.message))
+                .font(.footnote)
+                .foregroundColor(.red)
+                .multilineTextAlignment(.center)
+            PrimaryButton(title: L("重试")) { UpdateDownloader.shared.start(manifest) }
+            Button(L("在浏览器中下载")) { openLink() }
+                .font(.footnote.weight(.medium))
+                .foregroundColor(.secondary)
+        }
+    }
+
+    private var sizeText: String {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        let t = dl.total > 0 ? dl.total : (manifest.size ?? 0)
+        let pct = Int((dl.fraction * 100).rounded())
+        if t > 0 {
+            return "\(pct)% · " + f.string(fromByteCount: dl.received) + " / " + f.string(fromByteCount: t)
+        }
+        return f.string(fromByteCount: dl.received)
+    }
+
+    private var speedText: String {
+        guard dl.speed > 0 else { return "" }
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        return f.string(fromByteCount: Int64(dl.speed)) + "/s"
+    }
+}
+
 /// 普通更新弹窗：立即更新 / 稍后 / 跳过此版本
 struct UpdatePopup: View {
     let manifest: UpdateManifest
@@ -340,7 +488,7 @@ struct UpdatePopup: View {
                     .padding(12)
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.primary.opacity(0.06)))
             }
-            PrimaryButton(title: L("立即更新")) {
+            UpdateDownloadPanel(manifest: manifest) {
                 openURL(manifest.link)
                 Updater.shared.later()
             }
@@ -390,7 +538,7 @@ struct ForceUpdateView: View {
                         .liquidGlass(shape: .roundedRect(cornerRadius: 18), opacity: 0.55)
                 }
                 Spacer(minLength: 20)
-                PrimaryButton(title: L("立即更新")) { openURL(manifest.link) }
+                UpdateDownloadPanel(manifest: manifest) { openURL(manifest.link) }
                 Text(L("安装新版本后重新打开 NPTV 即可继续使用"))
                     .font(.caption)
                     .foregroundColor(.secondary)
