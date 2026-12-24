@@ -107,7 +107,7 @@ extension UnsafeMutablePointer<AudioChannelLayout> {
 }
 
 extension AudioChannelLayout: CustomStringConvertible {
-    var description: String {
+    public var description: String {
         "AudioChannelLayoutTag: \(mChannelLayoutTag), mNumberChannelDescriptions: \(mNumberChannelDescriptions)"
     }
 }

@@ -24,7 +24,7 @@ protocol FrameChange {
 }
 
 class VideoSwscale: FrameTransfer {
-    private var imgConvertCtx: OpaquePointer?
+    private var imgConvertCtx: UnsafeMutablePointer<SwsContext>?  // NPTV: FFmpeg 9 SwsContext is a concrete struct
     private var format: AVPixelFormat = AV_PIX_FMT_NONE
     private var height: Int32 = 0
     private var width: Int32 = 0
@@ -42,7 +42,7 @@ class VideoSwscale: FrameTransfer {
             outFrame = nil
         } else {
             let dstFormat = format.bestPixelFormat
-            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, width, height, dstFormat, SWS_BICUBIC, nil, nil, nil)
+            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, width, height, dstFormat, Int32(truncatingIfNeeded: SWS_BICUBIC.rawValue), nil, nil, nil)
             outFrame = av_frame_alloc()
             outFrame?.pointee.format = dstFormat.rawValue
             outFrame?.pointee.width = width
@@ -66,7 +66,7 @@ class VideoSwscale: FrameTransfer {
 }
 
 class VideoSwresample: FrameChange {
-    private var imgConvertCtx: OpaquePointer?
+    private var imgConvertCtx: UnsafeMutablePointer<SwsContext>?  // NPTV: FFmpeg 9 SwsContext is a concrete struct
     private var format: AVPixelFormat = AV_PIX_FMT_NONE
     private var height: Int32 = 0
     private var width: Int32 = 0
@@ -111,9 +111,9 @@ class VideoSwresample: FrameChange {
         } else {
             let dstFormat = dstFormat ?? format.bestPixelFormat
             pixelFormatType = dstFormat.osType()!
-//            imgConvertCtx = sws_getContext(width, height, self.format, width, height, dstFormat, SWS_FAST_BILINEAR, nil, nil, nil)
+//            imgConvertCtx = sws_getContext(width, height, self.format, width, height, dstFormat, Int32(truncatingIfNeeded: SWS_FAST_BILINEAR.rawValue), nil, nil, nil)
             // AV_PIX_FMT_VIDEOTOOLBOX格式是无法进行swscale的
-            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, dstWidth, dstHeight, dstFormat, SWS_FAST_BILINEAR, nil, nil, nil)
+            imgConvertCtx = sws_getCachedContext(imgConvertCtx, width, height, self.format, dstWidth, dstHeight, dstFormat, Int32(truncatingIfNeeded: SWS_FAST_BILINEAR.rawValue), nil, nil, nil)
         }
         pool = CVPixelBufferPool.create(width: dstWidth, height: dstHeight, bytesPerRowAlignment: linesize, pixelFormatType: pixelFormatType)
     }

@@ -530,168 +530,15 @@ extension Double {
     }
 }
 
-extension TextAlignment: RawRepresentable {
-    typealias RawValue = String
-    init?(rawValue: RawValue) {
-        if rawValue == "Leading" {
-            self = .leading
-        } else if rawValue == "Center" {
-            self = .center
-        } else if rawValue == "Trailing" {
-            self = .trailing
-        } else {
-            return nil
-        }
-    }
+// NPTV: removed SwiftUI/stdlib RawRepresentable/Identifiable conformances (unused by the player core; public retroactive conformances would leak into the app).
 
-    var rawValue: RawValue {
-        switch self {
-        case .leading:
-            return "Leading"
-        case .center:
-            return "Center"
-        case .trailing:
-            return "Trailing"
-        }
-    }
-}
 
-extension TextAlignment: Identifiable {
-    var id: Self { self }
-}
 
-extension HorizontalAlignment: Hashable, RawRepresentable {
-    typealias RawValue = String
-    init?(rawValue: RawValue) {
-        if rawValue == "Leading" {
-            self = .leading
-        } else if rawValue == "Center" {
-            self = .center
-        } else if rawValue == "Trailing" {
-            self = .trailing
-        } else {
-            return nil
-        }
-    }
 
-    var rawValue: RawValue {
-        switch self {
-        case .leading:
-            return "Leading"
-        case .center:
-            return "Center"
-        case .trailing:
-            return "Trailing"
-        default:
-            return ""
-        }
-    }
-}
 
-extension HorizontalAlignment: Identifiable {
-    var id: Self { self }
-}
 
-extension VerticalAlignment: Hashable, RawRepresentable {
-    typealias RawValue = String
-    init?(rawValue: RawValue) {
-        if rawValue == "Top" {
-            self = .top
-        } else if rawValue == "Center" {
-            self = .center
-        } else if rawValue == "Bottom" {
-            self = .bottom
-        } else {
-            return nil
-        }
-    }
 
-    var rawValue: RawValue {
-        switch self {
-        case .top:
-            return "Top"
-        case .center:
-            return "Center"
-        case .bottom:
-            return "Bottom"
-        default:
-            return ""
-        }
-    }
-}
 
-extension VerticalAlignment: Identifiable {
-    var id: Self { self }
-}
-
-extension Color: RawRepresentable {
-    typealias RawValue = String
-    init?(rawValue: RawValue) {
-        guard let data = Data(base64Encoded: rawValue) else {
-            self = .black
-            return
-        }
-
-        do {
-            let color = try NSKeyedUnarchiver.unarchivedObject(ofClass: UIColor.self, from: data) ?? .black
-            self = Color(color)
-        } catch {
-            self = .black
-        }
-    }
-
-    var rawValue: RawValue {
-        do {
-            if #available(macOS 11.0, iOS 14, tvOS 14, *) {
-                let data = try NSKeyedArchiver.archivedData(withRootObject: UIColor(self), requiringSecureCoding: false) as Data
-                return data.base64EncodedString()
-            } else {
-                return ""
-            }
-        } catch {
-            return ""
-        }
-    }
-}
-
-extension Array: RawRepresentable where Element: Codable {
-    init?(rawValue: String) {
-        guard let data = rawValue.data(using: .utf8),
-              let result = try? JSONDecoder().decode([Element].self, from: data)
-        else { return nil }
-        self = result
-    }
-
-    var rawValue: String {
-        guard let data = try? JSONEncoder().encode(self),
-              let result = String(data: data, encoding: .utf8)
-        else {
-            return "[]"
-        }
-        return result
-    }
-}
-
-extension Date: RawRepresentable {
-    typealias RawValue = String
-    init?(rawValue: RawValue) {
-        guard let data = rawValue.data(using: .utf8),
-              let date = try? JSONDecoder().decode(Date.self, from: data)
-        else {
-            return nil
-        }
-        self = date
-    }
-
-    var rawValue: RawValue {
-        guard let data = try? JSONEncoder().encode(self),
-              let result = String(data: data, encoding: .utf8)
-        else {
-            return ""
-        }
-        return result
-    }
-}
 
 extension CGImage {
     static func combine(images: [(CGRect, CGImage)]) -> CGImage? {
@@ -756,17 +603,8 @@ extension AVFileType {
     static let jpeg2000 = AVFileType(kUTTypeJPEG2000 as String)
 }
 
-extension URL: Identifiable {
-    var id: Self { self }
-}
 
-extension String: Identifiable {
-    var id: Self { self }
-}
 
-extension Float: Identifiable {
-    var id: Self { self }
-}
 
 enum Either<Left, Right> {
     case left(Left), right(Right)
