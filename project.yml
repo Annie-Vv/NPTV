@@ -6,8 +6,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.7.7"
-    CURRENT_PROJECT_VERSION: "20"
+    MARKETING_VERSION: "1.7.8"
+    CURRENT_PROJECT_VERSION: "21"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
@@ -43,6 +43,8 @@ targets:
     platform: iOS
     sources:
       - path: MPVCore
+      # KSPlayer 内核：KSPlayer 2.3.4 源码（GPL-3.0）+ NPTV 包装层，直接用 MPVKit 的 FFmpeg（两个内核共用一份）
+      - path: KSCore
     dependencies:
       - package: MPVKit
         product: MPVKit
@@ -56,7 +58,7 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @loader_path/Frameworks"
         # MPVKit 的静态库（libass / MoltenVK / FFmpeg 等）需要的系统库，SPM 没自动带上
-        OTHER_LDFLAGS: "$(inherited) -framework UIKit -framework CoreText -framework CoreGraphics -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreAudio -framework CoreImage -framework AudioToolbox -framework AVFoundation -framework VideoToolbox -framework Metal -framework MetalKit -framework QuartzCore -framework IOSurface -framework Security -framework Foundation -framework OpenGLES -framework GameController -framework Accelerate -lz -lbz2 -liconv -lc++ -lxml2 -lresolv"
+        OTHER_LDFLAGS: "$(inherited) -framework UIKit -framework CoreText -framework CoreGraphics -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreAudio -framework CoreImage -framework AudioToolbox -framework AVFoundation -framework VideoToolbox -framework Metal -framework MetalKit -framework QuartzCore -framework IOSurface -framework Security -framework Foundation -framework OpenGLES -framework GameController -framework Accelerate -framework MediaPlayer -framework AVKit -framework CoreMotion -framework Combine -lz -lbz2 -liconv -lc++ -lxml2 -lresolv"
   NPTVWidget:
     type: app-extension
     platform: iOS

@@ -32,7 +32,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 增强是否真的在跑
     @Published private(set) var enhanceActive = false
 
-    enum Core { case vlc, system, mpv }
+    enum Core { case vlc, system, mpv, ks }
     /// 当前用的内核
     @Published private(set) var core: Core = .vlc
     /// 当前线路的编码和动态范围（H.265 · HLG 之类）
@@ -66,6 +66,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var mpvBad = Set<String>()      // MPV 播不了 / 没画面的线路，之后直接用 VLC
     private var mpvVideoOK = false          // 当前 MPV 线路已经出画面
     private var mpvLastTime = -1.0
+    // KSPlayer 内核
+    private var ksBad = Set<String>()       // KSPlayer 播不了 / 没画面的线路，之后直接用 VLC
+    private var ksVideoOK = false           // 当前 KSPlayer 线路已经出画面
+    private var ksLastTime = -1.0
     // VLC 画中画：把 VLC 画面交给 AVSampleBufferDisplayLayer
     private var pipTap = false
     private var pipTapFailed = false
@@ -91,6 +95,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func syncAudioGate() {
         if core == .mpv {
             if let e = MPVEngine.existing, e.active { e.setMuted(!audioGateOpen) }
+            return
+        }
+        if core == .ks {
+            if let e = KSEngine.existing, e.active { e.setMuted(!audioGateOpen) }
             return
         }
         guard core == .vlc, player.media != nil else { return }
@@ -248,7 +256,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.want(superRes: wantSR, frameInterp: wantFI) }
             return
         }
-        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil || core == .system || core == .mpv {
+        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil || core == .system || core == .mpv || core == .ks {
             start(c.urls[lineIndex])
         } else {
             rebuildPlayer(tap: shouldTap)
@@ -397,7 +405,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func wantsSystemIgnoringPiP(_ s: String) -> Bool {
         if vlcOnly.contains(s) { return false }
         switch store?.kernel ?? .auto {
-        case .vlc, .mpv: return false
+        case .vlc, .mpv, .ks: return false
         case .auto: return StreamProto.isHLS(s) && airPlayOn   // 平时全用 VLC：换台最快；AirPlay 时 HLS 换系统内核投画面
         case .system: return StreamProto.isHTTP(s)
         }
@@ -430,7 +438,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if pipActive && core == .vlc { return false }
         if vlcOnly.contains(s) { return false }
         switch store?.kernel ?? .auto {
-        case .vlc, .mpv: return false
+        case .vlc, .mpv, .ks: return false
         case .auto: return StreamProto.isHLS(s) && airPlayOn   // 平时全用 VLC：换台最快；AirPlay 时 HLS 换系统内核投画面
         case .system: return StreamProto.isHTTP(s)
         }
@@ -444,7 +452,19 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch store?.kernel ?? .auto {
         case .mpv: return true
         case .auto: return MPVEngine.autoPreferred
-        case .vlc, .system: return false
+        case .vlc, .system, .ks: return false
+        }
+    }
+
+    /// 这条线路用不用 KSPlayer 内核（在 wantsSystem 之后判断）
+    private func wantsKS(_ s: String) -> Bool {
+        // 画面增强、VLC 画中画、自动画中画都要 VLC 交出画面（KSPlayer 内核暂不接画中画）
+        if shouldTap || pipTap || pipActive { return false }
+        if ksBad.contains(s) || !KSEngine.available { return false }
+        switch store?.kernel ?? .auto {
+        case .ks: return true
+        case .auto: return KSEngine.autoPreferred && !MPVEngine.autoPreferred
+        case .vlc, .system, .mpv: return false
         }
     }
 
@@ -452,6 +472,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private static var aspectC: [String: UnsafeMutablePointer<CChar>] = [:]
     func applyAspect() {
         if core == .mpv { MPVEngine.existing?.setAspect(store?.aspect.vlc) }
+        if core == .ks { KSEngine.existing?.setAspect(store?.aspect) }
         guard let a = store?.aspect.vlc else { player.videoAspectRatio = nil; return }
         if Self.aspectC[a] == nil { Self.aspectC[a] = strdup(a) }
         player.videoAspectRatio = Self.aspectC[a]
@@ -475,7 +496,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if core != e { core = e }
         sysView.isHidden = e != .system
         if let mv = MPVEngine.existing?.view { mv.isHidden = e != .mpv }
-        if e == .system || e == .mpv {
+        if let kv = KSEngine.existing?.view { kv.isHidden = e != .ks }
+        if e == .system || e == .mpv || e == .ks {
             vlcView.isHidden = true
             enhancedView.isHidden = true
         }
@@ -489,16 +511,25 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         setFormat(StreamFormat())
         if wantsSystem(s), let url = URL(string: s) {
             stopMPV()
+            stopKS()
             if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC
             startSystem(url, raw: s)
             return
         }
         if wantsMPV(s), URL(string: s) != nil, let e = MPVEngine.shared {
+            stopKS()
             if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC（后台回收，防串音闸门照常生效）
             startMPV(e, raw: s)
             return
         }
+        if wantsKS(s), URL(string: s) != nil, let e = KSEngine.shared {
+            stopMPV()
+            if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC（后台回收，防串音闸门照常生效）
+            startKS(e, raw: s)
+            return
+        }
         stopMPV()
+        stopKS()
         let useTap = shouldTap
         rebuildPlayer(tap: useTap)   // 每次起播都换新播放器，旧的在后台回收，换台/换线不再卡主线程
         setCore(.vlc)
@@ -652,6 +683,93 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case "vp9": return "VP9"
         default: return StreamFormat.codecName(s)
         }
+    }
+
+    // MARK: KSPlayer 内核
+
+    private func startKS(_ e: KSEngine, raw: String) {
+        activateAudio()
+        setupRemote()
+        if e.view.superview !== videoView {
+            e.view.frame = videoView.bounds
+            e.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            videoView.addSubview(e.view)
+        }
+        e.onEvent = { [weak self] ev in self?.ksEvent(ev, raw: raw) }
+        setCore(.ks)
+        ksVideoOK = false
+        ksLastTime = -1
+        e.setVideoEnabled(!inBackground)
+        e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true,
+               maxHeight: store?.maxRes.height ?? -1, aspect: store?.aspect)
+        setStatus(lineLabel + " " + L("连接中…"))
+        setPlaying(false)
+        setBuffering(true)
+        setVideoSize(.zero)
+        startedAt = Date()
+        lastProgress = Date()
+        startWatchdog()
+    }
+
+    /// 换到别的内核 / 退出播放：停掉 KSPlayer（播放器对象保留；关闭在 KSPlayer 后台队列里做，主线程不等）
+    private func stopKS() {
+        guard let e = KSEngine.existing else { return }
+        e.onEvent = nil
+        e.stop()
+        e.view.isHidden = true
+    }
+
+    private func ksEvent(_ ev: KSEvent, raw: String) {
+        guard core == .ks, currentURL == raw else { return }
+        switch ev {
+        case .opened:
+            break
+        case .time(let t):
+            if t == ksLastTime { return }
+            ksLastTime = t
+            if KSEngine.existing?.paused == true { return }
+            // 有画面才算播起来（只有声音没画面时交给看门狗 4 秒后换 VLC）
+            if ksVideoOK || inBackground { progressed() } else { lastProgress = Date() }
+            // 正在看的频道每 30 秒截一张，当作列表里的预览图（后台不截）
+            if !inBackground, ksVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
+                lastSnap = Date()
+                let name = c.name
+                KSEngine.existing?.snapshot { img in
+                    if let img = img { Thumbs.shared.put(name, img) }
+                }
+            }
+            let res = videoSize.height > 0 ? " · \(Int(videoSize.height))p" : ""
+            setStatus(lineLabel + res)
+        case .buffering(let b):
+            setBuffering(b)
+        case .firstFrame(let w, let h):
+            ksVideoOK = true
+            progressed()
+            let sz = CGSize(width: w, height: h)
+            guard h > 0, sz != videoSize else { return }
+            setVideoSize(sz)
+            if let c = channel {
+                let old = store?.nowVideo
+                let info = VideoInfo(channel: c.name, width: w, height: h, fps: old?.channel == c.name ? (old?.fps ?? 0) : 0)
+                if store?.nowVideo != info { store?.nowVideo = info }
+            }
+        case .codec(let c):
+            setFormat(StreamFormat(codec: Self.mpvCodec(c), range: ""))
+        case .fps(let f):
+            guard f > 0, let c = channel, var info = store?.nowVideo, info.channel == c.name, abs(info.fps - f) > 0.5 else { return }
+            info.fps = (f * 100).rounded() / 100
+            store?.nowVideo = info
+        case .ended(let err):
+            if !linePlayed { ksFailed(raw: raw) }   // 一次画面都没出过：可能是 KSPlayer 不支持，同一条线路换 VLC
+            else { recover(reason: err ? L("线路出错") : L("线路中断")) }
+        }
+    }
+
+    /// KSPlayer 播不了 / 没画面：同一条线路换 VLC 再试，不算换线
+    private func ksFailed(raw: String) {
+        guard core == .ks, currentURL == raw else { return }
+        ksBad.insert(raw)
+        start(raw)
     }
 
     // MARK: 系统内核（AVPlayer）
@@ -936,6 +1054,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if pipActive { pip.stop() }
         retireSystem()
         stopMPV()
+        stopKS()
         setFormat(StreamFormat())
         setCore(.vlc)
         if player.media != nil || tapMode {
@@ -968,6 +1087,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch core {
         case .system: return (sys?.rate ?? 0) > 0
         case .mpv: return (MPVEngine.existing?.active ?? false) && !(MPVEngine.existing?.paused ?? true)
+        case .ks: return (KSEngine.existing?.active ?? false) && !(KSEngine.existing?.paused ?? true)
         case .vlc: return player.isPlaying
         }
     }
@@ -976,6 +1096,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch core {
         case .system: sys?.pause()
         case .mpv: MPVEngine.existing?.setPaused(true)
+        case .ks: KSEngine.existing?.setPaused(true)
         case .vlc: player.pause()
         }
     }
@@ -984,6 +1105,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch core {
         case .system: return sys != nil
         case .mpv: return MPVEngine.existing?.active ?? false
+        case .ks: return KSEngine.existing?.active ?? false
         case .vlc: return player.media != nil
         }
     }
@@ -1008,6 +1130,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch core {
         case .system: sys?.play()
         case .mpv: MPVEngine.existing?.setPaused(false)
+        case .ks: KSEngine.existing?.setPaused(false)
         case .vlc: player.play()
         }
         pip.setPaused(false)
@@ -1045,6 +1168,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         }
         // MPV：后台关掉视频输出（iOS 不允许后台用 GPU，继续渲染可能被系统杀掉），声音继续
         if core == .mpv { MPVEngine.existing?.setVideoEnabled(false) }
+        // KSPlayer：后台同样不显示画面，声音继续
+        if core == .ks { KSEngine.existing?.setVideoEnabled(false) }
         // 继续播声音；画面增强先停掉（后台不能用 GPU），回到前台再恢复
         if tapMode, !pipTap, !autoTap, let c = channel, c.urls.indices.contains(lineIndex) {
             start(c.urls[lineIndex])
@@ -1058,6 +1183,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if core == .system, let p = sys, sysView.playerLayer.player !== p { sysView.playerLayer.player = p }
         MPVEngine.existing?.setVideoEnabled(true)
         if core == .mpv && !mpvVideoOK { startedAt = Date() }   // 后台起播的线路：给视频输出重新建立留时间
+        KSEngine.existing?.setVideoEnabled(true)
+        if core == .ks && !ksVideoOK { startedAt = Date() }
         guard channel != nil else { return }
         if resumeOnForeground {
             resumeOnForeground = false
@@ -1155,6 +1282,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         // MPV 有声音没画面超过 4 秒：同一条线路换 VLC 再试一次（完全连不上的线路照常 8 秒换下一条，不多等）
         if core == .mpv, isPlaying, !mpvVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
             mpvFailed(raw: u); return
+        }
+        // KSPlayer 4 秒还没出第一帧画面（不管有没有声音）：同一条线路换 VLC 再试一次
+        if core == .ks, !ksVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
+            ksFailed(raw: u); return
         }
         // VLC 显示在播但 8 秒还没解出一帧画面（黑屏没声音，录屏里 4K 台出现过）：当作没连上，重连 / 换线
         if core == .vlc, isPlaying, videoSize.height <= 0, !inBackground, Date().timeIntervalSince(startedAt) > 8 {

@@ -273,6 +273,10 @@ enum L10nTable {
         t["用 MPV（libmpv + FFmpeg）：同一个核心换台，旧台先停再起新台，不串音；VideoToolbox 硬解，gpu-next 高质量缩放。播不了或没画面的线路自动换 VLC。画中画、画面增强需要 VLC"] = ["用 MPV（libmpv + FFmpeg）：同一個核心換台，舊台先停再起新台，不串音；VideoToolbox 硬解，gpu-next 高品質縮放。播不了或沒畫面的線路自動換 VLC。子母畫面、畫面增強需要 VLC", "MPV (libmpv + FFmpeg): one persistent core, the old channel stops before the new one starts — no audio overlap; VideoToolbox decoding, gpu-next high-quality scaling. Lines that fail or show no picture fall back to VLC. Picture in Picture and enhancement need VLC"]
         t["这个版本没有包含 MPV 内核，会使用 VLC"] = ["這個版本沒有包含 MPV 核心，會使用 VLC", "This build doesn't include the MPV engine; VLC will be used"]
         t["当前线路用 MPV 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA"] = ["目前線路用 MPV 播放，AirPlay 只能投聲音；投畫面請用螢幕鏡像或 DLNA", "This line plays with MPV, so AirPlay sends audio only; use Screen Mirroring or DLNA for video"]
+        t["用 KSPlayer（FFmpeg + VideoToolbox 硬解 + Metal 显示）：同一个播放器换台，旧台在后台关闭，不串音；直播小缓冲起播快。4 秒没画面或播不了的线路自动换 VLC。画中画、画面增强需要 VLC"] = ["用 KSPlayer（FFmpeg + VideoToolbox 硬體解碼 + Metal 顯示）：同一個播放器換台，舊台在背景關閉，不串音；直播小緩衝起播快。4 秒沒畫面或播不了的線路自動換 VLC。子母畫面、畫面增強需要 VLC", "KSPlayer (FFmpeg + VideoToolbox decoding + Metal display): one persistent player, the old channel closes in the background — no audio overlap; small live buffer for fast start. Lines with no picture within 4 s or that fail fall back to VLC. Picture in Picture and enhancement need VLC"]
+        t["这个版本没有包含 KSPlayer 内核，会使用 VLC"] = ["這個版本沒有包含 KSPlayer 核心，會使用 VLC", "This build doesn't include the KSPlayer engine; VLC will be used"]
+        t["当前线路用 KSPlayer 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA"] = ["目前線路用 KSPlayer 播放，AirPlay 只能投聲音；投畫面請用螢幕鏡像或 DLNA", "This line plays with KSPlayer, so AirPlay sends audio only; use Screen Mirroring or DLNA for video"]
+        t["KSPlayer 内核同样没有画中画；打开“回到桌面自动画中画”时会使用 VLC。"] = ["KSPlayer 核心同樣沒有子母畫面；打開「回到主畫面自動子母畫面」時會使用 VLC。", "The KSPlayer engine has no Picture in Picture either; with auto PiP on, VLC is used."]
         t["MPV 内核没有画中画；打开“回到桌面自动画中画”时会使用 VLC。"] = ["MPV 核心沒有子母畫面；打開「回到主畫面自動子母畫面」時會使用 VLC。", "The MPV engine has no Picture in Picture; with auto PiP on, VLC is used."]
         return t
     }()

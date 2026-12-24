@@ -26,5 +26,7 @@ NPTV 以 [GNU 通用公共许可证 v3.0（GPL-3.0）](LICENSE.md) 开源，Copy
 第三方组件：
 
 - [MobileVLCKit](https://code.videolan.org/videolan/VLCKit)（VideoLAN，LGPL-2.1）— 播放内核
+- [MPVKit](https://github.com/mpvkit/MPVKit)（libmpv + FFmpeg，LGPL-3.0）— MPV 播放内核
+- [KSPlayer](https://github.com/kingslay/KSPlayer) 2.3.4（kingslay，GPL-3.0）— KSPlayer 播放内核，源码位于 `KSCore/KSPlayer`（仅保留播放核心，按 GPL-3.0 随 NPTV 开源，改动处标注 `NPTV:`）
 
 NPTV 只是播放器，本身不提供任何频道或节目内容；订阅源由用户自行添加，请遵守当地法律法规。

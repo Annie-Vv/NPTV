@@ -102,6 +102,7 @@ enum PlayKernel: String, CaseIterable, Identifiable {
     case vlc = "VLC"
     case system = "系统"
     case mpv = "MPV"
+    case ks = "KSPlayer"
     var id: String { rawValue }
     var title: String { L(rawValue) }
     var detail: String {
@@ -114,6 +115,9 @@ enum PlayKernel: String, CaseIterable, Identifiable {
         case .mpv: return MPVEngine.available
             ? L("用 MPV（libmpv + FFmpeg）：同一个核心换台，旧台先停再起新台，不串音；VideoToolbox 硬解，gpu-next 高质量缩放。播不了或没画面的线路自动换 VLC。画中画、画面增强需要 VLC")
             : L("这个版本没有包含 MPV 内核，会使用 VLC")
+        case .ks: return KSEngine.available
+            ? L("用 KSPlayer（FFmpeg + VideoToolbox 硬解 + Metal 显示）：同一个播放器换台，旧台在后台关闭，不串音；直播小缓冲起播快。4 秒没画面或播不了的线路自动换 VLC。画中画、画面增强需要 VLC")
+            : L("这个版本没有包含 KSPlayer 内核，会使用 VLC")
         }
     }
 }
