@@ -63,6 +63,14 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var headers: [String: String] = [:]
     /// 地址已通过预检：起播超时缩短到 7 秒
     private var verified = false
+    /// 本地加速会话（url 是 127.0.0.1 的本地地址时）
+    private var accelSID: String?
+    /// 本地加速失败时改用的原始地址
+    private var fallback: VODPlayable?
+    /// 用户点选集的时间（日志里算“从选集到出画面”）
+    var tapAt: Date?
+    /// 当前内核已经起播（有进度）
+    var started: Bool { played }
     private var chain: [Core] = []
     private var tried: [Core] = []
     private var played = false          // 当前内核这次起播出过进度
@@ -135,10 +143,13 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     /// 播放一个地址。start：从第几秒开始（续播）
     func play(_ s: String, title t: String, subtitle sub: String, start: Double,
-              headers h: [String: String] = [:], verified v: Bool = false) {
+              headers h: [String: String] = [:], verified v: Bool = false,
+              fallback fb: VODPlayable? = nil, accelSID sid: String? = nil) {
         stopLive?()
         headers = h
         verified = v
+        fallback = fb
+        accelSID = sid
         VODPlayer.ownsEngines = true
         Thumbs.shared.paused = true
         url = s
@@ -155,7 +166,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         tried = []
         chain = makeChain(s)
         VODLog.i("播放", "开始：\(t) \(sub)" + (start > 1 ? " · 从 \(Self.timeText(start)) 续播" : "") + " · 内核顺序 " + chain.map { Self.coreName($0) }.joined(separator: " → "))
-        VODLog.i("播放", "地址：\(VODLog.short(s))" + (v ? " · 已预检" : "") + (h["Referer"].map { " · Referer \($0)" } ?? ""))
+        if let fb = fb, sid != nil {
+            VODLog.i("播放", "地址：本地加速 \(VODLog.short(s))（原地址 \(VODLog.short(fb.url))）")
+        } else {
+            VODLog.i("播放", "地址：\(VODLog.short(s))" + (v ? " · 已预检" : "") + (h["Referer"].map { " · Referer \($0)" } ?? ""))
+        }
         startNext()
     }
 
@@ -198,10 +213,23 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         return path.hasSuffix(".mp4") || path.hasSuffix(".m4v") || path.hasSuffix(".mov")
     }
 
-    private func startNext() {
+    private func startNext(reason: String? = nil) {
         guard let s = url else { return }
         guard let c = chain.first(where: { !tried.contains($0) }) else {
-            let why = L("所有播放内核都无法播放这一集")
+            if let fb = fallback, reason == nil {
+                // 本地加速的地址所有内核都没播起来：改用原始地址再试一遍
+                fallback = nil
+                accelSID = nil
+                VODLog.w("加速", "本地加速地址没能起播，改用原始地址")
+                url = fb.url
+                headers = fb.headers
+                verified = fb.verified
+                tried = []
+                chain = makeChain(fb.url)
+                startNext()
+                return
+            }
+            let why = reason ?? L("所有播放内核都无法播放这一集")
             if let h = onAllEnginesFailed, h(why) {
                 // 外面自动换线路：先停掉内核，不显示错误面板
                 VODLog.w("播放", "\(why)，自动换线路")
@@ -312,7 +340,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if vlc.media != nil { retireVLC() }
         let m = VLCMedia(url: u)
         var opts: [String: Any] = [
-            "network-caching": 3000,
+            // 本地加速的地址数据已在手机里：缓冲 0.6 秒就开播；远程地址 3 秒
+            "network-caching": accelSID != nil ? 600 : 3000,
             "http-reconnect": true,
             "codec": (store?.hwDecode ?? true) ? "videotoolbox,avcodec,all" : "avcodec,all",
             "http-user-agent": "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)",
@@ -366,6 +395,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func noteSize(_ s: CGSize) {
         guard s.height > 0, videoSize.height <= 0 else { return }
         VODLog.i("播放", "画面 \(Int(s.width))×\(Int(s.height))（\(Self.coreName(core))）")
+        if let t = tapAt {
+            tapAt = nil
+            VODLog.i("起播", "从选集到出画面 \(String(format: "%.1f", Date().timeIntervalSince(t))) 秒（\(Self.coreName(core))" + (accelSID != nil ? " · 本地加速" : "") + "）")
+        }
     }
 
     // MARK: 系统内核
@@ -384,12 +417,13 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // 带请求头（Referer / User-Agent）
             item = AVPlayerItem(asset: AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": headers]))
         }
-        item.preferredForwardBufferDuration = 0     // 点播：让系统自己决定缓冲
+        // 本地加速：前方缓冲 10 秒、不等“缓冲足够”立刻开播（起播后再改回系统默认的防卡顿策略）
+        item.preferredForwardBufferDuration = accelSID != nil ? 10 : 0
         if let r = store?.maxRes, r != .auto { item.preferredMaximumResolution = r.size }
         let p = AVPlayer(playerItem: item)
         p.allowsExternalPlayback = true
         p.usesExternalPlaybackWhileExternalScreenIsActive = true
-        p.automaticallyWaitsToMinimizeStalling = true
+        p.automaticallyWaitsToMinimizeStalling = accelSID == nil
         if #available(iOS 16.0, *) { p.defaultRate = Float(rate) }
         sys = p
         sysView.playerLayer.player = p
@@ -591,8 +625,18 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let idle = Date().timeIntervalSince(lastProgress)
         if !played {
             // 没起播：换内核（同一个地址、同一位置）。预检通过的 HTTP 地址 7 秒，没预检的 10 秒，非 HTTP 12 秒
-            let limit: Double = !StreamProto.isHTTP(url ?? "") ? 12 : (verified ? 7 : 10)
-            if since > limit { engineFailed("\(Int(limit)) 秒没起播"); return }
+            if let sid = accelSID {
+                // 本地加速：数据交给内核后 3 秒还没起播就换内核（数据已在本地，正常 1 秒内起播）；最多等 15 秒
+                if let served = VODAccel.shared.status(sid)?.servedAt,
+                   Date().timeIntervalSince(max(served, startedAt)) > 3 {
+                    engineFailed("本地数据已就绪 3 秒仍没起播")
+                    return
+                }
+                if since > 15 { engineFailed("15 秒没起播"); return }
+            } else {
+                let limit: Double = !StreamProto.isHTTP(url ?? "") ? 12 : (verified ? 7 : 10)
+                if since > limit { engineFailed("\(Int(limit)) 秒没起播"); return }
+            }
         } else {
             // 有声音没画面：换内核（后台不判断；纯音频文件不会走到这里，因为别的内核也没画面时最后会停在最后一个内核）
             if !videoOK, !inBackground, since > 8, chain.contains(where: { !tried.contains($0) }), duration > 0 {
@@ -619,6 +663,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             reconnects = 0
             setPlaying(true)
             setBuffering(false)
+            // 系统内核起播后恢复防卡顿策略（起播时为了快关掉了）
+            if core == .system, let p = sys, !p.automaticallyWaitsToMinimizeStalling { p.automaticallyWaitsToMinimizeStalling = true }
             applyRate()
             pushNowPlaying(force: true)
         } else if !isPlaying {
@@ -668,11 +714,22 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         setBuffering(false)
     }
 
+    /// 边播边预检发现地址明确不可用：不再等内核超时，直接交给换线路（已经起播的不管）
+    func abandon(_ why: String) {
+        guard active, !played, errorText == nil else { return }
+        VODLog.w("播放", "地址不可用（\(why)），不再等待播放内核")
+        fallback = nil
+        tried = chain
+        startNext(reason: why)
+    }
+
     /// 地址解析失败等：显示提示（不起播）
     func showError(_ msg: String, title t: String, subtitle sub: String) {
         VODLog.e("播放", "\(t) \(sub)：\(msg)")
         headers = [:]
         verified = false
+        accelSID = nil
+        fallback = nil
         stopLive?()
         teardown()
         timer?.invalidate()
@@ -827,6 +884,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         setBuffering(false)
         errorText = nil
         artwork = nil
+        accelSID = nil
+        fallback = nil
+        tapAt = nil
+        VODAccel.shared.shrink()
         VODPlayer.ownsEngines = false
         Thumbs.shared.paused = false
         clearNowPlaying()
@@ -856,6 +917,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func enterForeground() {
         guard inBackground else { return }
         inBackground = false
+        if accelSID != nil { VODAccel.shared.wake() }
         if let p = sys, sysView.playerLayer.player !== p { sysView.playerLayer.player = p }
         if core == .mpv { MPVEngine.existing?.setVideoEnabled(true) }
         if core == .ks { KSEngine.existing?.setVideoEnabled(true) }

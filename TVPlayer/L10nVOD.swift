@@ -138,6 +138,9 @@ enum L10nVOD {
         if t["返回网页"] == nil { t["返回网页"] = ["回傳網頁", "Web page"] }
         if t["远程爬虫"] == nil { t["远程爬虫"] = ["遠端爬蟲", "Remote"] }
         if t["远程爬虫没有返回播放地址"] == nil { t["远程爬虫没有返回播放地址"] = ["遠端爬蟲沒有回傳播放網址", "The remote spider returned no playback URL"] }
+        if t["秒播加速"] == nil { t["秒播加速"] = ["秒播加速", "Instant Start"] }
+        if t["自动跳过插播广告"] == nil { t["自动跳过插播广告"] = ["自動跳過插播廣告", "Skip Inserted Ads"] }
+        if t["线路 %@ 较慢，已切换到更快的 %@"] == nil { t["线路 %@ 较慢，已切换到更快的 %@"] = ["線路 %@ 較慢，已切換到更快的 %@", "Line %@ is slow, switched to faster %@"] }
         if t["预检不通过：%@"] == nil { t["预检不通过：%@"] = ["預檢未通過：%@", "Preflight failed: %@"] }
     }
 }

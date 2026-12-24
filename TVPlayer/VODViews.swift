@@ -633,7 +633,11 @@ struct VODDetailView: View {
                 }
             }
         }
-        .task { await load() }
+        .task {
+            await load()
+            warmCurrent()
+        }
+        .onChange(of: line) { _ in warmCurrent() }
         .fullScreenCover(item: $session, onDismiss: { session = nil }) { s in
             VODPlayerScreen(session: s)
                 .environmentObject(vod)
@@ -795,6 +799,16 @@ struct VODDetailView: View {
                 .buttonStyle(PressStyle())
             }
         }
+    }
+
+    /// 预热当前线路要播的那一集（上次看的那集，否则第 1 集）：点播放时秒开
+    private func warmCurrent() {
+        guard lines.indices.contains(line) else { return }
+        let ln = lines[line]
+        let e = record.flatMap { ln.episodes.indices.contains($0.episode) ? $0.episode : nil } ?? 0
+        guard ln.episodes.indices.contains(e) else { return }
+        VODPreload.warmInBackground(ln.episodes[e].url, parses: vod.parses.filter { $0.enabled }, source: vod.source(item.sourceID),
+                                    flag: ln.name, start: vod.resumePosition(item: item, episode: e, lineName: ln.name))
     }
 
     private func play(line l: Int, episode e: Int) {

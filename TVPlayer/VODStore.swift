@@ -12,6 +12,10 @@ final class VODStore: ObservableObject {
     @Published var currentSourceID: UUID? { didSet { save() } }
     /// 播完一集自动播下一集
     @Published var autoNext = true { didSet { save() } }
+    /// 秒播加速（本地 HLS 代理：预取、AES 本地解密、预热）
+    @Published var accel = true { didSet { save() } }
+    /// 自动跳过插播广告
+    @Published var skipAds = true { didSet { save() } }
     /// 测速结果（不保存）
     @Published var status: [UUID: VODService.Ping] = [:]
     @Published var testing = Set<UUID>()
@@ -34,6 +38,8 @@ final class VODStore: ObservableObject {
         if let d = ud.data(forKey: "vodHist"), let s = try? dec.decode([VODRecord].self, from: d) { history = s }
         if let s = ud.string(forKey: "vodCur"), let id = UUID(uuidString: s) { currentSourceID = id }
         autoNext = ud.object(forKey: "vodAutoNext") as? Bool ?? true
+        accel = ud.object(forKey: "vodAccel") as? Bool ?? true
+        skipAds = ud.object(forKey: "vodSkipAds") as? Bool ?? true
         if currentSourceID == nil || !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
             currentSourceID = enabledSources.first?.id
         }
@@ -69,6 +75,8 @@ final class VODStore: ObservableObject {
         if let d = try? enc.encode(favorites) { ud.set(d, forKey: "vodFav") }
         ud.set(currentSourceID?.uuidString, forKey: "vodCur")
         ud.set(autoNext, forKey: "vodAutoNext")
+        ud.set(accel, forKey: "vodAccel")
+        ud.set(skipAds, forKey: "vodSkipAds")
     }
 
     /// 播放进度每 5 秒写一次，单独存（不必每次把源列表也编码一遍）

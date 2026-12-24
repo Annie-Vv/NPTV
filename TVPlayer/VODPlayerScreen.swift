@@ -23,6 +23,11 @@ final class VODPlayback: ObservableObject, Identifiable {
     /// 当前这次起播的开始位置（换线路时沿用）
     private var startPos: Double = 0
     private var closed = false
+    /// 抢线：同一集在其他线路上预热好的加速会话（线路 → 集数、会话）
+    private var raceReady: [Int: (episode: Int, sid: String)] = [:]
+    private var raceTask: Task<Void, Never>?
+    /// 已经为哪一集预热过下一集
+    private var warmedNextFor = -1
 
     init(item: VODItem, lines: [VODLine], line: Int, episode: Int, vod: VODStore, player: VODPlayer) {
         self.item = item
@@ -85,21 +90,112 @@ final class VODPlayback: ObservableObject, Identifiable {
         let curLine = line
         VODLog.i("选集", "\(item.name) · \(lineName) · \(ep.name)" + (start > 1 ? " · 上次看到 \(VODPlayer.timeText(start))" : ""))
         task?.cancel()
+        raceTask?.cancel()
+        raceReady = [:]
         resolving = true
+        p.tapAt = Date()
         p.preparing(title: title, subtitle: sub)
         // 先记一条历史（还没开始播也能在“继续观看”里找到）
         v.saveProgress(item: item, line: line, lineName: lineName, episode: e, episodeName: ep.name, position: start, duration: 0)
         task = Task { [weak self] in
-            let r = await VODService.resolve(ep.url, parses: parses, source: src, flag: flag)
+            let r = await VODService.resolveCached(ep.url, parses: parses, source: src, flag: flag)
             guard let self = self, !Task.isCancelled, self.episode == e, self.line == curLine else { return }
-            self.resolving = false
             switch r {
             case .media(let m):
-                p.play(m.url, title: title, subtitle: sub, start: start, headers: m.headers, verified: m.verified)
+                if VODAccel.canAccelerate(m.url) {
+                    // m3u8：走本地加速（取列表顺便判断能不能用，预取前几片，AES 本地解密，去广告）
+                    let a = await VODAccel.shared.prepare(m.url, headers: m.headers, start: start, warm: false, label: flag)
+                    guard !Task.isCancelled, self.episode == e, self.line == curLine else { return }
+                    self.resolving = false
+                    switch a {
+                    case .local(let lu, let sid):
+                        p.play(lu, title: title, subtitle: sub, start: start, headers: [:], verified: true, fallback: m, accelSID: sid)
+                        self.race(episode: e, line: curLine, sid: sid, start: start)
+                    case .bad(let why):
+                        VODService.forgetResolved(ep.url, source: src, flag: flag)
+                        if !self.switchLine(why) { p.showError(self.allFailedText(why), title: title, subtitle: sub) }
+                    case .passthrough:
+                        p.play(m.url, title: title, subtitle: sub, start: start, headers: m.headers, verified: m.verified)
+                    }
+                } else {
+                    self.resolving = false
+                    p.play(m.url, title: title, subtitle: sub, start: start, headers: m.headers, verified: m.verified)
+                    // 其他格式：边播边预检，明确不可用时马上换线路（不等内核超时）
+                    if StreamProto.isHTTP(m.url), !m.verified { self.checkWhilePlaying(m, episode: e, line: curLine) }
+                }
             case .failed(let why):
+                self.resolving = false
                 if !self.switchLine(why) { p.showError(self.allFailedText(why), title: title, subtitle: sub) }
             }
         }
+    }
+
+    private func checkWhilePlaying(_ m: VODPlayable, episode e: Int, line l: Int) {
+        let url = m.url, h = m.headers
+        Task { [weak self] in
+            let v = await VODPreflight.check(url, headers: h)
+            guard let self = self, !self.closed, self.episode == e, self.line == l, v.isBad else { return }
+            self.player?.abandon(LF("预检不通过：%@", v.reason))
+        }
+    }
+
+    /// 抢线：同一集在其他线路（最多 3 条）后台预热；当前线路 2.5 秒还没拿到第一片（或失败），
+    /// 而别的线路已经拿到了，就换到更快的那条
+    private func race(episode e: Int, line l: Int, sid: String, start: Double) {
+        raceTask?.cancel()
+        raceReady = [:]
+        guard lines.count > 1, let v = vod else { return }
+        let ls = lines
+        let name = ls[l].episodes.indices.contains(e) ? ls[l].episodes[e].name : nil
+        var others: [(Int, Int)] = []
+        for li in ls.indices where li != l && !failedLines.contains(li) {
+            let eps = ls[li].episodes
+            if let n = name, let i = eps.firstIndex(where: { $0.name == n }) { others.append((li, i)) }
+            else if eps.indices.contains(e) { others.append((li, e)) }
+            if others.count >= 3 { break }
+        }
+        guard !others.isEmpty else { return }
+        let parses = v.parses.filter { $0.enabled }
+        let src = v.source(item.sourceID)
+        raceTask = Task { [weak self] in
+            for (li, ei) in others {
+                let url = ls[li].episodes[ei].url
+                let flag = ls[li].name
+                Task { [weak self] in
+                    let osid = await VODPreload.warm(url, parses: parses, source: src, flag: flag, start: start)
+                    guard let self = self, let osid = osid, self.episode == e, self.line == l else { return }
+                    self.raceReady[li] = (episode: ei, sid: osid)
+                }
+            }
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            var waited = 2.5
+            while waited <= 10 {
+                guard let self = self, !Task.isCancelled, !self.closed, self.episode == e, self.line == l,
+                      let p = self.player, !p.started else { return }
+                let cur = VODAccel.shared.status(sid)
+                if cur?.firstReady == true { return }   // 第一片已到，只是内核在起播：不换
+                for li in self.raceReady.keys.sorted() {
+                    guard let r = self.raceReady[li], let st = VODAccel.shared.status(r.sid), st.firstReady else { continue }
+                    let from = self.lineName
+                    let to = ls[li].name
+                    VODLog.w("测速", "线路 \(from) \(String(format: "%.1f", waited)) 秒还没拿到第一片" + (cur?.firstFailed == true ? "（失败）" : "") + "，线路 \(to) 第一片 \(st.firstMs ?? 0) ms 已就绪，切换")
+                    self.failedLines.insert(l)
+                    self.showNotice(LF("线路 %@ 较慢，已切换到更快的 %@", from, to))
+                    self.start(episode: r.episode, line: li, resume: false, at: start)
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                waited += 0.5
+            }
+        }
+    }
+
+    /// 预热一集（后台，不等结果）
+    private func warm(episode e: Int, line l: Int) {
+        guard let v = vod, lines.indices.contains(l), lines[l].episodes.indices.contains(e) else { return }
+        let ep = lines[l].episodes[e]
+        VODPreload.warmInBackground(ep.url, parses: v.parses.filter { $0.enabled }, source: v.source(item.sourceID),
+                                    flag: lines[l].name, start: v.resumePosition(item: item, episode: e, lineName: lines[l].name))
     }
 
     /// 所有线路都失败时的提示
@@ -124,6 +220,7 @@ final class VODPlayback: ObservableObject, Identifiable {
     private func switchLine(_ why: String) -> Bool {
         guard !closed else { return true }
         failedLines.insert(line)
+        if let ep = current { VODService.forgetResolved(ep.url, source: vod?.source(item.sourceID), flag: lineName) }
         guard let next = nextFallback(excluding: failedLines) else {
             VODLog.e("换线", "\(item.name) · \(current?.name ?? "")：所有线路都无法播放")
             return false
@@ -162,6 +259,12 @@ final class VODPlayback: ObservableObject, Identifiable {
     func save(_ pos: Double, _ dur: Double) {
         guard let v = vod, let ep = current, pos >= 0 else { return }
         v.saveProgress(item: item, line: line, lineName: lineName, episode: episode, episodeName: ep.name, position: pos, duration: dur)
+        // 看到 80%：预热下一集（点下一集 / 自动下一集时秒开）
+        if dur > 60, pos / dur > 0.8, hasNext, warmedNextFor != episode {
+            warmedNextFor = episode
+            VODLog.i("加速", "已看到 80%，预热下一集")
+            warm(episode: episode + 1, line: line)
+        }
     }
 
     private func ended() {
@@ -176,6 +279,7 @@ final class VODPlayback: ObservableObject, Identifiable {
     func close() {
         closed = true
         task?.cancel()
+        raceTask?.cancel()
         noticeTask?.cancel()
         guard let p = player else { return }
         p.onAllEnginesFailed = nil

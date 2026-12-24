@@ -325,11 +325,8 @@ enum VODService {
             url = r.url
             extra = r.header
             if !r.parse {
-                // parse = 0：直接播放（不管扩展名）
-                let h = VODPreflight.headers(referer: nil, extra: extra)
-                let v = await VODPreflight.check(url, headers: h)
-                if v.isBad { return .failed(LF("预检不通过：%@", v.reason)) }
-                return .media(VODPlayable(url: url, headers: h, verified: v.isOK))
+                // parse = 0：直接播放（不管扩展名）。不在这里等预检：m3u8 由本地加速检查，其他格式边播边预检
+                return .media(VODPlayable(url: url, headers: VODPreflight.headers(referer: nil, extra: extra), verified: false))
             }
             VODLog.i("地址", "远程爬虫要求解析：\(VODLog.short(url))")
         }
@@ -338,11 +335,9 @@ enum VODService {
                 VODLog.i("地址", "直链（非 HTTP），直接播放：\(VODLog.short(url))")
                 return .media(VODPlayable(url: url))
             }
-            VODLog.i("地址", "直链，先预检：\(VODLog.short(url))")
-            let h = VODPreflight.headers(referer: nil, extra: extra)
-            let v = await VODPreflight.check(url, headers: h)
-            if v.isBad { return .failed(LF("预检不通过：%@", v.reason)) }
-            return .media(VODPlayable(url: url, headers: h, verified: v.isOK))
+            // 不再先等预检（以前要多等 1～4 秒）：m3u8 由本地加速取列表时顺便判断，其他格式边播边预检
+            VODLog.i("地址", "直链，直接起播：\(VODLog.short(url))")
+            return .media(VODPlayable(url: url, headers: VODPreflight.headers(referer: nil, extra: extra), verified: false))
         }
         VODLog.i("地址", "不是直链，先探测：\(VODLog.short(url))")
         if let u = URL(string: url), url.lowercased().hasPrefix("http") {
@@ -408,11 +403,72 @@ enum VODService {
         guard !cands.isEmpty else { return nil }
         VODLog.i("地址", "页面里找到 \(cands.count) 个视频地址：" + cands.map { VODLog.short($0) }.joined(separator: " | "))
         let hdr = VODPreflight.headers(referer: VODPreflight.origin(base.absoluteString), extra: extra)
+        // 只有一个地址：不用挑，直接交给播放（m3u8 由本地加速判断能不能用）
+        if cands.count == 1 { return VODPlayable(url: cands[0], headers: hdr, verified: false) }
         guard let best = await VODPreflight.firstWorking(cands, headers: hdr) else {
             VODLog.w("地址", "页面里的 \(cands.count) 个视频地址预检都不可用")
             return nil
         }
         return VODPlayable(url: best.url, headers: hdr, verified: best.verdict.isOK)
+    }
+
+    // MARK: 地址解析缓存（预热和点击共用，10 分钟；同一集同时只解析一次）
+
+    private final class ResolveMemo: @unchecked Sendable {
+        private let lock = NSLock()
+        private var done: [String: (VODPlayable, Date)] = [:]
+        private var running: [String: Task<Resolved, Never>] = [:]
+
+        func hit(_ k: String) -> VODPlayable? {
+            lock.lock(); defer { lock.unlock() }
+            guard let h = done[k], Date().timeIntervalSince(h.1) < 600 else { return nil }
+            return h.0
+        }
+
+        func task(_ k: String, make: () -> Task<Resolved, Never>) -> Task<Resolved, Never> {
+            lock.lock(); defer { lock.unlock() }
+            if let t = running[k] { return t }
+            let t = make()
+            running[k] = t
+            return t
+        }
+
+        func finish(_ k: String, _ r: Resolved) {
+            lock.lock(); defer { lock.unlock() }
+            running[k] = nil
+            if case .media(let p) = r { done[k] = (p, Date()) }
+        }
+
+        func forget(_ k: String) {
+            lock.lock(); defer { lock.unlock() }
+            done[k] = nil
+        }
+    }
+
+    private static let memo = ResolveMemo()
+
+    private static func memoKey(_ raw: String, source: VODSource?, flag: String) -> String {
+        (source?.id.uuidString ?? "") + "|" + flag + "|" + raw
+    }
+
+    /// resolve 的缓存版：打开详情时预热解析过的，点击时直接用
+    static func resolveCached(_ raw: String, parses: [VODParse], source: VODSource?, flag: String) async -> Resolved {
+        let k = memoKey(raw, source: source, flag: flag)
+        if let p = memo.hit(k) {
+            VODLog.i("地址", "使用预先解析好的地址：\(VODLog.short(p.url))")
+            return .media(p)
+        }
+        let t = memo.task(k) {
+            Task { await VODService.resolve(raw, parses: parses, source: source, flag: flag) }
+        }
+        let r = await t.value
+        memo.finish(k, r)
+        return r
+    }
+
+    /// 这一集在这条线路上播放失败：丢掉缓存的地址，下次重新解析
+    static func forgetResolved(_ raw: String, source: VODSource?, flag: String) {
+        memo.forget(memoKey(raw, source: source, flag: flag))
     }
 
     // MARK: TVBox type 4 远程爬虫

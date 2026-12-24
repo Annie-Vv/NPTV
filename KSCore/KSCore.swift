@@ -224,6 +224,12 @@ public final class KSCore: NSObject {
         o.formatContextOptions["fflags"] = "+discardcorrupt"
         // RTSP 走 TCP（UDP 在移动网络 / NAT 后面常常收不到）
         o.formatContextOptions["rtsp_transport"] = "tcp"
+        if vod {
+            // 点播 HLS：新版 FFmpeg 只接受扩展名“像视频”的片段（extension_picky），
+            // 很多资源站的片段没有扩展名或伪装成图片，会报 can't open input；放开限制（旧版 FFmpeg 不认识这两个选项会忽略）
+            o.formatContextOptions["allowed_extensions"] = "ALL"
+            o.formatContextOptions["extension_picky"] = 0
+        }
         // 点播请求头：User-Agent 替换默认值；Referer 和其他头走 FFmpeg 的 headers 选项
         // （KSOptions.referer 会写成 "Referer: xxx" 的 referer 值，FFmpeg 会再加一次前缀，所以不用它）
         for (k, v) in headers where !v.isEmpty {

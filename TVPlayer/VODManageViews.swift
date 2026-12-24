@@ -83,6 +83,9 @@ struct VODSourcesView: View {
 
                 Section {
                     Toggle(L("自动播放下一集"), isOn: $vod.autoNext)
+                    Toggle(L("秒播加速"), isOn: $vod.accel)
+                    Toggle(L("自动跳过插播广告"), isOn: $vod.skipAds)
+                        .disabled(!vod.accel)
                     Button(role: .destructive) { confirmHistory = true } label: { Text(L("清空播放记录")) }
                         .disabled(vod.history.isEmpty)
                     Button {
