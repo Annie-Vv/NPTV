@@ -141,7 +141,7 @@ struct PlayerBody: View {
     @State private var showList = false
     @State private var hideTask: Task<Void, Never>?
     @State private var toast: String?
-    @State private var tab = 0            // 竖屏下方：0 节目单 1 频道
+    @State private var tab = 1            // 竖屏下方：0 分组 1 频道 2 节目 3 线路
     @State private var panel: Panel?      // 增强 / 线路 面板
     // 滑动手势
     @State private var dragZone: SwipeAction?
@@ -286,7 +286,7 @@ struct PlayerBody: View {
                 }
 
                 if showControls { (land ? AnyView(landControls) : AnyView(portraitControls)).transition(.opacity) }
-                if land && showList { channelPanel.transition(.move(edge: .trailing)) }
+                if land && showList { channelPanel.transition(.move(edge: .leading)) }
                 if let h = hud { hudView(h.icon, h.value) }
                 if let t = toast {
                     Text(t).font(.headline).padding(.horizontal, 18).padding(.vertical, 10)
@@ -337,8 +337,8 @@ struct PlayerBody: View {
                     var d = v.translation.height < 0 ? 1 : -1      // 上滑下一台
                     if store.reverseZap { d = -d }
                     zap(d)
-                } else if zone == nil, land, v.translation.width < -60, abs(v.translation.width) > abs(v.translation.height) {
-                    withAnimation { showList = true }   // 横屏左滑：打开频道列表
+                } else if zone == nil, land, abs(v.translation.width) > 60, abs(v.translation.width) > abs(v.translation.height) {
+                    withAnimation { showList = v.translation.width > 0 }   // 横屏右滑打开频道列表（从左边滑出），左滑收起
                 }
             }
     }
@@ -543,15 +543,16 @@ struct PlayerBody: View {
                 .padding(.vertical, 12)
             }
 
-            Picker("", selection: $tab) {
-                Text(L("节目单")).tag(0)
-                Text(L("频道")).tag(1)
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal)
-            .padding(.bottom, 8)
+            infoTabs
+                .padding(.horizontal, 12)
+                .padding(.bottom, 6)
 
-            if tab == 0 { schedule } else { portraitChannels }
+            switch tab {
+            case 0: portraitGroups
+            case 2: schedule
+            case 3: portraitLines
+            default: portraitChannels
+            }
         }
     }
 
@@ -578,9 +579,185 @@ struct PlayerBody: View {
         }
     }
 
+    // MARK: 竖屏下方四个标签：分组 / 频道 / 节目 / 线路
+
+    private var lineTabTitle: String {
+        let n = player.channel?.urls.count ?? 0
+        return n > 0 ? "\(player.lineIndex + 1)/\(n) " + L("线路") : L("线路")
+    }
+
+    private var infoTabs: some View {
+        let titles = [L("分组"), L("频道"), L("节目"), lineTabTitle]
+        return HStack(spacing: 4) {
+            ForEach(0..<4, id: \.self) { i in
+                Button {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab = i }
+                } label: {
+                    Text(titles[i])
+                        .font(.subheadline.weight(tab == i ? .semibold : .regular))
+                        .foregroundColor(tab == i ? .white : .white.opacity(0.7))
+                        .lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 9)
+                        .background(Group {
+                            if tab == i { Capsule().fill(Color.white.opacity(0.2)) }
+                        })
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(4)
+        .background(Capsule().fill(Color.white.opacity(0.08)))
+    }
+
+    /// 当前选中的分组（没选过就是打开播放页时的列表）
+    private var activeTab: String { listTab ?? currentTab }
+
+    private var portraitGroups: some View {
+        List(store.groupTabs, id: \.self) { g in
+            let on = g == activeTab
+            HStack {
+                Text(HomeView.groupTitle(g)).font(.body.weight(on ? .bold : .medium))
+                Spacer()
+                Text(LF("%@ 个频道", "\(store.list(forTab: g).count)")).font(.subheadline.weight(on ? .bold : .regular))
+            }
+            .foregroundColor(on ? Color(red: 1, green: 0.3, blue: 0.4) : .primary)
+            .padding(.vertical, 8)
+            .listRowBackground(Color.clear)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                listTab = g
+                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { tab = 1 }
+            }
+        }
+        .listStyle(.plain).modifier(ClearList())
+    }
+
+    private var portraitLines: some View {
+        Group {
+            if let c = player.channel {
+                List(Array(c.urls.enumerated()), id: \.offset) { item in
+                    let on = item.offset == player.lineIndex
+                    HStack(spacing: 10) {
+                        Image(systemName: on ? "checkmark.circle.fill" : "circle")
+                            .foregroundColor(on ? .red : .secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(LF("线路 %@", "\(item.offset + 1)")).font(.subheadline.weight(.semibold))
+                                .foregroundColor(on ? .red : .primary)
+                            Text(StreamProto.label(item.element) + "  " + (URL(string: item.element)?.host ?? ""))
+                                .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        LatencyBadge(url: item.element)
+                    }
+                    .padding(.vertical, 4)
+                    .listRowBackground(Color.clear)
+                    .contentShape(Rectangle())
+                    .onTapGesture { if !on { player.play(c, line: item.offset) } }
+                }
+                .listStyle(.plain).modifier(ClearList())
+            } else {
+                Spacer()
+            }
+        }
+    }
+
+    // MARK: 横屏：分组 | 频道 | 节目 三栏
+
+    private func landGroups(_ proxy: ScrollViewProxy?) -> some View {
+        ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(L("频道分组")).font(.headline).foregroundColor(.white.opacity(0.6))
+                    .padding(.horizontal, 12).padding(.vertical, 12)
+                ForEach(store.groupTabs, id: \.self) { g in
+                    let on = g == activeTab
+                    Button {
+                        withAnimation(.easeOut(duration: 0.15)) { listTab = g }
+                    } label: {
+                        HStack {
+                            Text(HomeView.groupTitle(g)).font(.subheadline.weight(on ? .semibold : .regular)).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(LF("%@ 个频道", "\(store.list(forTab: g).count)")).font(.caption2)
+                                .foregroundColor(.white.opacity(0.6)).lineLimit(1)
+                        }
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 12).padding(.vertical, 14)
+                        .background(on ? Color(red: 0.75, green: 0.22, blue: 0.3).opacity(0.75) : Color.clear)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    Divider().background(Color.white.opacity(0.08))
+                }
+            }
+        }
+        .frame(width: 170)
+    }
+
+    private var landChannels: some View {
+        ScrollViewReader { proxy in
+            ScrollView(showsIndicators: false) {
+                LazyVStack(spacing: 0) {
+                    ForEach(shownChannels) { c in
+                        let on = c.name == player.channel?.name
+                        Button {
+                            pick(c); flash(c.name)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Logo(url: c.logo, name: c.name).frame(width: 46, height: 28)
+                                Text(c.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                Spacer(minLength: 4)
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12).padding(.vertical, 16)
+                            .overlay(alignment: .bottomTrailing) {
+                                if let u = c.urls.first { LatencyBadge(url: u, compact: true).padding(.trailing, 10).padding(.bottom, 4) }
+                            }
+                            .background(on ? Color(red: 0.75, green: 0.22, blue: 0.3).opacity(0.75) : Color.clear)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(c.name)
+                        Divider().background(Color.white.opacity(0.08)).padding(.leading, 12)
+                    }
+                }
+            }
+            .onAppear { if let n = player.channel?.name { proxy.scrollTo(n, anchor: .center) } }
+            .onChange(of: listTab) { _ in
+                if let n = player.channel?.name, shownChannels.contains(where: { $0.name == n }) { proxy.scrollTo(n, anchor: .center) }
+                else if let f = shownChannels.first { proxy.scrollTo(f.name, anchor: .top) }
+            }
+        }
+        .frame(width: 230)
+    }
+
+    private var landSchedule: some View {
+        let list = player.channel.map { store.upcoming($0) } ?? []
+        return ScrollView(showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                if list.isEmpty {
+                    Text(L("这个频道暂时没有节目单")).font(.subheadline).foregroundColor(.white.opacity(0.6)).padding(14)
+                }
+                ForEach(Array(list.prefix(30).enumerated()), id: \.offset) { item in
+                    let p = item.element
+                    let live = item.offset == 0
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(p.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                            .foregroundColor(live ? Color(red: 1, green: 0.35, blue: 0.45) : .white)
+                        Text(time(p.start) + "  " + LF("%@分钟", "\(max(1, Int(p.stop.timeIntervalSince(p.start) / 60)))"))
+                            .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.6))
+                    }
+                    .padding(.horizontal, 12).padding(.vertical, 12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    Divider().background(Color.white.opacity(0.08)).padding(.leading, 12)
+                }
+            }
+        }
+        .frame(width: 210)
+    }
+
     private var portraitChannels: some View {
-        VStack(spacing: 6) {
-        groupChips
+        VStack(spacing: 0) {
         ScrollViewReader { proxy in
             List(shownChannels) { c in
                 HStack(spacing: 10) {
@@ -590,6 +767,7 @@ struct PlayerBody: View {
                         if let n = store.nowNext(c).now { Text(n.title).font(.caption).foregroundColor(.secondary).lineLimit(1) }
                     }
                     Spacer()
+                    if let u = c.urls.first { LatencyBadge(url: u, compact: true) }
                 }
                 .id(c.name)
                 .listRowBackground(Color.clear)
@@ -705,51 +883,19 @@ struct PlayerBody: View {
     // MARK: 横屏右侧频道面板
 
     private var channelPanel: some View {
-        HStack {
-            Spacer()
-            VStack(spacing: 6) {
-            groupChips.padding(.top, 10)
-            ScrollViewReader { proxy in
-                List(shownChannels) { c in
-                    HStack {
-                        Logo(url: c.logo, name: c.name).frame(width: 48, height: 30)
-                        VStack(alignment: .leading) {
-                            Text(c.name).foregroundColor(c.name == player.channel?.name ? .red : .primary)
-                            if let n = store.nowNext(c).now { Text(n.title).font(.caption2).foregroundColor(.secondary).lineLimit(1) }
-                        }
-                    }
-                    .id(c.name)
-                    .listRowBackground(Color.clear)
-                    .contentShape(Rectangle())
-                    .onTapGesture { pick(c); withAnimation { showList = false } }
-                }
-                .listStyle(.plain).modifier(ClearList())
-                .onAppear { if let n = player.channel?.name { proxy.scrollTo(n, anchor: .center) } }
+        HStack(spacing: 0) {
+            HStack(spacing: 0) {
+                landGroups(nil)
+                Rectangle().fill(Color.white.opacity(0.1)).frame(width: 0.5)
+                landChannels
+                Rectangle().fill(Color.white.opacity(0.1)).frame(width: 0.5)
+                landSchedule
             }
-            }
-            .frame(width: 300)
-            .padding(.vertical, 12)
-            .liquidGlass(shape: .roundedRect(cornerRadius: 24), opacity: 0.55)
-            .padding(.trailing, 12).padding(.vertical, 12)
+            .padding(.leading, max(Self.inset.left, 0))
+            .background(Color.black.opacity(0.8).ignoresSafeArea())
+            Spacer(minLength: 0)
         }
-    }
-
-    // MARK: 画面比例
-
-    /// 全局比例选了铺满 / 拉伸时竖屏横屏都用它；否则横屏用横屏按钮的模式，竖屏完整显示
-    private func surfaceMode(_ land: Bool) -> FitMode {
-        switch store.aspect {
-        case .fill: return .fill
-        case .stretch: return .stretch
-        case .auto: return land ? store.fitMode : .fit
-        default: return .fit      // 指定了 16:9 / 4:3 / 21:9：按这个比例完整显示
-        }
-    }
-    private var surfaceAspect: CGFloat {
-        if let r = store.aspect.ratio { return r }
-        let s = player.videoSize
-        if s.width > 0, s.height > 0 { return s.width / s.height }
-        return 16.0 / 9.0
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: 工具

@@ -22,8 +22,13 @@ enum VLCReaper {
     @MainActor
     static func retire(_ p: VLCMediaPlayer, keep: [AnyObject] = [], done: (@MainActor () -> Void)? = nil) {
         p.delegate = nil
-        // 先立刻静音：换台时旧频道的声音马上消失（静音不等线程，主线程安全）
+        // 换台时旧频道必须马上无声。单靠静音不保险（输出还没建好时静音会失败，之后声音又出来），
+        // 所以四道一起上，都是只发指令、不等线程的操作，主线程安全：
+        // 1. 音量 0  2. 静音  3. 关掉音轨（音频解码器直接撤掉）  4. 暂停（停止往声卡送数据）
+        p.audio?.volume = 0
         p.audio?.isMuted = true
+        p.currentAudioTrackIndex = -1
+        if p.isPlaying { p.pause() }
         let box = Box(p, keep)
         queue.async {
             box.player?.stop()

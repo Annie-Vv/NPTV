@@ -462,6 +462,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         opts["preferred-resolution"] = mh
         if mh > 0 { opts["adaptive-maxheight"] = mh }
         m.addOptions(opts)
+        player.audio?.isMuted = false
+        player.audio?.volume = 100
         player.media = m
         applyAspect()
         setStatus(lineLabel + " " + L("连接中…"))

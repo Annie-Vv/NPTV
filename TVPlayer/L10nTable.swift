@@ -262,6 +262,10 @@ enum L10nTable {
         t["铺满屏幕"] = ["鋪滿螢幕", "Fill screen"]
         t["拉伸铺满"] = ["拉伸鋪滿", "Stretch"]
         t["自动（最高）"] = ["自動（最高）", "Auto (highest)"]
+        t["分组"] = ["分組", "Groups"]
+        t["节目"] = ["節目", "Guide"]
+        t["%@ 个频道"] = ["%@ 個頻道", "%@ channels"]
+        t["%@分钟"] = ["%@分鐘", "%@ min"]
         return t
     }()
 }
