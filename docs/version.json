@@ -1,9 +1,9 @@
 {
-  "version": "1.7.7",
-  "build": 20,
-  "minBuild": 20,
+  "version": "1.7.8",
+  "build": 21,
+  "minBuild": 21,
   "force": true,
-  "notes": "• 新增 MPV 播放内核（设置 › 播放内核 可选），换台不串音\n• 修复 MPV 横屏后画面缩在左上角\n• 黑屏没画面超过 8 秒自动重连 / 换线路",
+  "notes": "• 新增 KSPlayer 播放内核（设置 › 播放内核 可选），播不了自动换回 VLC\n• MPV 横屏画面、4K 黑屏自动恢复等修复",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "date": "2026-12-24"
 }
