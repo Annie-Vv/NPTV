@@ -12,6 +12,7 @@ struct VODSourcesView: View {
     @State private var showParseAdd = false
     @State private var confirmHistory = false
     @State private var posterSize: Int64 = -1
+    @State private var confirmDead = false
 
     var body: some View {
         ZStack {
@@ -37,20 +38,24 @@ struct VODSourcesView: View {
                         Text(L("影视源"))
                         Spacer()
                         if !vod.sources.isEmpty {
-                            Button { vod.test() } label: {
-                                Label(vod.testing.isEmpty ? L("全部测速") : L("测速中…"), systemImage: "speedometer").font(.caption.weight(.semibold))
+                            Button { vod.checkAll() } label: {
+                                Label(vod.checking || !vod.testing.isEmpty ? L("检测中…") : L("一键检测"), systemImage: "stethoscope").font(.caption.weight(.semibold))
                             }
-                            .disabled(!vod.testing.isEmpty)
+                            .disabled(vod.checking || !vod.testing.isEmpty)
                         }
                     }
                 } footer: {
                     Text(L("支持苹果CMS v10 采集接口（JSON 和 XML，例如 …/api.php/provide/vod/ 或 …/provide/vod/at/xml/）。左滑删除，右滑测速，点按编辑。"))
                 }
 
+                if !vod.status.isEmpty && !vod.checking {
+                    healthSection
+                }
+
                 Section {
                     Button { showImport = true } label: { Label(L("导入 TVBox 配置"), systemImage: "square.and.arrow.down") }
                 } footer: {
-                    Text(L("只导入 type 0 / 1 的苹果CMS站点和解析接口；依赖安卓插件（jar / js）的站点 iOS 无法运行，会被跳过。"))
+                    Text(L("导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"))
                 }
 
                 Section {
@@ -83,6 +88,7 @@ struct VODSourcesView: View {
                     Button {
                         Task {
                             await PosterCache.shared.clear()
+                            await VODPageCache.shared.clear()
                             posterSize = 0
                         }
                     } label: {
@@ -113,10 +119,58 @@ struct VODSourcesView: View {
             Button(L("取消"), role: .cancel) {}
             Button(L("清空"), role: .destructive) { vod.clearHistory() }
         }
+        .alert(LF("删除 %@ 个失效源？", "\(vod.deadSources.count)"), isPresented: $confirmDead) {
+            Button(L("取消"), role: .cancel) {}
+            Button(L("删除"), role: .destructive) { vod.removeDeadSources() }
+        } message: {
+            Text(vod.deadSources.map { $0.name }.prefix(12).joined(separator: "、") + (vod.deadSources.count > 12 ? " …" : ""))
+        }
         .task {
             let v = await Task.detached(priority: .utility) { PosterCache.diskSize() }.value
             posterSize = v
         }
+    }
+
+    /// 一键检测结果汇总 + 删除失效源（需要确认）
+    private var healthSection: some View {
+        let checked = vod.sources.filter { vod.status[$0.id] != nil }
+        let ok = checked.filter { vod.status[$0.id]?.ok == true }
+        let noSearch = ok.filter { vod.status[$0.id]?.noSearch == true }.count
+        let dead = vod.deadSources
+        func count(_ f: (VODService.Ping) -> Bool) -> Int { dead.filter { vod.status[$0.id].map(f) ?? false }.count }
+        let html = count { $0.message == "html" }
+        let tls = count { $0.message == "tls" }
+        let timeout = count { $0.message == "timeout" }
+        let http = count { $0.message.hasPrefix("HTTP") }
+        let other = dead.count - html - tls - timeout - http
+        return Section {
+            HStack(spacing: 14) {
+                stat(L("可用"), ok.count, .green)
+                stat(L("不支持搜索"), noSearch, .orange)
+                stat(L("失效"), dead.count, .red)
+            }
+            .frame(maxWidth: .infinity)
+            if !dead.isEmpty {
+                let parts = [(L("返回网页"), html), ("HTTP", http), (L("超时"), timeout), ("TLS", tls), (L("其他"), other)]
+                    .filter { $0.1 > 0 }.map { "\($0.0) \($0.1)" }
+                Text(parts.joined(separator: " · ")).font(.caption).foregroundColor(.secondary)
+                Button(role: .destructive) { confirmDead = true } label: {
+                    Label(L("删除失效源"), systemImage: "trash")
+                }
+            }
+        } header: {
+            Text(L("检测结果"))
+        } footer: {
+            Text(L("“不支持搜索”的源仍可浏览，已自动不参与全局搜索。超时可能只是网络临时不好，删除前可再检测一次。"))
+        }
+    }
+
+    private func stat(_ title: String, _ n: Int, _ c: Color) -> some View {
+        VStack(spacing: 2) {
+            Text("\(n)").font(.title3.weight(.bold).monospacedDigit()).foregroundColor(c)
+            Text(title).font(.caption2).foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
     }
 
     private func sourceRow(_ s: VODSource) -> some View {
@@ -130,7 +184,8 @@ struct VODSourcesView: View {
                             .background(Capsule().fill(Color.red))
                     }
                     if CMSAPI.isXML(s) || s.format == .xml { tag("XML") }
-                    if !s.searchable { tag(L("不搜索")) }
+                    if s.isT4 { tag(L("远程爬虫")) }
+                    if s.searchUnsupported { tag(L("不支持搜索")) } else if !s.searchable { tag(L("不搜索")) }
                 }
                 Text(s.api).font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
@@ -231,6 +286,8 @@ struct VODSourceEditView: View {
         if s.name.isEmpty { s.name = URL(string: trimmed)?.host ?? L("影视源") }
         s.api = trimmed
         s.format = format
+        // 用户手动打开搜索：清掉“接口不支持搜索”的自动标记（下次搜索会重新判断）
+        if searchable && !s.searchable { s.searchUnsupported = false }
         s.searchable = searchable
         return s
     }
@@ -395,8 +452,15 @@ struct VODImportView: View {
         Section {
             Text(LF("%@ 个可用影视源，已跳过 %@ 个安卓插件源", "\(r.sources.count)", "\(r.skippedSites)"))
                 .font(.subheadline.weight(.semibold))
+            if r.salvaged > 0 || r.remote > 0 {
+                Text(LF("其中 %@ 个由插件站点转换为苹果CMS接口，%@ 个远程爬虫（type 4）", "\(r.salvaged)", "\(r.remote)"))
+                    .font(.footnote).foregroundColor(.secondary)
+            }
             if r.skippedSites > 0 {
-                Text(L("此类源依赖安卓插件，iOS 无法运行")).font(.footnote).foregroundColor(.secondary)
+                let parts = [(L("jar 插件"), r.skippedJar), ("js（drpy）", r.skippedJS), (L("其他"), r.skippedOther)]
+                    .filter { $0.1 > 0 }.map { "\($0.0) \($0.1)" }
+                Text(parts.joined(separator: " · ")).font(.footnote.weight(.medium)).foregroundColor(.secondary)
+                Text(L("jar / js 爬虫只能在安卓上运行。要在 iOS 上看这些站点，需要一台运行爬虫的服务器（把它们转成 type 4 远程接口）。")).font(.footnote).foregroundColor(.secondary)
             }
         }
         if !r.sources.isEmpty {
@@ -405,7 +469,8 @@ struct VODImportView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
                             Text(s.name)
-                            if vod.sources.contains(where: { $0.api == s.api }) {
+                            if s.isT4 { Text(L("远程爬虫")).font(.caption2).foregroundColor(.blue) }
+                            if vod.sources.contains(where: { $0.api == s.api && $0.ext == s.ext }) {
                                 Text(L("已存在")).font(.caption2).foregroundColor(.secondary)
                             }
                         }
@@ -467,7 +532,9 @@ struct VODImportView: View {
             } else {
                 data = Data(text.utf8)
             }
-            let r = try TVBoxConfig.parse(data, base: base)
+            var r = try TVBoxConfig.parse(data, base: base)
+            // 插件站点里转换出来的CMS接口：先实际请求确认能用
+            if !r.salvagedIDs.isEmpty { r = await VODService.verifySalvaged(r) }
             parsedBase = base
             importLives = false
             parsed = r

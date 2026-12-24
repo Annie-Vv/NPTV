@@ -188,8 +188,15 @@ final class VODBrowseModel: ObservableObject {
         if categories.isEmpty {
             catTask?.cancel()
             catTask = Task {
+                // 先用磁盘缓存的分类（立刻显示），过期了再后台刷新
+                if let c = await VODService.cachedCategories(s) {
+                    guard !Task.isCancelled, self.sourceID == s.id else { return }
+                    store.categoryCache[s.id] = c.categories
+                    if self.categories.isEmpty { self.categories = c.categories }
+                    if c.age < VODPageCache.ttl { return }
+                }
                 let c = (try? await VODService.categories(s)) ?? []
-                guard !Task.isCancelled, self.sourceID == s.id else { return }
+                guard !Task.isCancelled, self.sourceID == s.id, !c.isEmpty else { return }
                 store.categoryCache[s.id] = c
                 self.categories = c
             }
@@ -207,6 +214,7 @@ final class VODBrowseModel: ObservableObject {
         reload(source)
     }
 
+    /// 重新加载第一页：有缓存先立刻显示缓存（不转圈），缓存超过 30 分钟就在后台刷新
     func reload(_ s: VODSource) {
         task?.cancel()
         loading = false      // 被取消的请求不会再改 loading
@@ -215,12 +223,70 @@ final class VODBrowseModel: ObservableObject {
         page = 0
         pageCount = 1
         error = nil
-        loadMore(s)
+        let t = typeID
+        task = Task {
+            if let c = await VODService.cachedList(s, type: t, page: 1) {
+                guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t else { return }
+                self.apply(c.page, replace: true)
+                if c.age < VODPageCache.ttl { return }
+                VODLog.i("缓存", "\(s.name)：先显示 \(Int(c.age / 60)) 分钟前的缓存，后台刷新")
+                await self.revalidate(s, type: t)
+                return
+            }
+            guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t else { return }
+            self.loadMore(s)
+        }
     }
 
+    /// 后台刷新第一页（不显示转圈；失败保留缓存内容）
+    private func revalidate(_ s: VODSource, type t: String?, force: Bool = false) async {
+        do {
+            let p = try await VODService.list(s, type: t, page: 1)
+            guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t, force || self.page <= 1 else { return }
+            self.apply(p, replace: true)
+            self.error = nil
+        } catch {
+            VODLog.w("缓存", "\(s.name)：后台刷新失败，继续显示缓存（\(VODService.describe(error))）")
+        }
+    }
+
+    /// 下拉刷新：保留当前内容，直接请求接口（不读缓存）
     func refresh(_ s: VODSource) async {
-        reload(s)
-        await task?.value
+        guard s.id == sourceID else { return }
+        if items.isEmpty {
+            task?.cancel()
+            loading = false
+            page = 0
+            pageCount = 1
+            error = nil
+            loadMore(s)
+            await task?.value
+            return
+        }
+        task?.cancel()
+        loading = false
+        let t = typeID
+        let job = Task { await self.revalidate(s, type: t, force: true) }
+        task = job
+        await job.value
+    }
+
+    private func apply(_ p: VODPage, replace: Bool) {
+        if replace { seen = [] }
+        let fresh = p.items.filter { self.seen.insert($0.vodID).inserted }
+        if replace { items = fresh } else { items += fresh }
+        page = p.page
+        pageCount = max(p.pageCount, p.page)
+        if p.items.isEmpty { pageCount = page }
+        // 这一页全是已有的影片（接口不认页码）：不再往下翻
+        if !replace && fresh.isEmpty { pageCount = page }
+        if categories.isEmpty, !p.categories.isEmpty { categories = p.categories }
+    }
+
+    /// 快到底部时预取下一页（最后 12 个之内出现就开始加载）
+    func prefetch(_ it: VODItem, _ s: VODSource) {
+        guard hasMore, !loading, items.suffix(12).contains(where: { $0.id == it.id }) else { return }
+        loadMore(s)
     }
 
     func loadMore(_ s: VODSource) {
@@ -233,12 +299,7 @@ final class VODBrowseModel: ObservableObject {
             do {
                 let p = try await VODService.list(s, type: t, page: next)
                 guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t else { return }
-                let fresh = p.items.filter { self.seen.insert($0.vodID).inserted }
-                self.items += fresh
-                self.page = p.page
-                self.pageCount = max(p.pageCount, p.page)
-                if p.items.isEmpty { self.pageCount = self.page }
-                if self.categories.isEmpty, !p.categories.isEmpty { self.categories = p.categories }
+                self.apply(p, replace: next == 1)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.error = VODErrorText.text(error)
@@ -257,16 +318,22 @@ enum VODErrorText {
         case VODError.unreadable: return L("接口返回的内容无法识别")
         case VODError.empty: return L("接口没有返回内容")
         case VODError.badURL: return L("地址无效")
+        case VODError.html: return L("接口返回网页（地址可能已失效）")
+        case VODError.noSearch: return L("接口不支持搜索")
+        case VODError.tls: return L("安全连接失败（TLS）")
         default: return L("网络不稳定")
         }
     }
 
     static func ping(_ p: VODService.Ping) -> String {
-        if p.ok { return "\(p.ms) ms" }
+        if p.ok { return p.noSearch ? "\(p.ms) ms · " + L("不支持搜索") : "\(p.ms) ms" }
         switch p.message {
         case "timeout": return L("超时")
         case "empty": return L("没有影片")
         case "unreadable": return L("格式不支持")
+        case "html": return L("返回网页")
+        case "tls": return L("TLS 失败")
+        case "nosearch": return L("不支持搜索")
         default: return p.message.hasPrefix("HTTP") ? p.message : L("失败")
         }
     }
@@ -447,7 +514,7 @@ struct VODHomeView: View {
                 ForEach(model.items) { it in
                     NavigationLink { VODDetailView(item: it) } label: { PosterCard(item: it) }
                         .buttonStyle(PressStyle())
-                        .onAppear { if it.id == model.items.last?.id { model.loadMore(s) } }
+                        .onAppear { model.prefetch(it, s) }
                         .contextMenu {
                             Button { vod.toggleFav(it) } label: {
                                 Label(vod.isFav(it.sourceID, it.vodID) ? L("取消收藏") : L("收藏"),
@@ -498,6 +565,7 @@ struct VODHomeView: View {
             }
             .padding(.top, 20)
         } else if model.loading {
+            // 只在翻页时出现在列表底部（第一页有缓存时不会转圈）
             ProgressView().padding(.vertical, 18)
         } else if model.items.isEmpty && model.page > 0 {
             Text(L("这个分类没有影片")).font(.footnote).foregroundColor(.secondary).padding(.top, 40)
@@ -578,6 +646,15 @@ struct VODDetailView: View {
         guard let s = vod.source(item.sourceID) else {
             error = L("这个影视源已被删除")
             return
+        }
+        // 先用缓存的详情立刻显示剧集；30 分钟内的缓存不再请求
+        if let c = await VODService.cachedDetail(s, id: item.vodID) {
+            if !item.hasDetail || c.item.lines.count >= item.lines.count {
+                item = c.item
+                if let r = record, let i = lines.firstIndex(where: { $0.name == r.lineName }) { line = i }
+                else if line >= lines.count { line = 0 }
+            }
+            if c.age < VODPageCache.ttl { return }
         }
         loading = true
         error = nil
@@ -680,7 +757,7 @@ struct VODDetailView: View {
                             HStack(spacing: 4) {
                                 Text(lines[i].name).lineLimit(1)
                                 Text("\(lines[i].episodes.count)").font(.caption2.monospacedDigit()).opacity(0.7)
-                                if !lines[i].direct {
+                                if !lines[i].direct && vod.source(item.sourceID)?.isT4 != true {
                                     Text(L("需解析")).font(.system(size: 9, weight: .bold))
                                         .padding(.horizontal, 4).padding(.vertical, 1)
                                         .background(Capsule().fill(Color.orange.opacity(on ? 0.4 : 0.2)))
@@ -752,15 +829,18 @@ final class VODSearchModel: ObservableObject {
         total = sources.count
         searching = true
         task = Task {
-            for await hit in VODService.searchAll(sources, keyword: k, timeout: 12) {
+            // 每个源 8 秒超时、最多 16 个同时搜，谁先回来先显示
+            for await hit in VODService.searchAll(sources, keyword: k) {
                 if Task.isCancelled { return }
                 self.done += 1
                 if !hit.items.isEmpty {
                     // 名字完全一样的排前面
                     let sorted = hit.items.sorted { ($0.name == k ? 0 : 1) < ($1.name == k ? 0 : 1) }
                     self.groups.append(SourceResult(source: hit.source, items: sorted, ms: hit.ms))
+                } else if hit.unsupported {
+                    self.failed.append((hit.source.name, L("接口不支持搜索，已自动关闭它的搜索")))
                 } else if let e = hit.error {
-                    self.failed.append((hit.source.name, e == "timeout" ? L("超时") : L("失败")))
+                    self.failed.append((hit.source.name, Self.reason(e)))
                 }
             }
             if !Task.isCancelled { self.searching = false }
@@ -768,6 +848,18 @@ final class VODSearchModel: ObservableObject {
     }
 
     func cancel() { task?.cancel(); searching = false }
+
+    /// 搜索失败原因（VODService.describe 的结果）→ 界面文字
+    static func reason(_ e: String) -> String {
+        switch e {
+        case "timeout": return L("超时")
+        case "html": return L("接口返回网页（地址可能已失效）")
+        case "tls": return L("安全连接失败（TLS）")
+        case "unreadable": return L("格式不支持")
+        case "empty": return L("接口没有返回内容")
+        default: return e.hasPrefix("HTTP") ? e : L("失败")
+        }
+    }
 }
 
 struct VODSearchView: View {

@@ -18,6 +18,15 @@ public final class MPVCore {
 
     private let handle: OpaquePointer
 
+    private static let errLock = NSLock()
+    private static var endError = ""
+    /// 最近一次“出错结束”（MPV_END_FILE_REASON_ERROR）的错误文字（mpv_error_string），给点播日志用
+    public static var lastEndError: String {
+        errLock.lock()
+        defer { errLock.unlock() }
+        return endError
+    }
+
     /// layer：画面输出的 CAMetalLayer（作为 mpv 的 wid，调用方负责让它一直存活）
     /// options：mpv_initialize 之前设置；不认识的选项忽略
     public init?(layer: CALayer, options: [(String, String)]) {
@@ -78,7 +87,8 @@ public final class MPVCore {
                 out(.startFile)
             case MPV_EVENT_END_FILE:
                 guard let d = ev.data else { break }
-                let r = d.assumingMemoryBound(to: mpv_event_end_file.self).pointee.reason
+                let ef = d.assumingMemoryBound(to: mpv_event_end_file.self).pointee
+                let r = ef.reason
                 let reason: EndReason
                 if r == MPV_END_FILE_REASON_EOF { reason = .eof }
                 else if r == MPV_END_FILE_REASON_STOP { reason = .stop }
@@ -86,6 +96,12 @@ public final class MPVCore {
                 else if r == MPV_END_FILE_REASON_ERROR { reason = .error }
                 else if r == MPV_END_FILE_REASON_REDIRECT { reason = .redirect }
                 else { reason = .other }
+                if reason == .error {
+                    let msg = String(cString: mpv_error_string(ef.error))
+                    errLock.lock()
+                    endError = msg + "（\(ef.error)）"
+                    errLock.unlock()
+                }
                 out(.endFile(reason))
             case MPV_EVENT_PROPERTY_CHANGE:
                 guard let d = ev.data else { break }

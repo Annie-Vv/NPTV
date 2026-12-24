@@ -8,7 +8,8 @@ import MobileVLCKit
 
 /// 点播播放器：和直播共用四个内核（VLC / 系统 AVPlayer / MPV / KSPlayer），但没有直播那一套换线、换台、节目单。
 /// - 内核顺序：设置里选的内核优先；“自动”时 HTTP 的 m3u8 / mp4 用系统内核（跳转顺滑、倍速保持音调、AirPlay 投画面），其他用 VLC。
-///   打不开 / 12 秒没起播 / 没画面：同一个地址换下一个内核再试（从同一位置继续），不是换线路。
+///   打不开 / 没起播（预检通过 7 秒、未预检 10 秒、非 HTTP 12 秒）/ 没画面：同一个地址换下一个内核再试（从同一位置继续）；
+///   所有内核都失败时交给 onAllEnginesFailed（VODPlayback 自动换线路）。
 /// - 播放中断（网络）：原内核从当前位置重连，最多 3 次，再不行换内核。
 /// - 主线程安全：VLC 播放器 stop / 释放都交给 VLCReaper 在后台做；新播放器在旧的彻底停掉前保持静音（最多 2 秒），不串音。
 /// - MPV / KSPlayer 是全 App 共用的单例：点播开始时先停掉直播，点播期间 VODPlayer.ownsEngines = true，直播那边不会去动它们。
@@ -43,6 +44,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 锁屏 / 耳机的下一集、上一集
     var onNext: (() -> Void)?
     var onPrevious: (() -> Void)?
+    /// 所有内核都放不了这个地址：返回 true 表示外面接手（自动换线路），不显示错误面板
+    var onAllEnginesFailed: ((String) -> Bool)?
     /// 锁屏封面
     var artwork: UIImage? { didSet { lastNowPlaying = "" } }
 
@@ -56,6 +59,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var sysNotes: [NSObjectProtocol] = []
 
     private var url: String?
+    /// 播放请求头（Referer / User-Agent，来自预检或远程爬虫）
+    private var headers: [String: String] = [:]
+    /// 地址已通过预检：起播超时缩短到 7 秒
+    private var verified = false
     private var chain: [Core] = []
     private var tried: [Core] = []
     private var played = false          // 当前内核这次起播出过进度
@@ -127,8 +134,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     // MARK: 播放
 
     /// 播放一个地址。start：从第几秒开始（续播）
-    func play(_ s: String, title t: String, subtitle sub: String, start: Double) {
+    func play(_ s: String, title t: String, subtitle sub: String, start: Double,
+              headers h: [String: String] = [:], verified v: Bool = false) {
         stopLive?()
+        headers = h
+        verified = v
         VODPlayer.ownsEngines = true
         Thumbs.shared.paused = true
         url = s
@@ -145,7 +155,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         tried = []
         chain = makeChain(s)
         VODLog.i("播放", "开始：\(t) \(sub)" + (start > 1 ? " · 从 \(Self.timeText(start)) 续播" : "") + " · 内核顺序 " + chain.map { Self.coreName($0) }.joined(separator: " → "))
-        VODLog.i("播放", "地址：\(VODLog.short(s))")
+        VODLog.i("播放", "地址：\(VODLog.short(s))" + (v ? " · 已预检" : "") + (h["Referer"].map { " · Referer \($0)" } ?? ""))
         startNext()
     }
 
@@ -191,7 +201,15 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func startNext() {
         guard let s = url else { return }
         guard let c = chain.first(where: { !tried.contains($0) }) else {
-            fail(L("所有播放内核都无法播放这一集"))
+            let why = L("所有播放内核都无法播放这一集")
+            if let h = onAllEnginesFailed, h(why) {
+                // 外面自动换线路：先停掉内核，不显示错误面板
+                VODLog.w("播放", "\(why)，自动换线路")
+                teardown()
+                timer?.invalidate()
+                return
+            }
+            fail(why)
             return
         }
         tried.append(c)
@@ -304,6 +322,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             "deinterlace-mode": "yadif2x",
         ]
         if pendingStart > 1 { opts["start-time"] = pendingStart }
+        // 预检 / 远程爬虫给的请求头：VLC 只支持 Referer 和 User-Agent
+        if let ua = header("User-Agent") { opts["http-user-agent"] = ua }
+        if let ref = header("Referer") { opts["http-referrer"] = ref }
         let mh = store?.maxRes.height ?? -1
         opts["preferred-resolution"] = mh
         if mh > 0 { opts["adaptive-maxheight"] = mh }
@@ -349,8 +370,20 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     // MARK: 系统内核
 
+    /// 取请求头（不分大小写）
+    private func header(_ name: String) -> String? {
+        let l = name.lowercased()
+        return headers.first { $0.key.lowercased() == l }?.value
+    }
+
     private func startSystem(_ u: URL, raw: String) {
-        let item = AVPlayerItem(url: u)
+        let item: AVPlayerItem
+        if headers.isEmpty {
+            item = AVPlayerItem(url: u)
+        } else {
+            // 带请求头（Referer / User-Agent）
+            item = AVPlayerItem(asset: AVURLAsset(url: u, options: ["AVURLAssetHTTPHeaderFieldsKey": headers]))
+        }
         item.preferredForwardBufferDuration = 0     // 点播：让系统自己决定缓冲
         if let r = store?.maxRes, r != .auto { item.preferredMaximumResolution = r.size }
         let p = AVPlayer(playerItem: item)
@@ -447,7 +480,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         e.onEvent = { [weak self] ev in self?.mpvEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
-               aspect: nil, start: pendingStart, vod: true, speed: rate)
+               aspect: nil, start: pendingStart, vod: true, speed: rate, headers: headers)
     }
 
     private func mpvEvent(_ ev: MPVEvent, raw: String) {
@@ -458,9 +491,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if h > 0 { videoOK = true; setVideoSize(CGSize(width: w, height: h)) }
         case .video(let on): if on { videoOK = true }
         case .ended(let err):
-            if !played { engineFailed("\(Self.coreName(core)) " + (err ? "报错" : "没开始播放就结束了")) }
+            let detail = err ? Self.errorDetail(MPVEngine.existing?.lastErrorText ?? "") : ""
+            if !played { engineFailed("\(Self.coreName(core)) " + (err ? "报错" + detail : "没开始播放就结束了")) }
             else if !err && (duration <= 0 || nearEnd) { finished() }
-            else { interrupted("\(Self.coreName(core)) " + (err ? "报错" : "提前结束")) }
+            else { interrupted("\(Self.coreName(core)) " + (err ? "报错" + detail : "提前结束")) }
         default: break
         }
     }
@@ -470,7 +504,13 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         e.onEvent = { [weak self] ev in self?.ksEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
-               aspect: nil, start: pendingStart, vod: true, speed: rate)
+               aspect: nil, start: pendingStart, vod: true, speed: rate, headers: headers)
+    }
+
+    /// 内核给的错误文字 → 日志里的“：xxx”
+    private static func errorDetail(_ t: String) -> String {
+        let x = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        return x.isEmpty ? "" : "：" + String(x.prefix(200))
     }
 
     private func ksEvent(_ ev: KSEvent, raw: String) {
@@ -481,9 +521,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             videoOK = true
             if h > 0 { setVideoSize(CGSize(width: w, height: h)) }
         case .ended(let err):
-            if !played { engineFailed("\(Self.coreName(core)) " + (err ? "报错" : "没开始播放就结束了")) }
+            let detail = err ? Self.errorDetail(KSEngine.existing?.lastErrorText ?? "") : ""
+            if !played { engineFailed("\(Self.coreName(core)) " + (err ? "报错" + detail : "没开始播放就结束了")) }
             else if !err && (duration <= 0 || nearEnd) { finished() }
-            else { interrupted("\(Self.coreName(core)) " + (err ? "报错" : "提前结束")) }
+            else { interrupted("\(Self.coreName(core)) " + (err ? "报错" + detail : "提前结束")) }
         default: break
         }
     }
@@ -549,8 +590,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let since = Date().timeIntervalSince(startedAt)
         let idle = Date().timeIntervalSince(lastProgress)
         if !played {
-            // 12 秒没起播：换内核（同一个地址、同一位置）
-            if since > 12 { engineFailed("12 秒没起播"); return }
+            // 没起播：换内核（同一个地址、同一位置）。预检通过的 HTTP 地址 7 秒，没预检的 10 秒，非 HTTP 12 秒
+            let limit: Double = !StreamProto.isHTTP(url ?? "") ? 12 : (verified ? 7 : 10)
+            if since > limit { engineFailed("\(Int(limit)) 秒没起播"); return }
         } else {
             // 有声音没画面：换内核（后台不判断；纯音频文件不会走到这里，因为别的内核也没画面时最后会停在最后一个内核）
             if !videoOK, !inBackground, since > 8, chain.contains(where: { !tried.contains($0) }), duration > 0 {
@@ -629,6 +671,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 地址解析失败等：显示提示（不起播）
     func showError(_ msg: String, title t: String, subtitle sub: String) {
         VODLog.e("播放", "\(t) \(sub)：\(msg)")
+        headers = [:]
+        verified = false
         stopLive?()
         teardown()
         timer?.invalidate()

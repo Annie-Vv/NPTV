@@ -19,10 +19,11 @@ enum VODService {
         return URLSession(configuration: c)
     }()
 
-    static func get(_ url: URL, timeout: TimeInterval = 12, range: Bool = false) async throws -> (Data, HTTPURLResponse) {
+    static func get(_ url: URL, timeout: TimeInterval = 12, range: Bool = false, headers: [String: String] = [:]) async throws -> (Data, HTTPURLResponse) {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
+        for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         if range { req.setValue("bytes=0-4095", forHTTPHeaderField: "Range") }
         let t0 = Date()
         do {
@@ -41,10 +42,43 @@ enum VODService {
                 VODLog.e("网络", "\(e.code == .timedOut ? "超时" : e.localizedDescription)（\(e.code.rawValue)）· \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
             }
             if e.code == .timedOut { throw VODError.timeout }
+            if isTLS(e.code) { throw VODError.tls }
             throw VODError.network(e.localizedDescription)
         } catch {
             VODLog.e("网络", "\(error) · \(VODLog.short(url))")
             throw error
+        }
+    }
+
+    /// TLS / 证书错误（-1200 / -1201 / -1202 / -1203 / -1204 / -1205 / -1206）
+    static func isTLS(_ c: URLError.Code) -> Bool {
+        switch c {
+        case .secureConnectionFailed, .serverCertificateHasBadDate, .serverCertificateUntrusted,
+             .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid, .clientCertificateRejected,
+             .clientCertificateRequired:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// https 地址换成 http（同一主机、路径、参数）
+    static func httpURL(_ u: URL) -> URL? {
+        guard var c = URLComponents(url: u, resolvingAgainstBaseURL: false), c.scheme?.lowercased() == "https" else { return nil }
+        c.scheme = "http"
+        if c.port == 443 { c.port = nil }
+        return c.url
+    }
+
+    /// 影视源被自动修正（https 证书坏了改用 http、接口不支持搜索）：VODStore 收到后改源并保存
+    static let sourceFixed = Notification.Name("NPTVVODSourceFixed")
+
+    static func postFix(_ s: VODSource, api: String? = nil, noSearch: Bool = false) {
+        var info: [String: Any] = ["id": s.id]
+        if let a = api { info["api"] = a }
+        if noSearch { info["noSearch"] = true }
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: sourceFixed, object: nil, userInfo: info)
         }
     }
 
@@ -63,35 +97,108 @@ enum VODService {
     }
 
     private static func page(_ s: VODSource, _ url: URL?, timeout: TimeInterval = 12) async throws -> VODPage {
-        guard let u = url else { throw VODError.badURL }
-        let (d, _) = try await get(u, timeout: timeout)
+        guard var u = url else { throw VODError.badURL }
+        // 这次运行里已经确认 https 不行、http 可以的主机：直接用 http
+        if await VODHostMemo.shared.prefersHTTP(u.host), let hu = httpURL(u) { u = hu }
+        var d = Data()
         do {
-            let p = try CMSParser.parse(d, sourceID: s.id)
+            d = try await get(u, timeout: timeout).0
+        } catch VODError.tls {
+            // 证书 / TLS 失败（-1200 等）：同一地址改用 http 再试一次
+            guard let hu = httpURL(u) else { throw VODError.tls }
+            VODLog.w("接口", "\(s.name)：HTTPS 连接失败（TLS），改用 http 重试")
+            do {
+                d = try await get(hu, timeout: timeout).0
+            } catch {
+                VODLog.e("接口", "\(s.name)：http 也连不上（\(describe(error))）")
+                throw VODError.tls
+            }
+            await VODHostMemo.shared.markHTTP(u.host)
+            if s.api.lowercased().hasPrefix("https://") {
+                let fixed = "http://" + String(s.api.dropFirst("https://".count))
+                VODLog.i("接口", "\(s.name)：http 可用，已把接口地址改成 http")
+                postFix(s, api: fixed)
+            }
+        }
+        do {
+            var p = try CMSParser.parse(d, sourceID: s.id)
+            if s.isT4 { p = t4Fix(p) }
             VODLog.i("接口", "\(s.name)：\(p.items.count) 部 · 分类 \(p.categories.count) 个 · 第 \(p.page)/\(p.pageCount) 页 · 共 \(p.total)")
             return p
+        } catch VODError.noSearch {
+            VODLog.w("接口", "\(s.name)：接口回复不支持搜索")
+            throw VODError.noSearch
+        } catch VODError.html {
+            VODLog.e("接口", "\(s.name)：接口返回网页（地址可能已失效）· 内容开头：\(VODLog.preview(d))")
+            throw VODError.html
         } catch {
             VODLog.e("接口", "\(s.name)：返回内容解析失败（\(describe(error))）· 内容开头：\(VODLog.preview(d))")
             throw error
         }
     }
 
+    /// type 4 接口经常不给 pagecount：有结果就假定还有下一页（拿到空页时界面会停）
+    private static func t4Fix(_ p: VODPage) -> VODPage {
+        var x = p
+        if x.pageCount <= x.page, !x.items.isEmpty, x.items.count >= 10 { x.pageCount = x.page + 1 }
+        return x
+    }
+
     /// 分类（ac=list）。有的接口分类列表很慢，失败时返回空数组，界面照样能看“最新”
     static func categories(_ s: VODSource) async throws -> [VODCategory] {
-        try await page(s, CMSAPI.classURL(s)).categories
+        let p = try await page(s, CMSAPI.classURL(s))
+        if !p.categories.isEmpty {
+            var c = VODPage()
+            c.categories = p.categories
+            await VODPageCache.shared.put(VODPageCache.classKey(s), c)
+        }
+        return p.categories
     }
 
-    /// 某个分类的某一页（type = nil：全部最新）
+    /// 某个分类的某一页（type = nil：全部最新）。成功的结果写进缓存
     static func list(_ s: VODSource, type: String?, page pg: Int) async throws -> VODPage {
-        try await page(s, CMSAPI.listURL(s, type: type, page: pg))
+        let p = try await page(s, CMSAPI.listURL(s, type: type, page: pg))
+        if !p.items.isEmpty { await VODPageCache.shared.put(VODPageCache.listKey(s, type: type, page: pg), p) }
+        return p
     }
 
-    static func search(_ s: VODSource, keyword: String, page pg: Int = 1, timeout: TimeInterval = 10) async throws -> VODPage {
-        try await page(s, CMSAPI.searchURL(s, keyword: keyword, page: pg), timeout: timeout)
+    // MARK: 缓存（不请求网络）
+
+    static func cachedList(_ s: VODSource, type: String?, page pg: Int) async -> (page: VODPage, age: TimeInterval)? {
+        await VODPageCache.shared.get(VODPageCache.listKey(s, type: type, page: pg))
+    }
+
+    static func cachedCategories(_ s: VODSource) async -> (categories: [VODCategory], age: TimeInterval)? {
+        guard let c = await VODPageCache.shared.get(VODPageCache.classKey(s)), !c.page.categories.isEmpty else { return nil }
+        return (c.page.categories, c.age)
+    }
+
+    static func cachedDetail(_ s: VODSource, id: String) async -> (item: VODItem, age: TimeInterval)? {
+        guard let c = await VODPageCache.shared.get(VODPageCache.detailKey(s, id: id)), let it = c.page.items.first, it.hasDetail else { return nil }
+        return (it, c.age)
+    }
+
+    static func search(_ s: VODSource, keyword: String, page pg: Int = 1, timeout: TimeInterval = 8) async throws -> VODPage {
+        do {
+            return try await page(s, CMSAPI.searchURL(s, keyword: keyword, page: pg), timeout: timeout)
+        } catch VODError.noSearch {
+            if !s.searchUnsupported {
+                VODLog.w("搜索", "\(s.name)：接口不支持搜索，已自动设为不参与全局搜索")
+                postFix(s, noSearch: true)
+            }
+            throw VODError.noSearch
+        }
     }
 
     static func detail(_ s: VODSource, id: String) async throws -> VODItem? {
         let p = try await page(s, CMSAPI.detailURL(s, ids: [id]))
-        return p.items.first { $0.vodID == id } ?? p.items.first
+        let it = p.items.first { $0.vodID == id } ?? p.items.first
+        if let x = it, x.hasDetail {
+            var c = VODPage()
+            c.items = [x]
+            await VODPageCache.shared.put(VODPageCache.detailKey(s, id: id), c)
+        }
+        return it
     }
 
     struct Ping: Equatable {
@@ -99,16 +206,30 @@ enum VODService {
         var ms: Int
         var total: Int
         var message: String
+        /// 列表可用，但接口回复“暂不支持搜索”
+        var noSearch = false
     }
 
-    /// 测试影视源：能不能连上、多快、有多少影片
-    static func ping(_ s: VODSource, timeout: TimeInterval = 10) async -> Ping {
+    /// 测试影视源：能不能连上、多快、有多少影片。checkSearch：再用一个常见字搜一次，看接口支不支持搜索
+    static func ping(_ s: VODSource, timeout: TimeInterval = 10, checkSearch: Bool = false) async -> Ping {
         let t0 = Date()
         do {
             let p = try await withTimeout(timeout + 1) { try await list(s, type: nil, page: 1) }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             if p.items.isEmpty { return Ping(ok: false, ms: ms, total: 0, message: "empty") }
-            return Ping(ok: true, ms: ms, total: max(p.total, p.items.count), message: "")
+            var r = Ping(ok: true, ms: ms, total: max(p.total, p.items.count), message: "")
+            if s.searchUnsupported {
+                r.noSearch = true
+            } else if checkSearch, s.searchable {
+                do {
+                    _ = try await withTimeout(9) { try await search(s, keyword: "爱", timeout: 8) }
+                } catch VODError.noSearch {
+                    r.noSearch = true
+                } catch {
+                    // 搜索慢 / 出错不算源失效
+                }
+            }
+            return r
         } catch {
             return Ping(ok: false, ms: Int(Date().timeIntervalSince(t0) * 1000), total: 0, message: describe(error))
         }
@@ -122,6 +243,9 @@ enum VODService {
         case VODError.empty: return "empty"
         case VODError.unreadable: return "unreadable"
         case VODError.network(let m): return m
+        case VODError.html: return "html"
+        case VODError.noSearch: return "nosearch"
+        case VODError.tls: return "tls"
         default: return "\(e)"
         }
     }
@@ -133,10 +257,12 @@ enum VODService {
         var items: [VODItem]
         var error: String?
         var ms: Int
+        /// 接口不支持搜索（不算失败）
+        var unsupported = false
     }
 
     /// 并发搜索所有源：每个源单独超时，谁先回来先显示
-    static func searchAll(_ sources: [VODSource], keyword: String, timeout: TimeInterval = 12, maxConcurrent: Int = 8) -> AsyncStream<SearchHit> {
+    static func searchAll(_ sources: [VODSource], keyword: String, timeout: TimeInterval = 8, maxConcurrent: Int = 16) -> AsyncStream<SearchHit> {
         AsyncStream { cont in
             let task = Task {
                 await withTaskGroup(of: SearchHit.self) { g in
@@ -145,8 +271,10 @@ enum VODService {
                         g.addTask {
                             let t0 = Date()
                             do {
-                                let p = try await withTimeout(timeout) { try await search(s, keyword: keyword, timeout: timeout) }
+                                let p = try await withTimeout(timeout + 0.5) { try await search(s, keyword: keyword, timeout: timeout) }
                                 return SearchHit(source: s, items: p.items, error: nil, ms: Int(Date().timeIntervalSince(t0) * 1000))
+                            } catch VODError.noSearch {
+                                return SearchHit(source: s, items: [], error: nil, ms: Int(Date().timeIntervalSince(t0) * 1000), unsupported: true)
                             } catch {
                                 return SearchHit(source: s, items: [], error: describe(error), ms: Int(Date().timeIntervalSince(t0) * 1000))
                             }
@@ -155,7 +283,9 @@ enum VODService {
                     for _ in 0..<maxConcurrent { if let s = it.next() { add(s) } }
                     for await hit in g {
                         if Task.isCancelled { break }
-                        if let err = hit.error {
+                        if hit.unsupported {
+                            VODLog.i("搜索", "「\(keyword)」\(hit.source.name)：接口不支持搜索 · \(hit.ms) ms")
+                        } else if let err = hit.error {
                             VODLog.w("搜索", "「\(keyword)」\(hit.source.name)：失败（\(err)）· \(hit.ms) ms")
                         } else {
                             VODLog.i("搜索", "「\(keyword)」\(hit.source.name)：\(hit.items.count) 个结果 · \(hit.ms) ms")
@@ -173,28 +303,55 @@ enum VODService {
     // MARK: 剧集地址 → 可播放地址
 
     enum Resolved: Equatable {
-        case media(String)
-        case failed
+        case media(VODPlayable)
+        /// 失败原因（写进日志 / 换线路提示）
+        case failed(String)
     }
 
-    /// 1. 像媒体地址（.m3u8 / .mp4 …）：直接播
-    /// 2. 否则先请求一下：返回的是媒体就直接播；是网页就在页面里找媒体地址
-    /// 3. 再按顺序试用户配置的解析接口（前缀 + 地址），从 {"url": …} 里取真实地址
-    /// 4. 都不行：.failed（界面提示“此集需要解析，无法直接播放”）
-    static func resolve(_ raw: String, parses: [VODParse], timeout: TimeInterval = 8) async -> Resolved {
-        let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 0. type 4 远程爬虫：先请求 ?play=id&flag=线路，拿到 {parse, url, header}
+    /// 1. 像媒体地址（.m3u8 / .mp4 …）：预检通过（或无法确认）就播；明确不可用直接失败（交给换线路）
+    /// 2. 否则先请求一下：返回的是媒体就直接播；是网页就把页面里所有媒体地址找出来并发预检，取第一个能用的
+    /// 3. 再按顺序试用户配置的解析接口（前缀 + 地址），从 {"url": …} 里取真实地址，同样预检
+    /// 4. 都不行：.failed
+    static func resolve(_ raw: String, parses: [VODParse], source: VODSource? = nil, flag: String = "",
+                        timeout: TimeInterval = 8) async -> Resolved {
+        var url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var extra: [String: String] = [:]
+        if let s = source, s.isT4 {
+            guard let r = await t4Play(s, id: url, flag: flag, timeout: timeout) else {
+                VODLog.e("地址", "远程爬虫没有返回播放地址：\(s.name) · \(flag) · \(VODLog.short(url))")
+                return .failed(L("远程爬虫没有返回播放地址"))
+            }
+            url = r.url
+            extra = r.header
+            if !r.parse {
+                // parse = 0：直接播放（不管扩展名）
+                let h = VODPreflight.headers(referer: nil, extra: extra)
+                let v = await VODPreflight.check(url, headers: h)
+                if v.isBad { return .failed(LF("预检不通过：%@", v.reason)) }
+                return .media(VODPlayable(url: url, headers: h, verified: v.isOK))
+            }
+            VODLog.i("地址", "远程爬虫要求解析：\(VODLog.short(url))")
+        }
         if MediaURL.looksLikeMedia(url) {
-            VODLog.i("地址", "直链，直接播放：\(VODLog.short(url))")
-            return .media(url)
+            guard StreamProto.isHTTP(url) else {
+                VODLog.i("地址", "直链（非 HTTP），直接播放：\(VODLog.short(url))")
+                return .media(VODPlayable(url: url))
+            }
+            VODLog.i("地址", "直链，先预检：\(VODLog.short(url))")
+            let h = VODPreflight.headers(referer: nil, extra: extra)
+            let v = await VODPreflight.check(url, headers: h)
+            if v.isBad { return .failed(LF("预检不通过：%@", v.reason)) }
+            return .media(VODPlayable(url: url, headers: h, verified: v.isOK))
         }
         VODLog.i("地址", "不是直链，先探测：\(VODLog.short(url))")
         if let u = URL(string: url), url.lowercased().hasPrefix("http") {
             do {
-                if let r = try await probe(u, timeout: timeout) {
-                    VODLog.i("地址", "探测得到视频地址：\(VODLog.short(r))")
+                if let r = try await probe(u, extra: extra, timeout: timeout) {
+                    VODLog.i("地址", "探测得到视频地址：\(VODLog.short(r.url))")
                     return .media(r)
                 }
-                VODLog.w("地址", "探测：返回的不是视频，页面里也没找到视频地址")
+                VODLog.w("地址", "探测：返回的不是视频，页面里也没找到能用的视频地址")
             } catch {
                 VODLog.w("地址", "探测失败：\(describe(error))")
             }
@@ -211,8 +368,14 @@ enum VODService {
             }
             do {
                 if let r = try await viaParse(pu, timeout: timeout) {
+                    let h = VODPreflight.headers(referer: nil, extra: extra)
+                    let v = await VODPreflight.check(r, headers: h)
+                    if v.isBad {
+                        VODLog.w("地址", "解析接口给的地址不可用（\(v.reason)）：\(VODLog.short(p.url))")
+                        continue
+                    }
                     VODLog.i("地址", "解析接口成功：\(VODLog.short(r))")
-                    return .media(r)
+                    return .media(VODPlayable(url: r, headers: h, verified: v.isOK))
                 }
                 VODLog.w("地址", "解析接口没返回视频地址：\(VODLog.short(p.url))")
             } catch {
@@ -220,22 +383,79 @@ enum VODService {
             }
         }
         VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
-        return .failed
+        return .failed(enabled.isEmpty ? L("此集需要解析，无法直接播放") : L("此集需要解析，已尝试的解析接口都没能取到播放地址"))
     }
 
-    /// 请求一下地址，看是不是媒体 / 网页里有没有媒体地址
-    private static func probe(_ u: URL, timeout: TimeInterval) async throws -> String? {
-        let (d, h) = try await get(u, timeout: timeout, range: true)
+    /// 请求一下地址，看是不是媒体；是网页就找出页面里所有媒体地址，并发预检，取第一个能用的
+    private static func probe(_ u: URL, extra: [String: String], timeout: TimeInterval) async throws -> VODPlayable? {
+        let (d, h) = try await get(u, timeout: timeout, range: true, headers: extra)
         let ct = (h.allHeaderFields["Content-Type"] as? String) ?? (h.allHeaderFields["content-type"] as? String) ?? ""
         let final = h.url ?? u
-        if MediaURL.isMediaResponse(contentType: ct, head: d) { return final.absoluteString }
-        if let s = VODText.decode(d), let m = MediaURL.sniff(html: s, base: final) { return m }
-        // Range 只拿了前 4 KB，播放页可能更长：再完整取一次
-        if d.count >= 4000, ct.lowercased().contains("html") {
-            let (full, h2) = try await get(u, timeout: timeout)
-            if let s = VODText.decode(full), let m = MediaURL.sniff(html: s, base: h2.url ?? u) { return m }
+        if MediaURL.isMediaResponse(contentType: ct, head: d) {
+            // 本身就是视频 / 播放列表：这次请求已经等于预检通过
+            return VODPlayable(url: final.absoluteString, headers: VODPreflight.headers(referer: nil, extra: extra), verified: true)
         }
-        return nil
+        var body = d
+        var base = final
+        // Range 只拿了前 4 KB，播放页可能更长：完整取一次（所有线路都要找出来）
+        if d.count >= 4000 {
+            let (full, h2) = try await get(u, timeout: timeout, headers: extra)
+            body = full
+            base = h2.url ?? u
+        }
+        guard let s = VODText.decode(body) else { return nil }
+        let cands = MediaURL.sniffAll(html: s, base: base)
+        guard !cands.isEmpty else { return nil }
+        VODLog.i("地址", "页面里找到 \(cands.count) 个视频地址：" + cands.map { VODLog.short($0) }.joined(separator: " | "))
+        let hdr = VODPreflight.headers(referer: VODPreflight.origin(base.absoluteString), extra: extra)
+        guard let best = await VODPreflight.firstWorking(cands, headers: hdr) else {
+            VODLog.w("地址", "页面里的 \(cands.count) 个视频地址预检都不可用")
+            return nil
+        }
+        return VODPlayable(url: best.url, headers: hdr, verified: best.verdict.isOK)
+    }
+
+    // MARK: TVBox type 4 远程爬虫
+
+    struct T4Play {
+        var url: String
+        /// true = 需要解析（url 是网页）
+        var parse: Bool
+        var header: [String: String]
+    }
+
+    /// ?play=剧集id&flag=线路名 → {"parse": 0/1, "url": "...", "header": {...} 或 JSON 字符串}
+    static func t4Play(_ s: VODSource, id: String, flag: String, timeout: TimeInterval) async -> T4Play? {
+        guard let u = CMSAPI.playURL(s, id: id, flag: flag) else { return nil }
+        do {
+            let (d, _) = try await get(u, timeout: timeout)
+            guard let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+                VODLog.e("地址", "远程爬虫播放接口返回的不是 JSON：\(VODLog.preview(d))")
+                return nil
+            }
+            var url = VODText.str(o["url"])
+            if url.isEmpty, let arr = o["url"] as? [Any] {
+                // 有的爬虫返回 ["名称", "地址", …]：取第一个地址
+                url = arr.map { VODText.str($0) }.first { $0.lowercased().hasPrefix("http") } ?? ""
+            }
+            if url.hasPrefix("//") { url = "https:" + url }
+            guard !url.isEmpty else {
+                VODLog.e("地址", "远程爬虫播放接口没有 url：\(VODLog.preview(d))")
+                return nil
+            }
+            let parse = VODText.int(o["parse"], 0) == 1 || VODText.int(o["jx"], 0) == 1
+            var header: [String: String] = [:]
+            if let hd = o["header"] as? [String: Any] {
+                for (k, v) in hd { header[k] = VODText.str(v) }
+            } else if let hs = o["header"] as? String, let hd = try? JSONSerialization.jsonObject(with: Data(hs.utf8)) as? [String: Any] {
+                for (k, v) in hd { header[k] = VODText.str(v) }
+            }
+            VODLog.i("地址", "远程爬虫：parse=\(parse ? 1 : 0) · 请求头 \(header.count) 个 · \(VODLog.short(url))")
+            return T4Play(url: url, parse: parse, header: header)
+        } catch {
+            VODLog.e("地址", "远程爬虫播放接口失败（\(describe(error))）")
+            return nil
+        }
     }
 
     /// 解析接口：返回 JSON（url / data.url / data 字符串）、直接返回 m3u8、或返回带地址的网页
@@ -264,6 +484,31 @@ enum VODService {
         let ds = VODText.str(o["data"])
         if ds.lowercased().hasPrefix("http") { return ds }
         return nil
+    }
+
+    /// TVBox 导入：插件站点转换来的CMS接口逐个实际请求一次（并发），不返回CMS数据的不导入
+    static func verifySalvaged(_ r: TVBoxImport) async -> TVBoxImport {
+        let cands = r.sources.filter { r.salvagedIDs.contains($0.id) }
+        guard !cands.isEmpty else { return r }
+        VODLog.i("配置", "检查 \(cands.count) 个由插件站点转换来的苹果CMS接口")
+        let bad: Set<UUID> = await withTaskGroup(of: (UUID, Bool).self) { g -> Set<UUID> in
+            for s in cands {
+                g.addTask {
+                    let p = await ping(s, timeout: 6)
+                    return (s.id, p.ok)
+                }
+            }
+            var out = Set<UUID>()
+            for await x in g where !x.1 { out.insert(x.0) }
+            return out
+        }
+        var x = r
+        x.sources.removeAll { bad.contains($0.id) }
+        x.salvagedIDs.subtract(bad)
+        x.salvaged = max(x.salvaged - bad.count, 0)
+        x.skippedSites += bad.count
+        VODLog.i("配置", "转换的接口：\(cands.count - bad.count) 个可用，\(bad.count) 个不可用（已跳过）")
+        return x
     }
 
     /// 下载 TVBox 配置

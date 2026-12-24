@@ -25,6 +25,10 @@ public final class KSCore: NSObject {
     public var onEvent: ((Event) -> Void)?
     public private(set) var active = false
     public private(set) var paused = false
+    /// 最近一次出错结束时 KSPlayer 给的错误文字（点播日志用）
+    public private(set) var lastErrorText = ""
+    /// 本次起播的请求头（点播：Referer / User-Agent 等；直播为空）
+    private var headers: [String: String] = [:]
 
     private var player: KSMEPlayer?
     private var muted = false
@@ -75,11 +79,14 @@ public final class KSCore: NSObject {
 
     /// 起播一条线路。已有播放器时直接 replace（旧线路在 KSPlayer 的后台队列里关闭）。
     public func load(_ urlString: String, muted m: Bool, hwDecode hw: Bool, maxHeight mh: Int, aspect a: CGFloat?,
-                     startAt st: Double = 0, vod v: Bool = false, rate r: Float = 1) {
+                     startAt st: Double = 0, vod v: Bool = false, rate r: Float = 1, headers h: [String: String] = [:]) {
         vod = v
+        headers = h
+        lastErrorText = ""
         startAt = st
         rate = r
         guard let url = URL(string: urlString) else {
+            lastErrorText = "地址无效"
             onEvent?(.ended(error: true))
             return
         }
@@ -217,6 +224,11 @@ public final class KSCore: NSObject {
         o.formatContextOptions["fflags"] = "+discardcorrupt"
         // RTSP 走 TCP（UDP 在移动网络 / NAT 后面常常收不到）
         o.formatContextOptions["rtsp_transport"] = "tcp"
+        // 点播请求头：User-Agent 替换默认值；Referer 和其他头走 FFmpeg 的 headers 选项
+        // （KSOptions.referer 会写成 "Referer: xxx" 的 referer 值，FFmpeg 会再加一次前缀，所以不用它）
+        for (k, v) in headers where !v.isEmpty {
+            if k.lowercased() == "user-agent" { o.userAgent = v } else { o.appendHeader([k: v]) }
+        }
         return o
     }
 
@@ -318,6 +330,14 @@ extension KSCore: MediaPlayerDelegate {
         guard active, (player as AnyObject) === self.player else { return }
         // replace() 之后、新线路打开之前：旧线路关闭时的“结束”回调不算
         if !opened && error == nil { return }
+        if let e = error {
+            let ns = e as NSError
+            var t = ns.localizedDescription
+            if let u = ns.userInfo[NSUnderlyingErrorKey] as? NSError { t += " / " + u.localizedDescription }
+            lastErrorText = t + "（\(ns.domain) \(ns.code)）"
+        } else {
+            lastErrorText = ""
+        }
         onEvent?(.ended(error: error != nil))
     }
 }

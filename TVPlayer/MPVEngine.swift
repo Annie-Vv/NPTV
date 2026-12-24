@@ -82,6 +82,8 @@ final class MPVEngine {
     /// 自动模式是否优先用 MPV（失败自动退回 VLC）。真机验证通过前保持 false：
     /// 强制更新的 App 如果 MPV 在某些机型上崩溃，所有人都会受影响。
     nonisolated static let autoPreferred = false
+    /// 默认 UA（和系统播放器一样；部分 CDN 拦截 FFmpeg / mpv 默认 UA）
+    nonisolated static let defaultUA = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
 
     private static var instance: MPVEngine?
     private static var initFailed = false
@@ -113,6 +115,8 @@ final class MPVEngine {
     /// 点播：总时长 / 当前位置（秒，直播为 0）
     private(set) var duration: Double = 0
     private(set) var position: Double = 0
+    /// 最近一次出错结束时 mpv 给的错误文字（点播日志用）
+    private(set) var lastErrorText = ""
 
     private init?() {
         let v = MPVView(frame: .zero)
@@ -142,7 +146,7 @@ final class MPVEngine {
             ("demuxer-lavf-analyzeduration", "1"),
             ("network-timeout", "8"),
             ("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2"),
-            ("user-agent", "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"),
+            ("user-agent", MPVEngine.defaultUA),
             ("hls-bitrate", "max"),
             // 隔行信号（1080i）自动去隔行；逐行不处理
             ("deinterlace", "auto"),
@@ -226,6 +230,7 @@ final class MPVEngine {
             onEvent?(.started)
         case .end(let err):
             guard active, !pendingLoad else { return }
+            lastErrorText = err ? MPVCore.lastEndError : ""
             onEvent?(.ended(error: err))
         case .ev(let e):
             guard active, !pendingLoad else { return }
@@ -245,8 +250,10 @@ final class MPVEngine {
     /// 起播一条线路（换台直接替换，旧线路在 mpv 内部先停掉）
     /// start：点播从第几秒开始；vod：点播用大缓冲（直播保持小缓冲、起播快）；speed：播放速度
     func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?,
-              start: Double = 0, vod: Bool = false, speed: Double = 1) {
+              start: Double = 0, vod: Bool = false, speed: Double = 1, headers: [String: String] = [:]) {
         active = true
+        lastErrorText = ""
+        applyHeaders(headers)
         pendingLoad = true
         paused = false
         duration = 0
@@ -272,6 +279,25 @@ final class MPVEngine {
         set("vid", videoOn ? "auto" : "no")
         set("pause", "no")
         command(["loadfile", url, "replace"])
+    }
+
+    /// 每次起播都重设请求头（直播不带头 = 恢复默认 UA、清空 Referer）
+    private func applyHeaders(_ headers: [String: String]) {
+        var ua = MPVEngine.defaultUA
+        var ref = ""
+        var extra: [String] = []
+        for (k, v) in headers {
+            switch k.lowercased() {
+            case "user-agent": ua = v
+            case "referer": ref = v
+            default:
+                // http-header-fields 是逗号分隔的列表：值里有逗号的头跳过
+                if !v.contains(","), !k.contains(",") { extra.append("\(k): \(v)") }
+            }
+        }
+        set("user-agent", ua)
+        set("referrer", ref)
+        set("http-header-fields", extra.sorted().joined(separator: ","))
     }
 
     /// 停止（核心保留，下次起播直接复用）
@@ -339,9 +365,10 @@ final class MPVEngine {
     private(set) var paused = false
     private(set) var duration: Double = 0
     private(set) var position: Double = 0
+    var lastErrorText: String { "" }
     private init() {}
     func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?,
-              start: Double = 0, vod: Bool = false, speed: Double = 1) {}
+              start: Double = 0, vod: Bool = false, speed: Double = 1, headers: [String: String] = [:]) {}
     func seek(to t: Double) {}
     func setSpeed(_ r: Double) {}
     func stop() {}

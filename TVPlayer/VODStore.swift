@@ -15,6 +15,9 @@ final class VODStore: ObservableObject {
     /// 测速结果（不保存）
     @Published var status: [UUID: VODService.Ping] = [:]
     @Published var testing = Set<UUID>()
+    /// 一键检测进行中
+    @Published var checking = false
+    private var fixObserver: NSObjectProtocol?
 
     /// 分类缓存（每次启动重新取）
     var categoryCache: [UUID: [VODCategory]] = [:]
@@ -35,6 +38,27 @@ final class VODStore: ObservableObject {
             currentSourceID = enabledSources.first?.id
         }
         loaded = true
+        // 网络层自动修正的源（https → http、接口不支持搜索）：改好并保存
+        fixObserver = NotificationCenter.default.addObserver(forName: VODService.sourceFixed, object: nil, queue: .main) { [weak self] n in
+            let info = n.userInfo ?? [:]
+            MainActor.assumeIsolated { self?.applyFix(info) }
+        }
+    }
+
+    private func applyFix(_ info: [AnyHashable: Any]) {
+        guard let id = info["id"] as? UUID, let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        var s = sources[i]
+        if let api = info["api"] as? String, !api.isEmpty, s.api != api {
+            VODLog.i("影视源", "\(s.name)：接口地址自动改为 \(VODLog.short(api))")
+            s.api = api
+            categoryCache[id] = nil
+        }
+        if info["noSearch"] as? Bool == true, !s.searchUnsupported {
+            VODLog.i("影视源", "\(s.name)：接口不支持搜索，已关闭它的全局搜索")
+            s.searchUnsupported = true
+            s.searchable = false
+        }
+        if s != sources[i] { sources[i] = s }
     }
 
     private func save() {
@@ -110,6 +134,63 @@ final class VODStore: ObservableObject {
         }
     }
 
+    /// 一键检测：并发（最多 16 个）检测所有源的列表和搜索，结果写进 status
+    func checkAll() {
+        guard !checking, !sources.isEmpty else { return }
+        checking = true
+        let targets = sources
+        for s in targets { testing.insert(s.id) }
+        VODLog.i("检测", "一键检测 \(targets.count) 个影视源")
+        let t0 = Date()
+        Task {
+            await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
+                var it = targets.makeIterator()
+                func add(_ s: VODSource) {
+                    g.addTask { (s, await VODService.ping(s, checkSearch: true)) }
+                }
+                for _ in 0..<16 { if let s = it.next() { add(s) } }
+                for await r in g {
+                    let (s, p) = r
+                    await MainActor.run { self.checked(s, p) }
+                    if let n = it.next() { add(n) }
+                }
+            }
+            let bad = self.deadSources.count
+            VODLog.i("检测", "完成：\(targets.count - bad) 个可用，\(bad) 个失效 · \(VODLog.ms(t0)) ms")
+            self.checking = false
+        }
+    }
+
+    private func checked(_ s: VODSource, _ p: VODService.Ping) {
+        status[s.id] = p
+        testing.remove(s.id)
+        if p.ok {
+            VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.noSearch ? " · 不支持搜索" : ""))
+        } else {
+            VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
+        }
+    }
+
+    /// 检测过且失败的源（超时 / HTTP 错误 / 返回网页 / TLS / 没有影片）
+    var deadSources: [VODSource] {
+        sources.filter { s in
+            guard let p = status[s.id] else { return false }
+            return !p.ok
+        }
+    }
+
+    /// 删除检测失败的源（界面先弹确认框）
+    func removeDeadSources() {
+        let ids = Set(deadSources.map { $0.id })
+        guard !ids.isEmpty else { return }
+        VODLog.i("影视源", "删除 \(ids.count) 个失效源")
+        for id in ids { categoryCache[id] = nil; status[id] = nil }
+        sources.removeAll { ids.contains($0.id) }
+        if !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
+            currentSourceID = enabledSources.first?.id
+        }
+    }
+
     // MARK: 解析接口
 
     func addParse(name: String, url: String) {
@@ -136,7 +217,7 @@ final class VODStore: ObservableObject {
         sum.skipped = r.skippedSites
         var list = sources
         for s in r.sources {
-            if list.contains(where: { $0.api == s.api }) { sum.duplicate += 1; continue }
+            if list.contains(where: { $0.api == s.api && $0.ext == s.ext }) { sum.duplicate += 1; continue }
             list.append(s)
             sum.added += 1
         }

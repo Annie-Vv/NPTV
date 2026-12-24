@@ -114,5 +114,30 @@ enum L10nVOD {
         if t["配置地址"] == nil { t["配置地址"] = ["設定網址", "Config URL"] }
         if t["重新选择"] == nil { t["重新选择"] = ["重新選擇", "Start Over"] }
         if t["需解析"] == nil { t["需解析"] = ["需解析", "Parser"] }
+        // v1.8.1
+        if t["TLS 失败"] == nil { t["TLS 失败"] = ["TLS 失敗", "TLS failed"] }
+        if t["jar / js 爬虫只能在安卓上运行。要在 iOS 上看这些站点，需要一台运行爬虫的服务器（把它们转成 type 4 远程接口）。"] == nil { t["jar / js 爬虫只能在安卓上运行。要在 iOS 上看这些站点，需要一台运行爬虫的服务器（把它们转成 type 4 远程接口）。"] = ["jar / js 爬蟲只能在 Android 上執行。要在 iOS 上看這些站點，需要一台執行爬蟲的伺服器（把它們轉成 type 4 遠端介面）。", "jar / js spiders only run on Android. To use these sites on iOS you need a server that runs the spiders (exposing them as type 4 remote APIs)."] }
+        if t["jar 插件"] == nil { t["jar 插件"] = ["jar 外掛", "jar plugins"] }
+        if t["“不支持搜索”的源仍可浏览，已自动不参与全局搜索。超时可能只是网络临时不好，删除前可再检测一次。"] == nil { t["“不支持搜索”的源仍可浏览，已自动不参与全局搜索。超时可能只是网络临时不好，删除前可再检测一次。"] = ["「不支援搜尋」的源仍可瀏覽，已自動不參與全域搜尋。逾時可能只是網路暫時不好，刪除前可再檢測一次。", "Sources marked “no search” can still be browsed; they were removed from global search. Timeouts may be temporary — check again before deleting."] }
+        if t["一键检测"] == nil { t["一键检测"] = ["一鍵檢測", "Check All"] }
+        if t["不支持搜索"] == nil { t["不支持搜索"] = ["不支援搜尋", "No search"] }
+        if t["其中 %@ 个由插件站点转换为苹果CMS接口，%@ 个远程爬虫（type 4）"] == nil { t["其中 %@ 个由插件站点转换为苹果CMS接口，%@ 个远程爬虫（type 4）"] = ["其中 %@ 個由外掛站點轉換為蘋果CMS介面，%@ 個遠端爬蟲（type 4）", "%@ converted from plugin sites to CMS APIs, %@ remote spiders (type 4)"] }
+        if t["删除"] == nil { t["删除"] = ["刪除", "Delete"] }
+        if t["删除 %@ 个失效源？"] == nil { t["删除 %@ 个失效源？"] = ["刪除 %@ 個失效源？", "Delete %@ broken sources?"] }
+        if t["删除失效源"] == nil { t["删除失效源"] = ["刪除失效源", "Delete Broken Sources"] }
+        if t["失效"] == nil { t["失效"] = ["失效", "Broken"] }
+        if t["安全连接失败（TLS）"] == nil { t["安全连接失败（TLS）"] = ["安全連線失敗（TLS）", "Secure connection failed (TLS)"] }
+        if t["导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"] == nil { t["导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"] = ["匯入蘋果CMS站點（type 0 / 1、實際是CMS介面的 type 3）、遠端爬蟲站點（type 4）和解析介面；jar / js 外掛站點 iOS 無法執行，會被略過。", "Imports Apple CMS sites (type 0 / 1, and type 3 sites that are really CMS APIs), remote spider sites (type 4) and parsers; jar / js plugin sites can't run on iOS and are skipped."] }
+        if t["所有线路都无法播放这一集（%@）"] == nil { t["所有线路都无法播放这一集（%@）"] = ["所有線路都無法播放這一集（%@）", "No line could play this episode (%@)"] }
+        if t["接口不支持搜索"] == nil { t["接口不支持搜索"] = ["介面不支援搜尋", "This API doesn't support search"] }
+        if t["接口不支持搜索，已自动关闭它的搜索"] == nil { t["接口不支持搜索，已自动关闭它的搜索"] = ["介面不支援搜尋，已自動關閉它的搜尋", "No search support — search turned off for it"] }
+        if t["接口返回网页（地址可能已失效）"] == nil { t["接口返回网页（地址可能已失效）"] = ["介面回傳網頁（網址可能已失效）", "API returned a web page (URL may be dead)"] }
+        if t["检测中…"] == nil { t["检测中…"] = ["檢測中…", "Checking…"] }
+        if t["检测结果"] == nil { t["检测结果"] = ["檢測結果", "Check Results"] }
+        if t["线路 %@ 不可用，已切换到 %@"] == nil { t["线路 %@ 不可用，已切换到 %@"] = ["線路 %@ 無法使用，已切換到 %@", "Line %@ unavailable, switched to %@"] }
+        if t["返回网页"] == nil { t["返回网页"] = ["回傳網頁", "Web page"] }
+        if t["远程爬虫"] == nil { t["远程爬虫"] = ["遠端爬蟲", "Remote"] }
+        if t["远程爬虫没有返回播放地址"] == nil { t["远程爬虫没有返回播放地址"] = ["遠端爬蟲沒有回傳播放網址", "The remote spider returned no playback URL"] }
+        if t["预检不通过：%@"] == nil { t["预检不通过：%@"] = ["預檢未通過：%@", "Preflight failed: %@"] }
     }
 }

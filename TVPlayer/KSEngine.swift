@@ -63,11 +63,14 @@ final class KSEngine {
     }
 
     func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?,
-              start: Double = 0, vod: Bool = false, speed: Double = 1) {
+              start: Double = 0, vod: Bool = false, speed: Double = 1, headers: [String: String] = [:]) {
         apply(aspect)
         core.load(url, muted: muted, hwDecode: hwDecode, maxHeight: maxHeight, aspect: aspect?.ratio,
-                  startAt: start, vod: vod, rate: Float(speed))
+                  startAt: start, vod: vod, rate: Float(speed), headers: headers)
     }
+
+    /// 最近一次出错结束时 KSPlayer 给的错误文字
+    var lastErrorText: String { core.lastErrorText }
 
     /// 点播：总时长 / 当前位置（秒）
     var duration: Double { core.duration }
@@ -111,9 +114,10 @@ final class KSEngine {
     var paused: Bool { false }
     var duration: Double { 0 }
     var position: Double { 0 }
+    var lastErrorText: String { "" }
     private init() {}
     func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?,
-              start: Double = 0, vod: Bool = false, speed: Double = 1) {}
+              start: Double = 0, vod: Bool = false, speed: Double = 1, headers: [String: String] = [:]) {}
     func seek(to t: Double) {}
     func setSpeed(_ r: Double) {}
     func stop() {}

@@ -8,9 +8,11 @@ import FoundationXML
 
 // MARK: 模型
 
-/// 用户添加的影视源（苹果CMS v10 采集接口，JSON 或 XML）
+/// 用户添加的影视源（苹果CMS v10 采集接口，JSON 或 XML；或 TVBox type 4 远程爬虫接口）
 struct VODSource: Codable, Identifiable, Hashable {
     enum Format: String, Codable, CaseIterable { case auto, json, xml }
+    /// cms = 苹果CMS v10；t4 = TVBox type 4 远程爬虫（HTTP 接口，返回和苹果CMS 一样的 JSON 字段）
+    enum Kind: String, Codable { case cms, t4 }
     var id = UUID()
     var name: String
     /// 接口地址，例如 https://example.com/api.php/provide/vod/ 或 …/provide/vod/at/xml/
@@ -18,15 +20,25 @@ struct VODSource: Codable, Identifiable, Hashable {
     var enabled = true
     var searchable = true
     var format: Format = .auto
+    var kind: Kind = .cms
+    /// type 4 站点配置里的 ext（请求时作为 extend 参数带上）
+    var ext = ""
+    /// 接口回复“暂不支持搜索”：自动不参与全局搜索
+    var searchUnsupported = false
 
-    init(id: UUID = UUID(), name: String, api: String, enabled: Bool = true, searchable: Bool = true, format: Format = .auto) {
+    init(id: UUID = UUID(), name: String, api: String, enabled: Bool = true, searchable: Bool = true, format: Format = .auto,
+         kind: Kind = .cms, ext: String = "") {
         self.id = id
         self.name = name
         self.api = api
         self.enabled = enabled
         self.searchable = searchable
         self.format = format
+        self.kind = kind
+        self.ext = ext
     }
+
+    var isT4: Bool { kind == .t4 }
 
     // 以后加字段时，旧数据缺字段也能读出来
     init(from d: Decoder) throws {
@@ -37,6 +49,9 @@ struct VODSource: Codable, Identifiable, Hashable {
         enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
         searchable = (try? c.decode(Bool.self, forKey: .searchable)) ?? true
         format = (try? c.decode(Format.self, forKey: .format)) ?? .auto
+        kind = (try? c.decode(Kind.self, forKey: .kind)) ?? .cms
+        ext = (try? c.decode(String.self, forKey: .ext)) ?? ""
+        searchUnsupported = (try? c.decode(Bool.self, forKey: .searchUnsupported)) ?? false
     }
 }
 
@@ -140,6 +155,19 @@ enum VODError: Error, Equatable {
     case unreadable
     case timeout
     case network(String)
+    /// 接口返回的是网页（采集地址多半已失效 / 跳转到了官网）
+    case html
+    /// 接口回复“暂不支持搜索”
+    case noSearch
+    /// TLS / 证书错误（http 也连不上）
+    case tls
+}
+
+/// 解析好的可播放地址：地址 + 播放时要带的请求头（Referer / User-Agent），以及是否已经预检通过
+struct VODPlayable: Equatable {
+    var url: String
+    var headers: [String: String] = [:]
+    var verified = false
 }
 
 // MARK: 工具
@@ -262,6 +290,30 @@ enum MediaURL {
         pattern: "(?:\"url\"|'url'|\\burl|\\bmain|\\bvideoUrl|\\bvideo_url|\\bsrc|\\bplayUrl)\\s*[:=]\\s*[\"']([^\"']+\\.(?:m3u8|mp4|flv)[^\"']*)[\"']",
         options: [.caseInsensitive])
 
+    /// 从网页 / 播放页里找出所有媒体地址（按在页面里出现的顺序，去重）。
+    /// 有的播放页同时列出“智能线路 + 线路1…4”，第一个不一定能播，所以要全部拿出来逐个预检。
+    static func sniffAll(html: String, base: URL?, limit: Int = 12) -> [String] {
+        let ns = html as NSString
+        let all = NSRange(location: 0, length: ns.length)
+        var found: [(Int, String)] = []
+        for m in varRE.matches(in: html, range: all) {
+            if let u = absolute(ns.substring(with: m.range(at: 1)), base: base) { found.append((m.range.location, u)) }
+        }
+        for m in absRE.matches(in: html, range: all) {
+            if let u = absolute(ns.substring(with: m.range), base: base) { found.append((m.range.location, u)) }
+        }
+        found.sort { $0.0 < $1.0 }
+        var seen = Set<String>()
+        var out: [String] = []
+        for (_, u) in found {
+            let t = u.trimmingCharacters(in: CharacterSet(charactersIn: "\\,;"))
+            guard t.lowercased().hasPrefix("http"), seen.insert(t).inserted else { continue }
+            out.append(t)
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
     /// 从网页 / 播放页里找出媒体地址（常见的 var main = "/xxx/index.m3u8"、"url":"…m3u8"、直接写在页面里的地址）
     static func sniff(html: String, base: URL?) -> String? {
         let ns = html as NSString
@@ -304,6 +356,7 @@ enum CMSAPI {
     }
 
     static func isXML(_ s: VODSource) -> Bool {
+        if s.isT4 { return false }
         switch s.format {
         case .xml: return true
         case .json: return false
@@ -311,20 +364,49 @@ enum CMSAPI {
         }
     }
 
-    /// 分类列表
-    static func classURL(_ s: VODSource) -> URL? { url(s.api, [("ac", "list")]) }
+    /// 严格编码（只保留字母数字和 -._~）：type 4 的 id 经常本身就是带 ? & = 的网址
+    private static let t4Allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+
+    /// type 4 请求地址：接口地址 + 参数；站点配置里的 ext 作为 extend 参数（ext 是对象时已在导入时转成 JSON 文本）
+    private static func t4(_ s: VODSource, _ params: [(String, String)]) -> URL? {
+        var all = params.filter { !$0.1.isEmpty }
+        if !s.ext.isEmpty { all.append(("extend", s.ext)) }
+        let b = s.api.trimmingCharacters(in: .whitespacesAndNewlines)
+        let q = all.map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: t4Allowed) ?? $0.1)" }.joined(separator: "&")
+        let sep: String
+        if b.contains("?") { sep = (b.hasSuffix("?") || b.hasSuffix("&")) ? "" : "&" } else { sep = "?" }
+        return URL(string: b + sep + q)
+    }
+
+    /// 分类列表（type 4：首页 ?filter=true，返回 class + 推荐 list）
+    static func classURL(_ s: VODSource) -> URL? {
+        if s.isT4 { return t4(s, [("filter", "true")]) }
+        return url(s.api, [("ac", "list")])
+    }
 
     /// 带海报和剧集的列表（JSON 用 ac=detail，XML 用 ac=videolist）
     static func listURL(_ s: VODSource, type: String?, page: Int) -> URL? {
-        url(s.api, [("ac", isXML(s) ? "videolist" : "detail"), ("t", type ?? ""), ("pg", page > 1 ? String(page) : "")])
+        if s.isT4 {
+            // type 4 没有“全部最新”：不带 t 时取首页推荐
+            guard let t = type, !t.isEmpty else { return t4(s, [("filter", "true")]) }
+            return t4(s, [("ac", "detail"), ("filter", "true"), ("t", t), ("pg", String(max(page, 1)))])
+        }
+        return url(s.api, [("ac", isXML(s) ? "videolist" : "detail"), ("t", type ?? ""), ("pg", page > 1 ? String(page) : "")])
     }
 
     static func searchURL(_ s: VODSource, keyword: String, page: Int) -> URL? {
-        url(s.api, [("ac", isXML(s) ? "videolist" : "detail"), ("wd", keyword), ("pg", page > 1 ? String(page) : "")])
+        if s.isT4 { return t4(s, [("wd", keyword), ("quick", "false"), ("pg", page > 1 ? String(page) : "")]) }
+        return url(s.api, [("ac", isXML(s) ? "videolist" : "detail"), ("wd", keyword), ("pg", page > 1 ? String(page) : "")])
     }
 
     static func detailURL(_ s: VODSource, ids: [String]) -> URL? {
-        url(s.api, [("ac", isXML(s) ? "videolist" : "detail"), ("ids", ids.joined(separator: ","))])
+        if s.isT4 { return t4(s, [("ac", "detail"), ("ids", ids.joined(separator: ","))]) }
+        return url(s.api, [("ac", isXML(s) ? "videolist" : "detail"), ("ids", ids.joined(separator: ","))])
+    }
+
+    /// type 4 播放：?play=剧集id&flag=线路名 → {"parse":0/1, "url": "...", "header": {...}}
+    static func playURL(_ s: VODSource, id: String, flag: String) -> URL? {
+        t4(s, [("play", id), ("flag", flag)])
     }
 }
 
@@ -334,19 +416,31 @@ enum CMSParser {
         guard let text = VODText.decode(data) else { throw VODError.unreadable }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { throw VODError.empty }
+        // “暂不支持搜索” / “不支持搜索”：很短的纯文字回复
+        if t.count < 60, !t.hasPrefix("{"), !t.hasPrefix("<"), t.contains("不支持搜索") || t.contains("搜索功能") || t.contains("禁止搜索") {
+            throw VODError.noSearch
+        }
         if t.hasPrefix("<") {
-            // 有的接口出错时返回 HTML 页面
             if t.range(of: "<rss", options: .caseInsensitive) != nil || t.range(of: "<list", options: .caseInsensitive) != nil
                 || t.hasPrefix("<?xml") {
                 return try parseXML(Data(t.utf8), sourceID: sourceID)
             }
+            // 有的接口出错 / 失效时返回 HTML 页面（官网、跳转页）
+            if isHTML(t) { throw VODError.html }
             throw VODError.unreadable
         }
+        if isHTML(t) { throw VODError.html }
         // JSONP / 前面有杂字符：从第一个 { 开始
         var body = t
         if !body.hasPrefix("{"), let i = body.firstIndex(of: "{") { body = String(body[i...]) }
         if body.hasSuffix(");"), let j = body.lastIndex(of: "}") { body = String(body[...j]) }
         return try parseJSON(Data(body.utf8), sourceID: sourceID)
+    }
+
+    /// 内容是不是网页（开头可能有 <!-- 注释 -->）
+    static func isHTML(_ t: String) -> Bool {
+        let head = t.prefix(600).lowercased()
+        return head.contains("<!doctype html") || head.contains("<html") || head.contains("<head") || head.contains("<body")
     }
 
     // MARK: JSON
@@ -550,8 +644,17 @@ struct TVBoxImport {
     var lives: [Live] = []
     /// 多仓配置（urls / storeHouse）：需要再选一个仓库
     var repos: [Repo] = []
-    /// 跳过的安卓插件站点（type 3 jar/js 爬虫、type 4 远程爬虫）
+    /// 跳过的安卓插件站点（type 3 jar / js 爬虫等）
     var skippedSites = 0
+    var skippedJar = 0
+    var skippedJS = 0
+    var skippedOther: Int { max(skippedSites - skippedJar - skippedJS, 0) }
+    /// type 3 站点里实际是苹果CMS 接口、已转换成普通影视源的数量
+    var salvaged = 0
+    /// 转换来的源（导入前要先实际请求一次，确认真的返回CMS数据）
+    var salvagedIDs: Set<UUID> = []
+    /// type 4 远程爬虫站点数量（已导入）
+    var remote = 0
     var skippedParses = 0
     var isRepoList: Bool { !repos.isEmpty && sources.isEmpty }
 }
@@ -675,14 +778,35 @@ enum TVBoxConfig {
             let type = VODText.int(s["type"], -1)
             let api = VODText.str(s["api"])
             let name = VODText.stripHTML(VODText.str(s["name"]))
-            guard type == 0 || type == 1, let full = resolve(api, base: base), full.lowercased().hasPrefix("http") else {
-                r.skippedSites += 1
+            let searchable = VODText.int(s["searchable"], 1) != 0
+            func add(_ src: VODSource) {
+                if !r.sources.contains(where: { $0.api == src.api && $0.ext == src.ext }) { r.sources.append(src) }
+            }
+            func title(_ full: String) -> String { name.isEmpty ? (URL(string: full)?.host ?? full) : name }
+            if type == 0 || type == 1, let full = resolve(api, base: base), full.lowercased().hasPrefix("http") {
+                add(VODSource(name: title(full), api: full, enabled: true, searchable: searchable, format: type == 0 ? .xml : .json))
                 continue
             }
-            let searchable = VODText.int(s["searchable"], 1) != 0
-            let src = VODSource(name: name.isEmpty ? (URL(string: full)?.host ?? full) : name, api: full,
-                                enabled: true, searchable: searchable, format: type == 0 ? .xml : .json)
-            if !r.sources.contains(where: { $0.api == src.api }) { r.sources.append(src) }
+            if type == 4, let full = resolve(api, base: base), full.lowercased().hasPrefix("http") {
+                add(VODSource(name: title(full), api: full, enabled: true, searchable: searchable, format: .json, kind: .t4, ext: extText(s["ext"])))
+                r.remote += 1
+                continue
+            }
+            // type 3：有的站点名义上是插件，实际 api / ext 写的就是苹果CMS 采集地址（csp_XBPQ / csp_AppYs 一类），可以直接用
+            if let cms = cmsEndpoint(api, base: base) ?? cmsEndpoint(extText(s["ext"]), base: base) {
+                let src = VODSource(name: title(cms), api: cms, enabled: true, searchable: searchable,
+                                    format: cms.lowercased().contains("/at/xml") ? .xml : .auto)
+                if !r.sources.contains(where: { $0.api == src.api && $0.ext == src.ext }) {
+                    r.sources.append(src)
+                    r.salvaged += 1
+                    r.salvagedIDs.insert(src.id)
+                }
+                continue
+            }
+            r.skippedSites += 1
+            let l = api.lowercased()
+            if l.hasPrefix("csp_") || l.contains(".jar") { r.skippedJar += 1 }
+            else if l.contains(".js") || l.contains("drpy") || l.contains(".py") { r.skippedJS += 1 }
         }
         for p in (root["parses"] as? [[String: Any]]) ?? [] {
             let type = VODText.int(p["type"], -1)
@@ -705,6 +829,27 @@ enum TVBoxConfig {
             throw Failure.notConfig
         }
         return r
+    }
+
+    /// 站点 ext 可能是字符串、对象或数组：统一成文本
+    static func extText(_ v: Any?) -> String {
+        if let s = v as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let v = v, JSONSerialization.isValidJSONObject(v),
+           let d = try? JSONSerialization.data(withJSONObject: v), let s = String(data: d, encoding: .utf8) { return s }
+        return VODText.str(v)
+    }
+
+    /// 文本是不是一个苹果CMS 采集地址（…/api.php/provide/vod/、…/provide/vod、…/inc/api_mac10.php 等）
+    static func cmsEndpoint(_ s: String, base: URL?) -> String? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !t.hasPrefix("{"), !t.hasPrefix("[") else { return nil }
+        guard let full = resolve(t, base: base), full.lowercased().hasPrefix("http") else { return nil }
+        let l = full.lowercased()
+        let hints = ["/provide/vod", "api.php/provide", "inc/api", "api_mac", "/api/vod", "ac=list", "ac=detail", "ac=videolist"]
+        guard hints.contains(where: { l.contains($0) }) else { return nil }
+        // .js / .py / .jar 是脚本或插件，不是接口
+        if l.hasSuffix(".js") || l.hasSuffix(".py") || l.hasSuffix(".jar") { return nil }
+        return full
     }
 
     private static func repos(_ arr: [[String: Any]], base: URL?) -> [TVBoxImport.Repo] {

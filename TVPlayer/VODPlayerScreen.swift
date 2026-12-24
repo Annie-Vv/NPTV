@@ -12,9 +12,17 @@ final class VODPlayback: ObservableObject, Identifiable {
     @Published var line: Int
     @Published var episode: Int
     @Published var resolving = false
+    /// 自动换线路的提示（“线路 X 不可用，已切换到 Y”），几秒后自动消失
+    @Published var notice: String?
     private weak var vod: VODStore?
     private weak var player: VODPlayer?
     private var task: Task<Void, Never>?
+    private var noticeTask: Task<Void, Never>?
+    /// 这一集已经失败过的线路（自动换线路时跳过；用户手动选集 / 换线路时清空）
+    private var failedLines = Set<Int>()
+    /// 当前这次起播的开始位置（换线路时沿用）
+    private var startPos: Double = 0
+    private var closed = false
 
     init(item: VODItem, lines: [VODLine], line: Int, episode: Int, vod: VODStore, player: VODPlayer) {
         self.item = item
@@ -42,6 +50,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         p.onEnded = { [weak self] in self?.ended() }
         p.onNext = { [weak self] in self?.next() }
         p.onPrevious = { [weak self] in self?.previous() }
+        p.onAllEnginesFailed = { [weak self] why in self?.enginesFailed(why) ?? false }
         let pic = item.pic
         Task { [weak p] in
             let img = await PosterCache.shared.image(pic)
@@ -51,7 +60,14 @@ final class VODPlayback: ObservableObject, Identifiable {
         play(episode: episode, line: line, resume: true)
     }
 
+    /// 选集 / 换线路（用户操作）：清空失败记录后起播
     func play(episode e: Int, line l: Int? = nil, resume: Bool) {
+        failedLines = []
+        start(episode: e, line: l, resume: resume, at: nil)
+    }
+
+    /// 起播一集：解析地址（远程爬虫 → 直链预检 → 页面嗅探 → 解析接口），失败自动换线路
+    private func start(episode e: Int, line l: Int?, resume: Bool, at: Double?) {
         guard let p = player, let v = vod else { return }
         if let l = l, lines.indices.contains(l) { line = l }
         guard episodes.indices.contains(e) else { return }
@@ -61,8 +77,12 @@ final class VODPlayback: ObservableObject, Identifiable {
         let ep = episodes[e]
         let title = item.name
         let sub = subtitle
-        let start = resume ? v.resumePosition(item: item, episode: e, lineName: lineName) : 0
+        let start = at ?? (resume ? v.resumePosition(item: item, episode: e, lineName: lineName) : 0)
+        startPos = start
         let parses = v.parses.filter { $0.enabled }
+        let src = v.source(item.sourceID)
+        let flag = lineName
+        let curLine = line
         VODLog.i("选集", "\(item.name) · \(lineName) · \(ep.name)" + (start > 1 ? " · 上次看到 \(VODPlayer.timeText(start))" : ""))
         task?.cancel()
         resolving = true
@@ -70,16 +90,72 @@ final class VODPlayback: ObservableObject, Identifiable {
         // 先记一条历史（还没开始播也能在“继续观看”里找到）
         v.saveProgress(item: item, line: line, lineName: lineName, episode: e, episodeName: ep.name, position: start, duration: 0)
         task = Task { [weak self] in
-            let r = await VODService.resolve(ep.url, parses: parses)
-            guard let self = self, !Task.isCancelled, self.episode == e else { return }
+            let r = await VODService.resolve(ep.url, parses: parses, source: src, flag: flag)
+            guard let self = self, !Task.isCancelled, self.episode == e, self.line == curLine else { return }
             self.resolving = false
             switch r {
-            case .media(let u):
-                p.play(u, title: title, subtitle: sub, start: start)
-            case .failed:
-                p.showError(parses.isEmpty ? L("此集需要解析，无法直接播放") : L("此集需要解析，已尝试的解析接口都没能取到播放地址"),
-                            title: title, subtitle: sub)
+            case .media(let m):
+                p.play(m.url, title: title, subtitle: sub, start: start, headers: m.headers, verified: m.verified)
+            case .failed(let why):
+                if !self.switchLine(why) { p.showError(self.allFailedText(why), title: title, subtitle: sub) }
             }
+        }
+    }
+
+    /// 所有线路都失败时的提示
+    private func allFailedText(_ why: String) -> String {
+        lines.count > 1 ? LF("所有线路都无法播放这一集（%@）", why) : why
+    }
+
+    /// 同一集在其他线路上的位置（按集名匹配，其次按序号）。返回 nil = 没有可换的线路
+    private func nextFallback(excluding bad: Set<Int>) -> (line: Int, episode: Int)? {
+        let name = current?.name
+        let idx = episode
+        let order = Array(lines.indices.dropFirst(line + 1)) + Array(lines.indices.prefix(line))
+        for l in order where !bad.contains(l) {
+            let eps = lines[l].episodes
+            if let n = name, let i = eps.firstIndex(where: { $0.name == n }) { return (l, i) }
+            if eps.indices.contains(idx) { return (l, idx) }
+        }
+        return nil
+    }
+
+    /// 当前线路这一集不可用：自动换到下一条线路。返回 false = 所有线路都试过了
+    private func switchLine(_ why: String) -> Bool {
+        guard !closed else { return true }
+        failedLines.insert(line)
+        guard let next = nextFallback(excluding: failedLines) else {
+            VODLog.e("换线", "\(item.name) · \(current?.name ?? "")：所有线路都无法播放")
+            return false
+        }
+        let from = lineName
+        let to = lines[next.line].name
+        // 已经播了一段再断：从当前位置继续
+        let pos: Double
+        if let p = player, p.active, p.position > 1 { pos = p.position } else { pos = startPos }
+        VODLog.w("换线", "线路 \(from) 不可用（\(why)），自动切换到 \(to)")
+        showNotice(LF("线路 %@ 不可用，已切换到 %@", from, to))
+        start(episode: next.episode, line: next.line, resume: false, at: pos)
+        return true
+    }
+
+    /// 播放器所有内核都失败：有别的线路就接手（返回 true，播放器不显示错误面板）
+    private func enginesFailed(_ why: String) -> Bool {
+        guard nextFallback(excluding: failedLines.union([line])) != nil else { return false }
+        // 不在播放器的回调里直接重新起播：回调返回后再换线
+        Task { [weak self] in
+            _ = self?.switchLine(why)
+        }
+        return true
+    }
+
+    private func showNotice(_ t: String) {
+        noticeTask?.cancel()
+        notice = t
+        noticeTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled else { return }
+            self?.notice = nil
         }
     }
 
@@ -98,8 +174,11 @@ final class VODPlayback: ObservableObject, Identifiable {
 
     /// 关闭：保存进度，停止播放（播放器在后台回收）
     func close() {
+        closed = true
         task?.cancel()
+        noticeTask?.cancel()
         guard let p = player else { return }
+        p.onAllEnginesFailed = nil
         if p.active, p.position > 0 { save(p.position, p.duration) }
         p.onProgress = nil
         p.onEnded = nil
@@ -177,6 +256,17 @@ struct VODPlayerScreen: View {
                     .allowsHitTesting(false)
                 }
                 if let e = player.errorText { errorView(e) }
+                if let n = session.notice {
+                    VStack {
+                        Text(n).font(.footnote.weight(.semibold)).foregroundColor(.white)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(Capsule().fill(Color.black.opacity(0.7)))
+                            .padding(.top, land ? 16 : 60)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+                }
                 if controls { overlay.transition(.opacity) }
                 if showEpisodes { episodePanel(geo) }
             }
