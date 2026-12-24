@@ -322,8 +322,9 @@ struct VODImportView: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button(summary == nil ? L("取消") : L("完成")) { dismiss() }
                 }
-                if summary == nil, let r = parsed, !r.isRepoList {
-                    ToolbarItem(placement: .confirmationAction) {
+                // NPTV: ToolbarContentBuilder 里的 if 要 iOS 16，条件放进 item 内部（iOS 15 可用）
+                ToolbarItem(placement: .confirmationAction) {
+                    if summary == nil, let r = parsed, !r.isRepoList {
                         Button(L("导入")) { apply(r) }.disabled(r.sources.isEmpty && (r.parses.isEmpty || !importParses) && (r.lives.isEmpty || !importLives))
                     }
                 }
