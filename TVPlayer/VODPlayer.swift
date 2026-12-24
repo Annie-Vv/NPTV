@@ -493,7 +493,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         case .mpv:
             guard let e = MPVEngine.existing, e.active else { return (0, 0) }
             return (e.position, e.duration)
-        case .aether: break
+        case .aether: return (0, 0)  // NPTV: 影视不用 Aether（会落到 VLC），这里不会走到
         case .ks:
             guard let e = KSEngine.existing, e.active else { return (0, 0) }
             return (e.position, e.duration)
