@@ -71,6 +71,13 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var startedAt = Date()
     private var watchdog: Timer?
     private var triedLines = Set<Int>()
+    // 稳定性：卡住先原线路重连一次；自动换到备用线路不覆盖记住的主线路；所有线路都失败再整轮重试
+    private var lastReconnect = Date.distantPast
+    private var linePlayed = false          // 当前线路这次连接出过画面
+    private var everPlayed = false          // 这个频道这次出过画面
+    private var autoSwitch = false          // 下一次 play 是自动换线
+    private var keepPref = false            // 自动换线后，不把备用线路记成首选
+    private var retryRounds = 0
     private var lastSnap = Date.distantPast
     weak var store: Store?
 
@@ -336,6 +343,14 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             }
             setEnhanceStatus("")
         }
+        let auto = autoSwitch
+        autoSwitch = false
+        if isNewChannel {
+            everPlayed = false
+            retryRounds = 0
+            lastReconnect = .distantPast
+        }
+        keepPref = auto && everPlayed
         let pref = store?.preferredLine[c.name] ?? 0
         let idx = min(max(line ?? (isNewChannel ? pref : lineIndex), 0), max(c.urls.count - 1, 0))
         setLine(idx)
@@ -428,6 +443,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func start(_ s: String) {
+        linePlayed = false
         retireSystem()
         setFormat(StreamFormat())
         if wantsSystem(s), let url = URL(string: s) {
@@ -457,6 +473,15 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case "rtmp", "rtmps": opts["rtmp-caching"] = 1500   // 旧版 VLC 选项，不认识会忽略
         default: break
         }
+        // 兼容性：用和系统播放器一样的 UA，部分 CDN 会拦 VLC 默认 UA
+        opts["http-user-agent"] = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
+        // 清晰度：自适应（多档）线路直接选最高一档（有分辨率上限时在上限内选最高），不从低清慢慢爬
+        opts["adaptive-logic"] = "highest"
+        // 隔行信号（不少 IPTV 是 1080i）：自动识别后用 yadif2x 去隔行，50 帧流畅、无梳齿；逐行信号不处理
+        // （硬解时 VideoToolbox 自己做时域去隔行，这里只在软解兜底时生效）
+        opts["deinterlace"] = -1
+        opts["deinterlace-mode"] = "yadif2x"
+        opts["videotoolbox-temporal-deinterlacing"] = true
         // 分辨率上限：自适应（多档）线路按这个选档
         let mh = store?.maxRes.height ?? -1
         opts["preferred-resolution"] = mh
@@ -521,7 +546,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
                     guard let self = self, self.core == .system, self.currentURL == raw else { return }
-                    self.nextLine(reason: L("线路中断"))
+                    self.recover(reason: L("线路中断"))
                 }
             },
         ]
@@ -709,9 +734,36 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         return c
     }
 
+    /// 线路出问题：这条线路刚才能播，先原地重连一次（网络抖一下最常见，主线路画质最好）；
+    /// 重连后还不行，再换下一条线路
+    private func recover(reason: String) {
+        if linePlayed, Date().timeIntervalSince(lastReconnect) > 45, let u = currentURL {
+            lastReconnect = Date()
+            setStatus(reason + "，" + L("重新连接…"))
+            start(u)
+            return
+        }
+        nextLine(reason: reason)
+    }
+
     private func nextLine(reason: String) {
         guard let c = channel else { return }
         if triedLines.count >= c.urls.count {
+            // 看过的频道：隔 2 秒从首选线路整轮再试，最多 3 轮（只有一条线路的频道也不会一卡就彻底停掉）
+            if everPlayed && retryRounds < 3 {
+                retryRounds += 1
+                triedLines = []
+                setStatus(LF("%@，正在重试", reason))
+                setBuffering(true)
+                let name = c.name
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard let self = self, let cur = self.channel, cur.name == name, !self.userPaused else { return }
+                    self.autoSwitch = true
+                    self.play(cur, line: self.store?.preferredLine[name] ?? 0)
+                }
+                return
+            }
             setStatus(LF("所有线路都无法播放（%@）", reason))
             setBuffering(false)
             watchdog?.invalidate()
@@ -720,6 +772,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         var n = (lineIndex + 1) % c.urls.count
         while triedLines.contains(n) { n = (n + 1) % c.urls.count }
         setStatus(LF("%@，切换到线路 %@", reason, "\(n + 1)"))
+        autoSwitch = true
         play(c, line: n)
     }
 
@@ -924,8 +977,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         // 系统内核 10 秒没起来：同一条线路换 VLC 再试一次
         if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 4, let u = currentURL { sysFailed(raw: u); return }
         // 起播 8 秒没画面、或播放中卡住 8 秒：马上换下一条线路
-        if !isPlaying && Date().timeIntervalSince(startedAt) > 8 { nextLine(reason: L("连接超时")) }
-        else if isPlaying && idle > 8 { nextLine(reason: L("画面卡住")) }
+        if !isPlaying && Date().timeIntervalSince(startedAt) > 8 { recover(reason: L("连接超时")) }
+        else if isPlaying && idle > 5 && linePlayed && Date().timeIntervalSince(lastReconnect) > 45 { recover(reason: L("画面卡住")) }
+        else if isPlaying && idle > 8 { recover(reason: L("画面卡住")) }
     }
 
     // MARK: VLCMediaPlayerDelegate
@@ -945,8 +999,11 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             setPlaying(true)
             setBuffering(false)
             userPaused = false
+            linePlayed = true
+            everPlayed = true
+            retryRounds = 0
             if let c = channel {
-                if store?.preferredLine[c.name] != lineIndex { store?.preferredLine[c.name] = lineIndex }
+                if !keepPref, store?.preferredLine[c.name] != lineIndex { store?.preferredLine[c.name] = lineIndex }
                 triedLines = [lineIndex]
             }
             pushLive()
@@ -1020,8 +1077,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func handleState() {
         guard core == .vlc else { return }
         switch player.state {
-        case .error: nextLine(reason: L("线路出错"))
-        case .ended: nextLine(reason: L("线路中断"))
+        case .error: recover(reason: L("线路出错"))
+        case .ended: recover(reason: L("线路中断"))
         case .buffering: setBuffering(!isPlaying)
         case .paused: setPlaying(false)
         case .stopped: break
