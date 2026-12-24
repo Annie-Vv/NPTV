@@ -253,7 +253,7 @@ struct PlaybackSettingsView: View {
                     }
                 }
             } header: { Text(L("播放内核")) } footer: {
-                Text(L("切换后从下一次起播开始生效。画面增强和 VLC 线路的画中画需要 VLC 内核，开启时会自动使用 VLC。"))
+                Text(L("切换后从下一次起播开始生效。画面增强和 VLC 线路的画中画需要 VLC 内核，开启时会自动使用 VLC。") + (MPVEngine.available ? "\n" + L("MPV 内核没有画中画；打开“回到桌面自动画中画”时会使用 VLC。") : ""))
             }
 
             Section {

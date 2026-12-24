@@ -1096,7 +1096,7 @@ struct FormatBadges: View {
             else if h > 0 { tag("\(h)p") }
             if !player.format.codec.isEmpty { tag(player.format.codec) }
             if player.format.isHDR { tag(player.format.range, gold: true) }
-            if player.channel != nil { tag(player.core == .system ? L("系统") : "VLC", dim: true) }
+            if player.channel != nil { tag(player.core == .system ? L("系统") : (player.core == .mpv ? "MPV" : "VLC"), dim: true) }
         }
         .allowsHitTesting(false)
     }
@@ -1225,9 +1225,11 @@ struct CastPanel: View {
     }
 
     private var airplayHint: String {
-        player.core == .system
-            ? L("当前线路用系统内核，投到 Apple TV / 支持 AirPlay 的电视会投画面")
-            : L("当前线路用 VLC 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA")
+        switch player.core {
+        case .system: return L("当前线路用系统内核，投到 Apple TV / 支持 AirPlay 的电视会投画面")
+        case .mpv: return L("当前线路用 MPV 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA")
+        case .vlc: return L("当前线路用 VLC 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA")
+        }
     }
 
     private func cast(_ d: DLNADevice) {

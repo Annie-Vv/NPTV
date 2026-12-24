@@ -6,12 +6,17 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.7.5"
-    CURRENT_PROJECT_VERSION: "18"
+    MARKETING_VERSION: "1.7.6"
+    CURRENT_PROJECT_VERSION: "19"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
     ENABLE_BITCODE: "NO"
+packages:
+  # MPV 内核：libmpv + FFmpeg 预编译 xcframework（LGPL-3.0）。只给 NPTVMPV 动态框架用，见下
+  MPVKit:
+    url: https://github.com/mpvkit/MPVKit
+    exactVersion: 1.1.1
 targets:
   NPTV:
     type: application
@@ -22,6 +27,8 @@ targets:
     dependencies:
       - target: NPTVWidget
         embed: true
+      - target: NPTVMPV
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.anniev.tvplayer
@@ -29,6 +36,25 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: TVPlayer/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+  # MPV 内核单独做成动态框架：MPVKit 的 FFmpeg/libplacebo/libass 等静态库只链接进这里，
+  # 链接时看不到 MobileVLCKit（它导出旧版本的同名符号），避免链接器把两套库混着绑定导致崩溃
+  NPTVMPV:
+    type: framework
+    platform: iOS
+    sources:
+      - path: MPVCore
+    dependencies:
+      - package: MPVKit
+        product: MPVKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anniev.tvplayer.mpv
+        PRODUCT_NAME: NPTVMPV
+        GENERATE_INFOPLIST_FILE: "YES"
+        DEFINES_MODULE: "YES"
+        SKIP_INSTALL: "YES"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @loader_path/Frameworks"
   NPTVWidget:
     type: app-extension
     platform: iOS

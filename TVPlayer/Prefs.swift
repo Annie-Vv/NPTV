@@ -101,13 +101,19 @@ enum PlayKernel: String, CaseIterable, Identifiable {
     case auto = "自动"
     case vlc = "VLC"
     case system = "系统"
+    case mpv = "MPV"
     var id: String { rawValue }
     var title: String { L(rawValue) }
     var detail: String {
         switch self {
-        case .auto: return L("全部先用 VLC：换台最快，不用等内核切换；投 AirPlay 时 HLS 线路自动换系统内核投画面")
+        case .auto: return MPVEngine.autoPreferred
+            ? L("优先用 MPV：换台不串音、硬件解码；MPV 播不了的线路自动换 VLC；投 AirPlay 时 HLS 线路自动换系统内核投画面")
+            : L("全部先用 VLC：换台最快，不用等内核切换；投 AirPlay 时 HLS 线路自动换系统内核投画面")
         case .vlc: return L("全部用 VLC：兼容性最好，HTTP-TS、RTMP、RTSP、组播转发都能播")
         case .system: return L("尽量用系统内核（AVPlayer）：HDR / 杜比视界原生显示，播不了时仍会退回 VLC")
+        case .mpv: return MPVEngine.available
+            ? L("用 MPV（libmpv + FFmpeg）：同一个核心换台，旧台先停再起新台，不串音；VideoToolbox 硬解，gpu-next 高质量缩放。播不了或没画面的线路自动换 VLC。画中画、画面增强需要 VLC")
+            : L("这个版本没有包含 MPV 内核，会使用 VLC")
         }
     }
 }

@@ -1,0 +1,296 @@
+import Foundation
+import UIKit
+import QuartzCore
+
+/// MPV 内核（libmpv，来自 MPVKit，LGPL-3.0）。
+/// - 整个 App 只有一个 mpv 核心，从不销毁：换台 = `loadfile <url> replace`，mpv 在同一个核心里先停掉旧台再起新台，
+///   同一时刻只有一路音频输出，结构上不会串音；也不存在“主线程 stop/释放播放器”卡死的问题。
+/// - 画面：gpu-next（libplacebo）+ Vulkan（MoltenVK）画到 CAMetalLayer；解码 VideoToolbox 硬解（H.264 / H.265 / 10bit）。
+/// - 所有命令都用 mpv_command_async 发出，主线程从不等待 mpv。
+/// - 事件循环在自己的线程上，事件按顺序回到主线程。
+/// - NPTVMPV 框架（包着 MPVKit）不可用时编译成空实现，App 照常只用 VLC / 系统内核。
+enum MPVEvent {
+    case started                 // 新线路开始加载
+    case time(Double)            // 播放时间在走（最多每 0.25 秒一次）
+    case buffering(Bool)         // 因缓冲暂停 / 恢复
+    case size(Int, Int)          // 画面尺寸（0 = 还不知道）
+    case codec(String)           // 编码名（mpv 的 video-format：h264 / hevc / mpeg2video…）
+    case video(Bool)             // 视频输出已建立（false = 没画面）
+    case fps(Double)
+    case ended(error: Bool)      // 当前线路结束：error = 打不开 / 出错；false = 流断了（EOF）
+}
+
+#if canImport(NPTVMPV)
+import NPTVMPV
+
+/// CAMetalLayer：忽略 ≤1×1 的 drawableSize（MoltenVK 起播时会设成 1×1 导致闪一下，mpv issue #13651）
+final class MPVMetalLayer: CAMetalLayer {
+    override var drawableSize: CGSize {
+        get { super.drawableSize }
+        set { if newValue.width > 1 && newValue.height > 1 { super.drawableSize = newValue } }
+    }
+}
+
+final class MPVView: UIView {
+    override class var layerClass: AnyClass { MPVMetalLayer.self }
+    var metalLayer: MPVMetalLayer { layer as! MPVMetalLayer }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        isUserInteractionEnabled = false
+        contentScaleFactor = UIScreen.main.nativeScale
+        metalLayer.contentsScale = UIScreen.main.nativeScale
+        metalLayer.framebufferOnly = true
+        metalLayer.backgroundColor = UIColor.black.cgColor
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let s = metalLayer.contentsScale
+        metalLayer.drawableSize = CGSize(width: bounds.width * s, height: bounds.height * s)
+    }
+}
+
+@MainActor
+final class MPVEngine {
+    /// 自动模式是否优先用 MPV（失败自动退回 VLC）。真机验证通过前保持 false：
+    /// 强制更新的 App 如果 MPV 在某些机型上崩溃，所有人都会受影响。
+    nonisolated static let autoPreferred = false
+
+    private static var instance: MPVEngine?
+    private static var initFailed = false
+    /// 第一次用到时才创建 mpv 核心（不用 MPV 的人不占内存）；创建失败返回 nil，调用方退回 VLC
+    static var shared: MPVEngine? {
+        if let e = instance { return e }
+        if initFailed { return nil }
+        let e = MPVEngine()
+        instance = e
+        initFailed = e == nil
+        return e
+    }
+    /// 已经创建过的核心（不会触发创建）
+    static var existing: MPVEngine? { instance }
+    /// 这个版本编译进了 MPV 内核（运行时创建失败时 shared 返回 nil，调用方退回 VLC）
+    nonisolated static var available: Bool { true }
+
+    let view: MPVView
+    private let core: MPVCore
+    var onEvent: ((MPVEvent) -> Void)?
+
+    /// 正在播 / 正在加载某条线路
+    private(set) var active = false
+    private(set) var paused = false
+    private var muted: Bool?
+    private var videoOn = true
+    /// 发出 loadfile 后、新线路 START_FILE 之前：旧线路的残余事件一律忽略
+    private var pendingLoad = true
+
+    private init?() {
+        let v = MPVView(frame: .zero)
+        let opts: [(String, String)] = [
+            ("config", "no"),
+            ("terminal", "no"),
+            ("idle", "yes"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("ytdl", "no"),
+            ("load-scripts", "no"),
+            ("osc", "no"),
+            // 画面：gpu-next + Vulkan(MoltenVK) + VideoToolbox 硬解
+            ("vo", "gpu-next"),
+            ("gpu-api", "vulkan"),
+            ("gpu-context", "moltenvk"),
+            ("hwdec", "videotoolbox"),
+            ("hwdec-codecs", "all"),
+            // 直播：起播快、抗抖动、断线自动重连
+            ("keep-open", "no"),
+            ("cache", "yes"),
+            ("cache-pause-initial", "no"),
+            ("cache-pause-wait", "1"),
+            ("demuxer-readahead-secs", "5"),
+            ("demuxer-max-bytes", "32MiB"),
+            ("demuxer-max-back-bytes", "4MiB"),
+            ("demuxer-lavf-analyzeduration", "1"),
+            ("network-timeout", "8"),
+            ("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2"),
+            ("user-agent", "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"),
+            ("hls-bitrate", "max"),
+            // 隔行信号（1080i）自动去隔行；逐行不处理
+            ("deinterlace", "auto"),
+            ("video-sync", "audio"),
+        ]
+        guard let c = MPVCore(layer: v.metalLayer, options: opts) else { return nil }
+        view = v
+        core = c
+        c.observe(1, "time-pos", .double)
+        c.observe(2, "paused-for-cache", .flag)
+        c.observe(3, "video-params/w", .int64)
+        c.observe(4, "video-params/h", .int64)
+        c.observe(5, "video-format", .string)
+        c.observe(6, "vo-configured", .flag)
+        c.observe(7, "estimated-vf-fps", .double)
+        c.startEvents(MPVEngine.makeEventHandler())
+    }
+
+    // MARK: 事件（mpv 事件线程 → 主线程）
+
+    private enum Raw {
+        case start
+        case end(error: Bool)
+        case ev(MPVEvent)
+    }
+
+    /// 在事件线程上把 mpv 事件翻译好，按顺序送回主线程（播放时间最多每 0.25 秒送一次）
+    nonisolated private static func makeEventHandler() -> (MPVCore.Event) -> Void {
+        var lastTime = 0.0
+        var w = 0, h = 0
+        func post(_ r: Raw) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { MPVEngine.existing?.handle(r) }
+            }
+        }
+        return { e in
+            switch e {
+            case .startFile:
+                w = 0; h = 0
+                post(.start)
+            case .endFile(let reason):
+                // STOP（换台 / 停止）、QUIT、REDIRECT：不是线路故障
+                if reason == .eof { post(.end(error: false)) }
+                else if reason == .error { post(.end(error: true)) }
+            case .property(let id, let v):
+                switch (id, v) {
+                case (1, .double(let t)):
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - lastTime >= 0.25 { lastTime = now; post(.ev(.time(t))) }
+                case (2, _):
+                    if case .flag(let b) = v { post(.ev(.buffering(b))) } else { post(.ev(.buffering(false))) }
+                case (3, _), (4, _):
+                    var n = 0
+                    if case .int(let x) = v { n = Int(x) }
+                    if id == 3 { w = n } else { h = n }
+                    post(.ev(.size(w, h)))
+                case (5, _):
+                    if case .string(let s) = v { post(.ev(.codec(s))) } else { post(.ev(.codec(""))) }
+                case (6, _):
+                    if case .flag(let b) = v { post(.ev(.video(b))) } else { post(.ev(.video(false))) }
+                case (7, .double(let f)):
+                    post(.ev(.fps(f)))
+                default:
+                    break
+                }
+            case .shutdown:
+                break
+            }
+        }
+    }
+
+    private func handle(_ r: Raw) {
+        switch r {
+        case .start:
+            guard active else { return }
+            pendingLoad = false
+            onEvent?(.started)
+        case .end(let err):
+            guard active, !pendingLoad else { return }
+            onEvent?(.ended(error: err))
+        case .ev(let e):
+            guard active, !pendingLoad else { return }
+            onEvent?(e)
+        }
+    }
+
+    // MARK: 控制（主线程，全部异步，不等待）
+
+    private func command(_ args: [String]) { core.command(args) }
+    private func set(_ name: String, _ value: String) { command(["set", name, value]) }
+
+    /// 起播一条线路（换台直接替换，旧线路在 mpv 内部先停掉）
+    func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?) {
+        active = true
+        pendingLoad = true
+        paused = false
+        setMuted(m)
+        set("volume", "100")
+        set("hwdec", hwDecode ? "videotoolbox" : "no")
+        // 分辨率上限：mpv 只能按码率选 HLS 档位，这里按常见码率近似
+        let br: String
+        switch maxHeight {
+        case 1...480: br = "1500000"
+        case 481...720: br = "4000000"
+        case 721...1080: br = "8000000"
+        default: br = "max"
+        }
+        set("hls-bitrate", br)
+        setAspect(aspect)
+        set("vid", videoOn ? "auto" : "no")
+        set("pause", "no")
+        command(["loadfile", url, "replace"])
+    }
+
+    /// 停止（核心保留，下次起播直接复用）
+    func stop() {
+        guard active else { return }
+        active = false
+        pendingLoad = true
+        paused = false
+        setMuted(true)
+        command(["stop"])
+    }
+
+    func setMuted(_ m: Bool) {
+        if muted == m { return }
+        muted = m
+        set("mute", m ? "yes" : "no")
+    }
+
+    func setPaused(_ p: Bool) {
+        paused = p
+        set("pause", p ? "yes" : "no")
+    }
+
+    /// 后台：关掉视频输出（iOS 不允许后台用 GPU），声音继续；回前台恢复
+    func setVideoEnabled(_ on: Bool) {
+        if videoOn == on { return }
+        videoOn = on
+        if active { set("vid", on ? "auto" : "no") }
+    }
+
+    /// 强制画面比例（"16:9" 之类），nil = 原始比例
+    func setAspect(_ a: String?) { set("video-aspect-override", a ?? "no") }
+
+    /// 截一张当前画面（不含字幕/OSD），格式按扩展名
+    func screenshot(to path: String) {
+        guard active, videoOn else { return }
+        command(["screenshot-to-file", path, "video"])
+    }
+}
+
+#else
+
+/// NPTVMPV 不可用时的空实现：shared 永远是 nil，所有调用方会退回 VLC
+final class MPVView: UIView {}
+
+@MainActor
+final class MPVEngine {
+    nonisolated static let autoPreferred = false
+    static var shared: MPVEngine? { nil }
+    static var existing: MPVEngine? { nil }
+    nonisolated static var available: Bool { false }
+    let view = MPVView(frame: .zero)
+    var onEvent: ((MPVEvent) -> Void)?
+    private(set) var active = false
+    private(set) var paused = false
+    private init() {}
+    func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?) {}
+    func stop() {}
+    func setMuted(_ m: Bool) {}
+    func setPaused(_ p: Bool) {}
+    func setVideoEnabled(_ on: Bool) {}
+    func setAspect(_ a: String?) {}
+    func screenshot(to path: String) {}
+}
+
+#endif

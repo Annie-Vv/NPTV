@@ -268,6 +268,11 @@ enum L10nTable {
         t["%@分钟"] = ["%@分鐘", "%@ min"]
         t["重新连接…"] = ["重新連線…", "Reconnecting…"]
         t["%@，正在重试"] = ["%@，正在重試", "%@, retrying"]
+        t["优先用 MPV：换台不串音、硬件解码；MPV 播不了的线路自动换 VLC；投 AirPlay 时 HLS 线路自动换系统内核投画面"] = ["優先用 MPV：換台不串音、硬體解碼；MPV 播不了的線路自動換 VLC；投 AirPlay 時 HLS 線路自動換系統核心投畫面", "Prefer MPV: no audio overlap when zapping, hardware decoding; lines MPV can't play fall back to VLC; HLS switches to the system engine for AirPlay video"]
+        t["用 MPV（libmpv + FFmpeg）：同一个核心换台，旧台先停再起新台，不串音；VideoToolbox 硬解，gpu-next 高质量缩放。播不了或没画面的线路自动换 VLC。画中画、画面增强需要 VLC"] = ["用 MPV（libmpv + FFmpeg）：同一個核心換台，舊台先停再起新台，不串音；VideoToolbox 硬解，gpu-next 高品質縮放。播不了或沒畫面的線路自動換 VLC。子母畫面、畫面增強需要 VLC", "MPV (libmpv + FFmpeg): one persistent core, the old channel stops before the new one starts — no audio overlap; VideoToolbox decoding, gpu-next high-quality scaling. Lines that fail or show no picture fall back to VLC. Picture in Picture and enhancement need VLC"]
+        t["这个版本没有包含 MPV 内核，会使用 VLC"] = ["這個版本沒有包含 MPV 核心，會使用 VLC", "This build doesn't include the MPV engine; VLC will be used"]
+        t["当前线路用 MPV 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA"] = ["目前線路用 MPV 播放，AirPlay 只能投聲音；投畫面請用螢幕鏡像或 DLNA", "This line plays with MPV, so AirPlay sends audio only; use Screen Mirroring or DLNA for video"]
+        t["MPV 内核没有画中画；打开“回到桌面自动画中画”时会使用 VLC。"] = ["MPV 核心沒有子母畫面；打開「回到主畫面自動子母畫面」時會使用 VLC。", "The MPV engine has no Picture in Picture; with auto PiP on, VLC is used."]
         return t
     }()
 }
