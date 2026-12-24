@@ -1,4 +1,7 @@
 name: NPTV
+# AetherEngine 内核（NPTVAether 框架，iOS 17.4+ 运行时加载）。注释掉下面两行即可整体去掉这个内核，Swift 代码不用改
+include:
+  - aether.yml
 options:
   bundleIdPrefix: com.anniev
   deploymentTarget:
@@ -6,8 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.7.8"
-    CURRENT_PROJECT_VERSION: "21"
+    MARKETING_VERSION: "1.7.9"
+    CURRENT_PROJECT_VERSION: "22"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""

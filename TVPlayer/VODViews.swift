@@ -1,0 +1,949 @@
+import SwiftUI
+import UIKit
+
+// 影视（点播）页面：首页（源切换 / 分类 / 海报墙）、详情、搜索、历史收藏、海报缓存。
+
+// MARK: 海报缓存（内存 + 磁盘）
+
+actor PosterCache {
+    static let shared = PosterCache()
+    private let mem = NSCache<NSString, UIImage>()
+    private var failed = Set<String>()
+    private var inflight: [String: Task<UIImage?, Never>] = [:]
+    static var folder: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("posters")
+    }
+    static let clearedNote = Notification.Name("nptv.posters.cleared")
+
+    init() {
+        mem.countLimit = 300
+        try? FileManager.default.createDirectory(at: Self.folder, withIntermediateDirectories: true)
+    }
+
+    static func diskSize() -> Int64 { CacheSize.folder(folder) }
+
+    func clear() {
+        mem.removeAllObjects()
+        failed.removeAll()
+        CacheSize.clear(Self.folder)
+        let n = Self.clearedNote
+        DispatchQueue.main.async { NotificationCenter.default.post(name: n, object: nil) }
+    }
+
+    /// 文件名用地址的 FNV-1a 哈希（海报地址可能很长，不能直接当文件名）
+    private static func fileName(_ url: String) -> String {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in url.utf8 { h ^= UInt64(b); h = h &* 0x100000001b3 }
+        return String(h, radix: 16) + ".img"
+    }
+
+    func image(_ url: String) async -> UIImage? {
+        guard !url.isEmpty else { return nil }
+        if let i = mem.object(forKey: url as NSString) { return i }
+        if failed.contains(url) { return nil }
+        if let t = inflight[url] { return await t.value }
+        let t = Task<UIImage?, Never> { await Self.load(url) }
+        inflight[url] = t
+        let img = await t.value
+        inflight[url] = nil
+        if let i = img { mem.setObject(i, forKey: url as NSString) } else { failed.insert(url) }
+        return img
+    }
+
+    private static func load(_ url: String) async -> UIImage? {
+        let f = folder.appendingPathComponent(fileName(url))
+        if let d = try? Data(contentsOf: f), let i = decode(d) { return i }
+        let enc = url.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? url
+        guard let u = URL(string: url) ?? URL(string: enc) else { return nil }
+        var req = URLRequest(url: u, timeoutInterval: 12)
+        req.setValue(VODService.userAgent, forHTTPHeaderField: "User-Agent")
+        guard let (d, r) = try? await VODService.session.data(for: req),
+              (r as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
+              let i = decode(d) else { return nil }
+        try? d.write(to: f)
+        return i
+    }
+
+    /// 缩小到海报大小再解码，省内存、滑动不卡（WebP / JPEG / PNG 都支持）
+    private static func decode(_ d: Data) -> UIImage? {
+        guard let i = UIImage(data: d) else { return nil }
+        let maxW: CGFloat = 360
+        if i.size.width > maxW {
+            let s = CGSize(width: maxW, height: i.size.height * maxW / i.size.width)
+            return i.preparingThumbnail(of: s) ?? i
+        }
+        return i.preparingForDisplay() ?? i
+    }
+}
+
+struct PosterImage: View {
+    let url: String
+    var name = ""
+    @State private var img: UIImage?
+    @State private var gen = 0
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [Color.primary.opacity(0.10), Color.primary.opacity(0.04)], startPoint: .top, endPoint: .bottom)
+            if let i = img {
+                Image(uiImage: i).resizable().scaledToFill().transition(.opacity)
+            } else {
+                VStack(spacing: 6) {
+                    Image(systemName: "film").font(.title2).foregroundColor(.secondary)
+                    if !name.isEmpty { Text(name).font(.caption2).foregroundColor(.secondary).lineLimit(2).multilineTextAlignment(.center).padding(.horizontal, 6) }
+                }
+            }
+        }
+        .task(id: "\(gen)|\(url)") {
+            let i = await PosterCache.shared.image(url)
+            withAnimation(.easeInOut(duration: 0.25)) { img = i }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: PosterCache.clearedNote)) { _ in img = nil; gen += 1 }
+    }
+}
+
+/// 竖版海报卡片：2:3 海报 + 右下角备注（更新至 / HD）+ 片名
+struct PosterCard: View {
+    let item: VODItem
+    var progress: Double? = nil
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Color.clear
+                .aspectRatio(2.0 / 3.0, contentMode: .fit)
+                .overlay(PosterImage(url: item.pic, name: item.name))
+                .overlay(alignment: .bottomTrailing) {
+                    if !item.remarks.isEmpty {
+                        Text(item.remarks).font(.system(size: 10, weight: .semibold)).foregroundColor(.white).lineLimit(1)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .background(Capsule().fill(Color.black.opacity(0.55)))
+                            .padding(5)
+                    }
+                }
+                .overlay(alignment: .bottom) {
+                    if let p = progress, p > 0 {
+                        GeometryReader { g in
+                            Capsule().fill(LinearGradient(colors: [.red, .pink], startPoint: .leading, endPoint: .trailing))
+                                .frame(width: max(g.size.width * p, 3), height: 3)
+                                .frame(maxHeight: .infinity, alignment: .bottom)
+                        }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.6))
+            Text(item.name).font(.footnote.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+            let sub = [item.year, item.typeName].filter { !$0.isEmpty }.joined(separator: " · ")
+            Text(sub.isEmpty ? " " : sub).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+        }
+        .contentShape(Rectangle())
+    }
+}
+
+extension VODRecord {
+    /// 从记录还原一个（不带剧集的）影片，打开详情时再取完整信息
+    var stubItem: VODItem {
+        var i = VODItem(sourceID: sourceID, vodID: vodID, name: name)
+        i.pic = pic
+        i.remarks = remarks
+        return i
+    }
+}
+
+// MARK: 分类 / 列表加载
+
+@MainActor
+final class VODBrowseModel: ObservableObject {
+    @Published var categories: [VODCategory] = []
+    @Published var top = ""          // 选中的顶级分类（"" = 最新）
+    @Published var sub = ""          // 选中的子分类
+    @Published var items: [VODItem] = []
+    @Published var loading = false
+    @Published var error: String?
+    @Published var page = 0
+    @Published var pageCount = 1
+    private(set) var sourceID: UUID?
+    private var task: Task<Void, Never>?
+    private var catTask: Task<Void, Never>?
+    private var seen = Set<String>()
+
+    var tops: [VODCategory] {
+        // 没有层级（全部 parent = 0）时都是顶级
+        categories.filter { x in x.parent.isEmpty || x.parent == "0" || !categories.contains(where: { $0.id == x.parent }) }
+    }
+    func children(_ id: String) -> [VODCategory] { categories.filter { $0.parent == id && $0.id != id } }
+
+    /// 实际请求用的分类 id：有子分类的顶级分类在多数站点下没有影片，默认用第一个子分类
+    var typeID: String? {
+        if top.isEmpty { return nil }
+        if !sub.isEmpty { return sub }
+        return top
+    }
+
+    func setSource(_ s: VODSource?, store: VODStore) {
+        guard let s = s else { sourceID = nil; categories = []; items = []; error = nil; return }
+        if sourceID == s.id && (!items.isEmpty || loading) { return }
+        sourceID = s.id
+        top = ""; sub = ""
+        categories = store.categoryCache[s.id] ?? []
+        reload(s)
+        if categories.isEmpty {
+            catTask?.cancel()
+            catTask = Task {
+                let c = (try? await VODService.categories(s)) ?? []
+                guard !Task.isCancelled, self.sourceID == s.id else { return }
+                store.categoryCache[s.id] = c
+                self.categories = c
+            }
+        }
+    }
+
+    func selectTop(_ id: String, source: VODSource) {
+        top = id
+        sub = children(id).first?.id ?? ""
+        reload(source)
+    }
+
+    func selectSub(_ id: String, source: VODSource) {
+        sub = id
+        reload(source)
+    }
+
+    func reload(_ s: VODSource) {
+        task?.cancel()
+        loading = false      // 被取消的请求不会再改 loading
+        items = []
+        seen = []
+        page = 0
+        pageCount = 1
+        error = nil
+        loadMore(s)
+    }
+
+    func refresh(_ s: VODSource) async {
+        reload(s)
+        await task?.value
+    }
+
+    func loadMore(_ s: VODSource) {
+        guard s.id == sourceID, !loading, page < pageCount || page == 0 else { return }
+        loading = true
+        let next = page + 1
+        let t = typeID
+        task = Task {
+            defer { if !Task.isCancelled { self.loading = false } }
+            do {
+                let p = try await VODService.list(s, type: t, page: next)
+                guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t else { return }
+                let fresh = p.items.filter { self.seen.insert($0.vodID).inserted }
+                self.items += fresh
+                self.page = p.page
+                self.pageCount = max(p.pageCount, p.page)
+                if p.items.isEmpty { self.pageCount = self.page }
+                if self.categories.isEmpty, !p.categories.isEmpty { self.categories = p.categories }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.error = VODErrorText.text(error)
+            }
+        }
+    }
+
+    var hasMore: Bool { page < pageCount }
+}
+
+enum VODErrorText {
+    static func text(_ e: Error) -> String {
+        switch e {
+        case VODError.timeout: return L("连接超时")
+        case VODError.http(let c): return LF("服务器错误（HTTP %@）", "\(c)")
+        case VODError.unreadable: return L("接口返回的内容无法识别")
+        case VODError.empty: return L("接口没有返回内容")
+        case VODError.badURL: return L("地址无效")
+        default: return L("网络不稳定")
+        }
+    }
+
+    static func ping(_ p: VODService.Ping) -> String {
+        if p.ok { return "\(p.ms) ms" }
+        switch p.message {
+        case "timeout": return L("超时")
+        case "empty": return L("没有影片")
+        case "unreadable": return L("格式不支持")
+        default: return p.message.hasPrefix("HTTP") ? p.message : L("失败")
+        }
+    }
+}
+
+// MARK: 影视首页
+
+struct VODHomeView: View {
+    @EnvironmentObject var vod: VODStore
+    @EnvironmentObject var store: Store
+    @StateObject private var model = VODBrowseModel()
+    @State private var showManage = false
+    @State private var showImport = false
+    @State private var showAdd = false
+
+    private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
+
+    var body: some View {
+        NavigationView {
+            ZStack {
+                AppBackground()
+                VStack(spacing: 0) {
+                    PageHeader(title: L("影视")) {
+                        HStack(spacing: 10) {
+                            if model.loading && model.items.isEmpty { ProgressView() }
+                            NavigationLink { VODSearchView() } label: { headerIcon("magnifyingglass") }
+                            NavigationLink { VODLibraryView() } label: { headerIcon("clock.arrow.circlepath") }
+                            NavigationLink { VODSourcesView() } label: { headerIcon("slider.horizontal.3") }
+                        }
+                    }
+                    if vod.enabledSources.isEmpty {
+                        Spacer()
+                        emptyState
+                        Spacer()
+                        Spacer()
+                    } else if let s = vod.currentSource {
+                        sourceBar(s)
+                        categoryBar(s)
+                        grid(s)
+                    }
+                }
+            }
+            .navigationBarHidden(true)
+            .sheet(isPresented: $showImport) { VODImportView().environmentObject(vod).environmentObject(store) }
+            .sheet(isPresented: $showAdd) { VODSourceEditView(source: nil).environmentObject(vod) }
+        }
+        .navigationViewStyle(.stack)
+        .onAppear { model.setSource(vod.currentSource, store: vod) }
+        .onChange(of: vod.currentSource?.id) { _ in model.setSource(vod.currentSource, store: vod) }
+        .onChange(of: vod.currentSource?.api) { _ in
+            if let s = vod.currentSource { model.setSource(nil, store: vod); model.setSource(s, store: vod) }
+        }
+    }
+
+    private func headerIcon(_ name: String) -> some View {
+        Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(.primary)
+            .frame(width: 36, height: 36).liquidGlass(shape: .circle, opacity: 0.45)
+    }
+
+    private var emptyState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "film.stack")
+                .font(.system(size: 42, weight: .semibold))
+                .foregroundStyle(LinearGradient(colors: [Color(red: 1, green: 0.25, blue: 0.35), Color(red: 0.55, green: 0.35, blue: 1)],
+                                                startPoint: .topLeading, endPoint: .bottomTrailing))
+                .frame(width: 96, height: 96)
+                .liquidGlass(shape: .circle, opacity: 0.5)
+            Text(vod.sources.isEmpty ? L("还没有影视源") : L("影视源都已停用")).font(.title3.weight(.bold))
+            Text(L("添加苹果CMS（v10）JSON / XML 采集接口，或导入 TVBox 配置里的 CMS 站点。"))
+                .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                Button { showAdd = true } label: { pill(L("添加影视源"), "plus.circle.fill", filled: true) }
+                Button { showImport = true } label: { pill(L("导入 TVBox 配置"), "square.and.arrow.down", filled: false) }
+            }
+            .buttonStyle(PressStyle())
+        }
+        .padding(.horizontal, 28)
+    }
+
+    private func pill(_ t: String, _ icon: String, filled: Bool) -> some View {
+        Label(t, systemImage: icon)
+            .font(.subheadline.weight(.semibold))
+            .foregroundColor(filled ? .white : .primary)
+            .padding(.horizontal, 16).padding(.vertical, 11)
+            .background(Group {
+                if filled {
+                    Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.27, blue: 0.38), Color(red: 0.85, green: 0.15, blue: 0.45)],
+                                                  startPoint: .leading, endPoint: .trailing))
+                } else {
+                    Color.clear.liquidGlass(shape: .capsule, opacity: 0.5)
+                }
+            })
+    }
+
+    // 源切换：点一下弹出菜单
+    private func sourceBar(_ s: VODSource) -> some View {
+        HStack(spacing: 8) {
+            Menu {
+                ForEach(vod.enabledSources) { x in
+                    Button { vod.currentSourceID = x.id } label: {
+                        if x.id == s.id { Label(x.name, systemImage: "checkmark") } else { Text(x.name) }
+                    }
+                }
+                Divider()
+                Button { showAdd = true } label: { Label(L("添加影视源"), systemImage: "plus") }
+                Button { showImport = true } label: { Label(L("导入 TVBox 配置"), systemImage: "square.and.arrow.down") }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "server.rack").font(.caption.weight(.bold)).foregroundColor(.red)
+                    Text(s.name).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                    Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                .liquidGlass(shape: .capsule, opacity: 0.5)
+            }
+            if let p = vod.status[s.id] {
+                Text(VODErrorText.ping(p)).font(.caption2.weight(.semibold).monospacedDigit())
+                    .foregroundColor(p.ok ? (p.ms < 1500 ? .green : .orange) : .red)
+            }
+            Spacer()
+            Button { model.reload(s) } label: {
+                Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold)).foregroundColor(.primary)
+                    .frame(width: 34, height: 34).liquidGlass(shape: .circle, opacity: 0.45)
+            }
+            .disabled(model.loading)
+        }
+        .padding(.horizontal, 14).padding(.top, 4)
+    }
+
+    private func categoryBar(_ s: VODSource) -> some View {
+        VStack(spacing: 4) {
+            chips([VODCategory(id: "", name: L("最新"), parent: "")] + model.tops, selected: model.top) { model.selectTop($0, source: s) }
+            let kids = model.top.isEmpty ? [] : model.children(model.top)
+            if !kids.isEmpty {
+                chips(kids, selected: model.sub, small: true) { model.selectSub($0, source: s) }
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func chips(_ list: [VODCategory], selected: String, small: Bool = false, pick: @escaping (String) -> Void) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: small ? 6 : 8) {
+                    ForEach(list, id: \.id) { c in
+                        let on = c.id == selected
+                        Button {
+                            pick(c.id)
+                            withAnimation { proxy.scrollTo(c.id, anchor: .center) }
+                        } label: {
+                            Text(c.name)
+                                .font(small ? Font.caption.weight(on ? .bold : .medium) : Font.subheadline.weight(on ? .semibold : .medium))
+                                .foregroundColor(on ? .white : .primary.opacity(0.85))
+                                .padding(.horizontal, small ? 11 : 15).padding(.vertical, small ? 5 : 7)
+                                .background(Group {
+                                    if on {
+                                        Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.27, blue: 0.38), Color(red: 0.85, green: 0.15, blue: 0.45)],
+                                                                      startPoint: .leading, endPoint: .trailing))
+                                    } else {
+                                        Color.clear.liquidGlass(shape: .capsule, opacity: small ? 0.3 : 0.45)
+                                    }
+                                })
+                        }
+                        .buttonStyle(PressStyle())
+                        .id(c.id)
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+        }
+    }
+
+    private func grid(_ s: VODSource) -> some View {
+        ScrollView {
+            if model.top.isEmpty, !continueList.isEmpty { continueRow }
+            LazyVGrid(columns: columns, spacing: 16) {
+                ForEach(model.items) { it in
+                    NavigationLink { VODDetailView(item: it) } label: { PosterCard(item: it) }
+                        .buttonStyle(PressStyle())
+                        .onAppear { if it.id == model.items.last?.id { model.loadMore(s) } }
+                        .contextMenu {
+                            Button { vod.toggleFav(it) } label: {
+                                Label(vod.isFav(it.sourceID, it.vodID) ? L("取消收藏") : L("收藏"),
+                                      systemImage: vod.isFav(it.sourceID, it.vodID) ? "star.slash" : "star")
+                            }
+                        }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 4)
+            footer(s)
+                .padding(.bottom, 24)
+        }
+        .refreshable { await model.refresh(s) }
+    }
+
+    private var continueList: [VODRecord] {
+        Array(vod.history.filter { r in vod.enabledSources.contains { $0.id == r.sourceID } }.prefix(12))
+    }
+
+    private var continueRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(L("继续观看")).font(.headline).padding(.horizontal, 16)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    ForEach(continueList) { r in
+                        NavigationLink { VODDetailView(item: r.stubItem) } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                PosterCard(item: r.stubItem, progress: r.progress).frame(width: 96)
+                                Text(r.episodeName.isEmpty ? " " : r.episodeName).font(.caption2).foregroundColor(.red).lineLimit(1)
+                                    .frame(width: 96, alignment: .leading)
+                            }
+                        }
+                        .buttonStyle(PressStyle())
+                    }
+                }
+                .padding(.horizontal, 14)
+            }
+        }
+        .padding(.bottom, 10)
+    }
+
+    @ViewBuilder private func footer(_ s: VODSource) -> some View {
+        if let e = model.error {
+            VStack(spacing: 8) {
+                Text(e).font(.footnote).foregroundColor(.orange).multilineTextAlignment(.center)
+                Button(L("重试")) { model.items.isEmpty ? model.reload(s) : model.loadMore(s) }.font(.footnote.weight(.semibold))
+            }
+            .padding(.top, 20)
+        } else if model.loading {
+            ProgressView().padding(.vertical, 18)
+        } else if model.items.isEmpty && model.page > 0 {
+            Text(L("这个分类没有影片")).font(.footnote).foregroundColor(.secondary).padding(.top, 40)
+        } else if !model.hasMore && !model.items.isEmpty {
+            Text(L("没有更多了")).font(.caption).foregroundColor(.secondary).padding(.vertical, 14)
+        }
+    }
+}
+
+// MARK: 详情
+
+struct VODDetailView: View {
+    @EnvironmentObject var vod: VODStore
+    @EnvironmentObject var player: VODPlayer
+    @EnvironmentObject var store: Store
+    @State var item: VODItem
+    @State private var loading = false
+    @State private var error: String?
+    @State private var line = 0
+    @State private var expanded = false
+    @State private var reversed = false
+    @State private var session: VODPlayback?
+
+    init(item: VODItem) { _item = State(initialValue: item) }
+
+    private var lines: [VODLine] { item.sortedLines }
+    private var record: VODRecord? { vod.record(for: item) }
+    private var sourceName: String { vod.source(item.sourceID)?.name ?? L("源已删除") }
+
+    var body: some View {
+        ZStack {
+            AppBackground()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    header
+                    playButton
+                    if !item.content.isEmpty { description }
+                    if loading && lines.isEmpty {
+                        HStack { Spacer(); ProgressView(L("正在加载剧集…")); Spacer() }.padding(.vertical, 20)
+                    } else if let e = error, lines.isEmpty {
+                        VStack(spacing: 8) {
+                            Text(e).font(.footnote).foregroundColor(.orange)
+                            Button(L("重试")) { Task { await load() } }.font(.footnote.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 16)
+                    } else if lines.isEmpty && !loading {
+                        Text(L("这部影片没有可播放的剧集")).font(.footnote).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity).padding(.vertical, 16)
+                    } else {
+                        lineTabs
+                        episodeGrid
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 30)
+            }
+        }
+        .navigationTitle(item.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button { vod.toggleFav(item) } label: {
+                    Image(systemName: vod.isFav(item.sourceID, item.vodID) ? "star.fill" : "star")
+                        .foregroundColor(vod.isFav(item.sourceID, item.vodID) ? .yellow : .primary)
+                }
+            }
+        }
+        .task { await load() }
+        .fullScreenCover(item: $session, onDismiss: { session = nil }) { s in
+            VODPlayerScreen(session: s)
+                .environmentObject(vod)
+                .environmentObject(player)
+                .environmentObject(store)
+        }
+    }
+
+    private func load() async {
+        guard let s = vod.source(item.sourceID) else {
+            error = L("这个影视源已被删除")
+            return
+        }
+        loading = true
+        error = nil
+        defer { loading = false }
+        do {
+            if let d = try await VODService.detail(s, id: item.vodID) {
+                item = d
+                // 默认选上次看的线路
+                if let r = record, let i = lines.firstIndex(where: { $0.name == r.lineName }) { line = i }
+                else if line >= lines.count { line = 0 }
+            } else if !item.hasDetail {
+                error = L("没有找到这部影片")
+            }
+        } catch {
+            if !item.hasDetail { self.error = VODErrorText.text(error) }
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 14) {
+            Color.clear.frame(width: 118, height: 177)
+                .overlay(PosterImage(url: item.pic, name: item.name))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 4)
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.name).font(.title3.weight(.bold)).lineLimit(3)
+                let meta = [item.year, item.area, item.typeName, item.lang].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !meta.isEmpty { Text(meta).font(.caption).foregroundColor(.secondary) }
+                if !item.remarks.isEmpty {
+                    Text(item.remarks).font(.caption.weight(.semibold)).foregroundColor(.red)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(Color.red.opacity(0.12)))
+                }
+                if !item.director.isEmpty { infoLine(L("导演"), item.director) }
+                if !item.actor.isEmpty { infoLine(L("主演"), item.actor) }
+                infoLine(L("来源"), sourceName)
+            }
+        }
+        .padding(.top, 8)
+    }
+
+    private func infoLine(_ k: String, _ v: String) -> some View {
+        (Text(k + "：").foregroundColor(.secondary) + Text(v).foregroundColor(.primary.opacity(0.85)))
+            .font(.caption).lineLimit(2)
+    }
+
+    @ViewBuilder private var playButton: some View {
+        if !lines.isEmpty {
+            let r = record
+            let resumeEp = r.flatMap { rec in lines.indices.contains(line) && lines[line].episodes.indices.contains(rec.episode) ? rec.episode : nil }
+            Button {
+                play(line: line, episode: resumeEp ?? 0)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "play.fill")
+                    if let rec = r, resumeEp != nil {
+                        Text(LF("继续播放 %@", rec.episodeName) + (rec.position > 5 ? " · " + VODPlayer.timeText(rec.position) : ""))
+                            .lineLimit(1)
+                    } else {
+                        Text(L("立即播放"))
+                    }
+                }
+                .font(.headline)
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity).padding(.vertical, 13)
+                .background(Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.27, blue: 0.38), Color(red: 0.85, green: 0.15, blue: 0.45)],
+                                                          startPoint: .leading, endPoint: .trailing)))
+            }
+            .buttonStyle(PressStyle())
+        }
+    }
+
+    private var description: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L("简介")).font(.headline)
+            Text(item.content).font(.subheadline).foregroundColor(.primary.opacity(0.8))
+                .lineLimit(expanded ? nil : 4)
+                .fixedSize(horizontal: false, vertical: true)
+            if item.content.count > 80 {
+                Button(expanded ? L("收起") : L("展开")) { withAnimation { expanded.toggle() } }
+                    .font(.caption.weight(.semibold))
+            }
+        }
+    }
+
+    private var lineTabs: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L("播放线路")).font(.headline)
+                Spacer()
+                Button { withAnimation { reversed.toggle() } } label: {
+                    Label(reversed ? L("倒序") : L("正序"), systemImage: "arrow.up.arrow.down").font(.caption.weight(.semibold))
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(lines.indices, id: \.self) { i in
+                        let on = i == line
+                        Button { withAnimation(.easeOut(duration: 0.2)) { line = i } } label: {
+                            HStack(spacing: 4) {
+                                Text(lines[i].name).lineLimit(1)
+                                Text("\(lines[i].episodes.count)").font(.caption2.monospacedDigit()).opacity(0.7)
+                                if !lines[i].direct {
+                                    Text(L("需解析")).font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 4).padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.orange.opacity(on ? 0.4 : 0.2)))
+                                }
+                            }
+                            .font(.caption.weight(on ? .bold : .medium))
+                            .foregroundColor(on ? .white : .primary)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(Group {
+                                if on { Capsule().fill(Color(red: 0.95, green: 0.25, blue: 0.4)) }
+                                else { Color.clear.liquidGlass(shape: .capsule, opacity: 0.4) }
+                            })
+                        }
+                        .buttonStyle(PressStyle())
+                    }
+                }
+            }
+        }
+    }
+
+    private var episodeGrid: some View {
+        let eps = lines.indices.contains(line) ? lines[line].episodes : []
+        let order: [Int] = reversed ? Array(eps.indices.reversed()) : Array(eps.indices)
+        let watched = record.flatMap { $0.lineName == (lines.indices.contains(line) ? lines[line].name : "") ? $0.episode : nil }
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
+            ForEach(order, id: \.self) { i in
+                let on = watched == i
+                Button { play(line: line, episode: i) } label: {
+                    Text(eps[i].name).font(.caption.weight(on ? .bold : .medium)).lineLimit(1).minimumScaleFactor(0.7)
+                        .foregroundColor(on ? .white : .primary)
+                        .frame(maxWidth: .infinity).padding(.vertical, 10).padding(.horizontal, 4)
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.primary.opacity(0.07)))
+                }
+                .buttonStyle(PressStyle())
+            }
+        }
+    }
+
+    private func play(line l: Int, episode e: Int) {
+        guard lines.indices.contains(l), lines[l].episodes.indices.contains(e) else { return }
+        player.store = store
+        session = VODPlayback(item: item, lines: lines, line: l, episode: e, vod: vod, player: player)
+    }
+}
+
+// MARK: 全局搜索
+
+@MainActor
+final class VODSearchModel: ObservableObject {
+    struct SourceResult: Identifiable {
+        var source: VODSource
+        var items: [VODItem]
+        var ms: Int
+        var id: UUID { source.id }
+    }
+    @Published var groups: [SourceResult] = []
+    @Published var failed: [(String, String)] = []
+    @Published var searching = false
+    @Published var done = 0
+    @Published var total = 0
+    private var task: Task<Void, Never>?
+
+    func search(_ q: String, sources: [VODSource]) {
+        task?.cancel()
+        let k = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        groups = []; failed = []; done = 0
+        guard !k.isEmpty, !sources.isEmpty else { searching = false; total = 0; return }
+        total = sources.count
+        searching = true
+        task = Task {
+            for await hit in VODService.searchAll(sources, keyword: k, timeout: 12) {
+                if Task.isCancelled { return }
+                self.done += 1
+                if !hit.items.isEmpty {
+                    // 名字完全一样的排前面
+                    let sorted = hit.items.sorted { ($0.name == k ? 0 : 1) < ($1.name == k ? 0 : 1) }
+                    self.groups.append(SourceResult(source: hit.source, items: sorted, ms: hit.ms))
+                } else if let e = hit.error {
+                    self.failed.append((hit.source.name, e == "timeout" ? L("超时") : L("失败")))
+                }
+            }
+            if !Task.isCancelled { self.searching = false }
+        }
+    }
+
+    func cancel() { task?.cancel(); searching = false }
+}
+
+struct VODSearchView: View {
+    @EnvironmentObject var vod: VODStore
+    @StateObject private var model = VODSearchModel()
+    @State private var q = ""
+    @FocusState private var focused: Bool
+
+    private var sources: [VODSource] { vod.enabledSources.filter { $0.searchable } }
+
+    var body: some View {
+        ZStack {
+            AppBackground()
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass").foregroundColor(.secondary)
+                    TextField(L("搜索片名、演员"), text: $q)
+                        .focused($focused)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .submitLabel(.search)
+                        .onSubmit { model.search(q, sources: sources) }
+                    if !q.isEmpty {
+                        Button { q = ""; model.cancel(); model.groups = [] } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                    }
+                }
+                .padding(.horizontal, 14).padding(.vertical, 11)
+                .liquidGlass(shape: .capsule, opacity: 0.5)
+                .padding(.horizontal, 14).padding(.vertical, 8)
+                if model.total > 0 {
+                    HStack(spacing: 6) {
+                        if model.searching { ProgressView().scaleEffect(0.7) }
+                        Text(LF("已搜索 %@ / %@ 个源", "\(model.done)", "\(model.total)") + " · " + LF("%@ 个结果", "\(model.groups.reduce(0) { $0 + $1.items.count })"))
+                            .font(.caption).foregroundColor(.secondary)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 18)
+                }
+                results
+            }
+        }
+        .navigationTitle(L("搜索影视"))
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { focused = q.isEmpty }
+        .onDisappear { model.cancel() }
+    }
+
+    @ViewBuilder private var results: some View {
+        if sources.isEmpty {
+            Spacer()
+            Text(L("没有可搜索的影视源")).foregroundColor(.secondary)
+            Spacer()
+        } else if model.groups.isEmpty {
+            Spacer()
+            if !model.searching && model.total > 0 { Text(LF("没有找到“%@”", q)).foregroundColor(.secondary) }
+            Spacer()
+        } else {
+            List {
+                ForEach(model.groups) { g in
+                    Section {
+                        ForEach(g.items) { it in
+                            NavigationLink { VODDetailView(item: it) } label: { row(it) }
+                        }
+                    } header: {
+                        HStack {
+                            Text(g.source.name)
+                            Spacer()
+                            Text("\(g.items.count) · \(g.ms) ms").font(.caption2.monospacedDigit())
+                        }
+                    }
+                }
+                if !model.failed.isEmpty {
+                    Section {
+                        ForEach(model.failed.indices, id: \.self) { i in
+                            HStack { Text(model.failed[i].0); Spacer(); Text(model.failed[i].1).foregroundColor(.secondary) }.font(.caption)
+                        }
+                    } header: { Text(L("没有结果或失败的源")) }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .modifier(ClearList())
+        }
+    }
+
+    private func row(_ it: VODItem) -> some View {
+        HStack(spacing: 12) {
+            Color.clear.frame(width: 54, height: 80)
+                .overlay(PosterImage(url: it.pic))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(it.name).font(.subheadline.weight(.semibold)).lineLimit(2)
+                let meta = [it.year, it.area, it.typeName].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !meta.isEmpty { Text(meta).font(.caption).foregroundColor(.secondary).lineLimit(1) }
+                if !it.remarks.isEmpty { Text(it.remarks).font(.caption2.weight(.semibold)).foregroundColor(.red).lineLimit(1) }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+// MARK: 历史 / 收藏
+
+struct VODLibraryView: View {
+    @EnvironmentObject var vod: VODStore
+    @State private var tab = 0
+    @State private var confirmClear = false
+
+    private var list: [VODRecord] { tab == 0 ? vod.history : vod.favorites }
+
+    var body: some View {
+        ZStack {
+            AppBackground()
+            VStack(spacing: 0) {
+                Picker("", selection: $tab) {
+                    Text(L("播放记录")).tag(0)
+                    Text(L("收藏")).tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16).padding(.vertical, 8)
+                if list.isEmpty {
+                    Spacer()
+                    Text(tab == 0 ? L("还没有播放记录") : L("还没有收藏")).foregroundColor(.secondary)
+                    Spacer()
+                } else {
+                    List {
+                        ForEach(list) { r in
+                            NavigationLink { VODDetailView(item: r.stubItem) } label: { row(r) }
+                        }
+                        .onDelete { idx in
+                            let rs = idx.map { list[$0] }
+                            for r in rs { if tab == 0 { vod.removeHistory(r) } else { vod.removeFav(r) } }
+                        }
+                    }
+                    .listStyle(.plain)
+                    .modifier(ClearList())
+                }
+            }
+        }
+        .navigationTitle(L("历史与收藏"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                if tab == 0 && !vod.history.isEmpty {
+                    Button(L("清空")) { confirmClear = true }
+                }
+            }
+        }
+        .alert(L("清空播放记录？"), isPresented: $confirmClear) {
+            Button(L("取消"), role: .cancel) {}
+            Button(L("清空"), role: .destructive) { vod.clearHistory() }
+        }
+    }
+
+    private func row(_ r: VODRecord) -> some View {
+        HStack(spacing: 12) {
+            Color.clear.frame(width: 54, height: 80)
+                .overlay(PosterImage(url: r.pic))
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            VStack(alignment: .leading, spacing: 4) {
+                Text(r.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                if !r.episodeName.isEmpty {
+                    Text(LF("看到 %@", r.episodeName) + (r.position > 0 ? " · " + VODPlayer.timeText(r.position) : ""))
+                        .font(.caption).foregroundColor(.red).lineLimit(1)
+                }
+                Text([r.sourceName, Self.date(r.updated)].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                if r.duration > 0 {
+                    ProgressView(value: r.progress).tint(.red).frame(maxWidth: 160)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private static let fmt: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "MM-dd HH:mm"
+        return f
+    }()
+    static func date(_ d: Date) -> String { fmt.string(from: d) }
+}

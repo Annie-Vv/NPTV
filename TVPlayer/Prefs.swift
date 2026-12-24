@@ -103,6 +103,7 @@ enum PlayKernel: String, CaseIterable, Identifiable {
     case system = "系统"
     case mpv = "MPV"
     case ks = "KSPlayer"
+    case aether = "AetherEngine"
     var id: String { rawValue }
     var title: String { L(rawValue) }
     var detail: String {
@@ -118,6 +119,10 @@ enum PlayKernel: String, CaseIterable, Identifiable {
         case .ks: return KSEngine.available
             ? L("用 KSPlayer（FFmpeg + VideoToolbox 硬解 + Metal 显示）：同一个播放器换台，旧台在后台关闭，不串音；直播小缓冲起播快。4 秒没画面或播不了的线路自动换 VLC。画中画、画面增强需要 VLC")
             : L("这个版本没有包含 KSPlayer 内核，会使用 VLC")
+        case .aether:
+            if !AetherKernel.bundled { return L("这个版本没有包含 AetherEngine 内核，会使用 VLC") }
+            if !AetherKernel.osSupported { return L("AetherEngine 需要 iOS 17.4 或更新的系统，当前系统会使用 VLC") }
+            return L("用 AetherEngine（FFmpeg 解封装 + VideoToolbox 硬解 + 系统画面层显示）：同一个引擎换台，旧台先拆再起新台，不串音；HDR10 / HLG / 杜比视界原生显示，1080i 用 Metal 去隔行。只接 HTTP / HTTPS 线路，4 秒没画面或播不了的线路自动换 VLC。画中画、画面增强需要 VLC")
         }
     }
 }

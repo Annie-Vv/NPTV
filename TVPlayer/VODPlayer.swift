@@ -1,0 +1,867 @@
+import Foundation
+import UIKit
+import SwiftUI
+import AVFoundation
+import MediaPlayer
+import CoreMedia
+import MobileVLCKit
+
+/// 点播播放器：和直播共用四个内核（VLC / 系统 AVPlayer / MPV / KSPlayer），但没有直播那一套换线、换台、节目单。
+/// - 内核顺序：设置里选的内核优先；“自动”时 HTTP 的 m3u8 / mp4 用系统内核（跳转顺滑、倍速保持音调、AirPlay 投画面），其他用 VLC。
+///   打不开 / 12 秒没起播 / 没画面：同一个地址换下一个内核再试（从同一位置继续），不是换线路。
+/// - 播放中断（网络）：原内核从当前位置重连，最多 3 次，再不行换内核。
+/// - 主线程安全：VLC 播放器 stop / 释放都交给 VLCReaper 在后台做；新播放器在旧的彻底停掉前保持静音（最多 2 秒），不串音。
+/// - MPV / KSPlayer 是全 App 共用的单例：点播开始时先停掉直播，点播期间 VODPlayer.ownsEngines = true，直播那边不会去动它们。
+@MainActor
+final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
+    /// 点播正在使用 MPV / KSPlayer 单例（直播的 PlayerController 这时不要停它们、不要隐藏它们的画面）
+    static var ownsEngines = false
+
+    typealias Core = PlayerController.Core
+
+    @Published private(set) var core: Core = .vlc
+    @Published private(set) var isPlaying = false
+    @Published private(set) var isBuffering = false
+    @Published private(set) var position: Double = 0
+    @Published private(set) var duration: Double = 0
+    @Published private(set) var rate: Double = 1
+    @Published private(set) var errorText: String?
+    @Published private(set) var videoSize: CGSize = .zero
+    @Published private(set) var title = ""
+    @Published private(set) var subtitle = ""
+    /// 正在拖进度条：不要用播放器的时间覆盖界面
+    var scrubbing = false
+
+    var active: Bool { url != nil }
+    weak var store: Store?
+    /// 开始点播前停掉直播（RootView 设置）
+    var stopLive: (() -> Void)?
+    /// 播完一集
+    var onEnded: (() -> Void)?
+    /// 每 5 秒、暂停、换集时保存进度（位置，总长）
+    var onProgress: ((Double, Double) -> Void)?
+    /// 锁屏 / 耳机的下一集、上一集
+    var onNext: (() -> Void)?
+    var onPrevious: (() -> Void)?
+    /// 锁屏封面
+    var artwork: UIImage? { didSet { lastNowPlaying = "" } }
+
+    let videoView = UIView()
+    private let vlcView = UIView()
+    private let sysView = PlayerLayerView(frame: .zero)
+    private var vlc = VLCMediaPlayer()
+    private var holder = UIView()
+    private var sys: AVPlayer?
+    private var sysObs: [NSKeyValueObservation] = []
+    private var sysNotes: [NSObjectProtocol] = []
+
+    private var url: String?
+    private var chain: [Core] = []
+    private var tried: [Core] = []
+    private var played = false          // 当前内核这次起播出过进度
+    private var videoOK = false         // 当前内核出过画面
+    private var endedFired = false
+    private var startedAt = Date()
+    private var lastProgress = Date()
+    private var lastPos: Double = -1
+    private var pendingStart: Double = 0
+    private var reconnects = 0
+    private var userPaused = false
+    private var inBackground = false
+    private var resumeOnForeground = false
+    private var timer: Timer?
+    private var lastSave = Date()
+    private var lastNowPlaying = ""
+    private var remoteReady = false
+    // 防串音闸门：旧 VLC 彻底停掉前新播放器静音（最多 2 秒）
+    private var retiring = 0
+    private var retireStarted = Date.distantPast
+    private var audioGateOpen: Bool { retiring == 0 || Date().timeIntervalSince(retireStarted) > 2 }
+
+    static let rates: [Double] = [0.5, 0.75, 1, 1.25, 1.5, 2]
+
+    override init() {
+        super.init()
+        videoView.backgroundColor = .black
+        videoView.isUserInteractionEnabled = false
+        for v in [vlcView, sysView] as [UIView] {
+            v.frame = videoView.bounds
+            v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            v.isUserInteractionEnabled = false
+            videoView.addSubview(v)
+        }
+        vlcView.backgroundColor = .black
+        sysView.isHidden = true
+        // 电影常是 2.35:1 等比例：系统内核按原比例放进 16:9 画框，不拉伸
+        sysView.playerLayer.videoGravity = .resizeAspect
+        holder = makeHolder()
+        vlc.drawable = holder
+        vlc.delegate = self
+    }
+
+    private func makeHolder() -> UIView {
+        let h = UIView(frame: vlcView.bounds)
+        h.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        h.isUserInteractionEnabled = false
+        h.backgroundColor = .clear
+        vlcView.addSubview(h)
+        return h
+    }
+
+    // MARK: 发布（只在变化时赋值）
+
+    private func setPlaying(_ v: Bool) { if isPlaying != v { isPlaying = v } }
+    private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
+    private func setVideoSize(_ v: CGSize) { if videoSize != v { videoSize = v } }
+    private func setPosition(_ p: Double) {
+        guard !scrubbing, p.isFinite else { return }
+        if abs(position - p) >= 0.25 { position = p }
+    }
+    private func setDuration(_ d: Double) {
+        guard d.isFinite, d >= 0 else { return }
+        if abs(duration - d) >= 1 { duration = d }
+    }
+
+    // MARK: 播放
+
+    /// 播放一个地址。start：从第几秒开始（续播）
+    func play(_ s: String, title t: String, subtitle sub: String, start: Double) {
+        stopLive?()
+        VODPlayer.ownsEngines = true
+        Thumbs.shared.paused = true
+        url = s
+        if title != t { title = t }
+        if subtitle != sub { subtitle = sub }
+        errorText = nil
+        position = max(start, 0)
+        duration = 0
+        pendingStart = max(start, 0)
+        reconnects = 0
+        endedFired = false
+        userPaused = false
+        resumeOnForeground = false
+        tried = []
+        chain = makeChain(s)
+        startNext()
+    }
+
+    /// 内核顺序：首选 → VLC → 系统（HTTP）→ MPV → KSPlayer
+    private func makeChain(_ s: String) -> [Core] {
+        let http = StreamProto.isHTTP(s)
+        let first: Core
+        switch store?.kernel ?? .auto {
+        case .auto: first = http && Self.systemFriendly(s) ? .system : .vlc
+        case .vlc: first = .vlc
+        case .system: first = http ? .system : .vlc
+        case .mpv: first = MPVEngine.available ? .mpv : .vlc
+        case .aether: first = .vlc   // 点播暂不使用 AetherEngine
+        case .ks: first = KSEngine.available ? .ks : .vlc
+        }
+        var c: [Core] = [first]
+        var rest: [Core] = [.vlc]
+        if http { rest.append(.system) }
+        if MPVEngine.available { rest.append(.mpv) }
+        if KSEngine.available { rest.append(.ks) }
+        for x in rest where !c.contains(x) { c.append(x) }
+        return c
+    }
+
+    /// 系统内核能直接播的：HLS、MP4 / MOV / M4V
+    static func systemFriendly(_ s: String) -> Bool {
+        let l = s.lowercased()
+        if l.contains(".m3u8") { return true }
+        let path = (URL(string: s)?.path ?? l).lowercased()
+        return path.hasSuffix(".mp4") || path.hasSuffix(".m4v") || path.hasSuffix(".mov")
+    }
+
+    private func startNext() {
+        guard let s = url else { return }
+        guard let c = chain.first(where: { !tried.contains($0) }) else {
+            fail(L("所有播放内核都无法播放这一集"))
+            return
+        }
+        tried.append(c)
+        start(c, s)
+    }
+
+    private func start(_ c: Core, _ s: String) {
+        teardown()
+        played = false
+        videoOK = false
+        lastPos = -1
+        startedAt = Date()
+        lastProgress = Date()
+        setPlaying(false)
+        setBuffering(true)
+        setVideoSize(.zero)
+        activateAudio()
+        setupRemote()
+        setCore(c)
+        guard let u = URL(string: s) else { fail(L("地址无效")); return }
+        switch c {
+        case .vlc: startVLC(u)
+        case .system: startSystem(u, raw: s)
+        case .mpv:
+            if let e = MPVEngine.shared { startMPV(e, raw: s) } else { startNext(); return }
+        case .aether: startNext(); return   // 点播不使用 AetherEngine
+        case .ks:
+            if let e = KSEngine.shared { startKS(e, raw: s) } else { startNext(); return }
+        }
+        startTimer()
+        pushNowPlaying(force: true)
+    }
+
+    private func setCore(_ c: Core) {
+        if core != c { core = c }
+        vlcView.isHidden = c != .vlc
+        sysView.isHidden = c != .system
+        if let mv = MPVEngine.existing?.view { mv.isHidden = c != .mpv }
+        if let kv = KSEngine.existing?.view { kv.isHidden = c != .ks }
+    }
+
+    /// 停掉当前所有内核（VLC 在后台回收，主线程不等）
+    private func teardown() {
+        retireSystem()
+        if let e = MPVEngine.existing, e.active || core == .mpv {
+            e.onEvent = nil
+            e.stop()
+            e.view.isHidden = true
+        }
+        if let e = KSEngine.existing, e.active || core == .ks {
+            e.onEvent = nil
+            e.stop()
+            e.view.isHidden = true
+        }
+        if vlc.media != nil { retireVLC() }
+    }
+
+    private func activateAudio() {
+        let s = AVAudioSession.sharedInstance()
+        try? s.setCategory(.playback, mode: .moviePlayback)
+        try? s.setActive(true)
+    }
+
+    private func syncAudioGate() {
+        let mute = !audioGateOpen
+        switch core {
+        case .vlc:
+            guard vlc.media != nil else { return }
+            if vlc.audio?.isMuted != mute { vlc.audio?.isMuted = mute }
+            if !mute, (vlc.audio?.volume ?? 100) != 100 { vlc.audio?.volume = 100 }
+        case .mpv: if let e = MPVEngine.existing, e.active { e.setMuted(mute) }
+        case .aether: break
+        case .ks: if let e = KSEngine.existing, e.active { e.setMuted(mute) }
+        case .system: break
+        }
+    }
+
+    // MARK: VLC
+
+    private func retireVLC() {
+        let old = vlc, oldHolder = holder
+        oldHolder.isHidden = true
+        vlc = VLCMediaPlayer()
+        holder = makeHolder()
+        vlc.drawable = holder
+        vlc.delegate = self
+        retiring += 1
+        retireStarted = Date()
+        VLCReaper.retire(old) { [weak self] in
+            oldHolder.removeFromSuperview()
+            guard let self = self else { return }
+            self.retiring = max(0, self.retiring - 1)
+            self.syncAudioGate()
+        }
+    }
+
+    private func startVLC(_ u: URL) {
+        // 每次起播都用新播放器（旧的在后台回收）
+        if vlc.media != nil { retireVLC() }
+        let m = VLCMedia(url: u)
+        var opts: [String: Any] = [
+            "network-caching": 3000,
+            "http-reconnect": true,
+            "codec": (store?.hwDecode ?? true) ? "videotoolbox,avcodec,all" : "avcodec,all",
+            "http-user-agent": "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)",
+            "adaptive-logic": "highest",
+            "avcodec-corrupted": false,
+            "deinterlace": -1,
+            "deinterlace-mode": "yadif2x",
+        ]
+        if pendingStart > 1 { opts["start-time"] = pendingStart }
+        let mh = store?.maxRes.height ?? -1
+        opts["preferred-resolution"] = mh
+        if mh > 0 { opts["adaptive-maxheight"] = mh }
+        m.addOptions(opts)
+        vlc.audio?.isMuted = !audioGateOpen
+        vlc.audio?.volume = 100
+        vlc.media = m
+        vlc.play()
+    }
+
+    nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
+        Task { @MainActor in self.vlcState() }
+    }
+
+    nonisolated func mediaPlayerTimeChanged(_ aNotification: Notification) {
+        Task { @MainActor in self.vlcTime() }
+    }
+
+    private func vlcState() {
+        guard core == .vlc, active else { return }
+        switch vlc.state {
+        case .error: played ? interrupted() : engineFailed()
+        case .ended:
+            if !played { engineFailed() }
+            else if duration <= 0 || nearEnd { finished() }
+            else { interrupted() }
+        case .buffering: setBuffering(!isPlaying)
+        case .paused: setPlaying(false)
+        default: break
+        }
+    }
+
+    private func vlcTime() {
+        guard core == .vlc, active else { return }
+        let s = vlc.videoSize
+        if s.height > 0 { videoOK = true; setVideoSize(s) }
+    }
+
+    // MARK: 系统内核
+
+    private func startSystem(_ u: URL, raw: String) {
+        let item = AVPlayerItem(url: u)
+        item.preferredForwardBufferDuration = 0     // 点播：让系统自己决定缓冲
+        if let r = store?.maxRes, r != .auto { item.preferredMaximumResolution = r.size }
+        let p = AVPlayer(playerItem: item)
+        p.allowsExternalPlayback = true
+        p.usesExternalPlaybackWhileExternalScreenIsActive = true
+        p.automaticallyWaitsToMinimizeStalling = true
+        if #available(iOS 16.0, *) { p.defaultRate = Float(rate) }
+        sys = p
+        sysView.playerLayer.player = p
+        let start = pendingStart
+        sysObs = [
+            item.observe(\.status, options: [.new]) { [weak self] it, _ in
+                let st = it.status
+                Task { @MainActor in self?.sysStatus(st, raw: raw, start: start) }
+            },
+            item.observe(\.presentationSize, options: [.new]) { [weak self] it, _ in
+                let sz = it.presentationSize
+                Task { @MainActor in
+                    guard let self = self, self.core == .system, sz.height > 0 else { return }
+                    self.videoOK = true
+                    self.setVideoSize(sz)
+                }
+            },
+            p.observe(\.timeControlStatus, options: [.new]) { [weak self] pl, _ in
+                let st = pl.timeControlStatus
+                Task { @MainActor in
+                    guard let self = self, self.core == .system else { return }
+                    switch st {
+                    case .playing: self.setBuffering(false)
+                    case .waitingToPlayAtSpecifiedRate: self.setBuffering(true)
+                    case .paused: if self.userPaused { self.setPlaying(false) }
+                    @unknown default: break
+                    }
+                }
+            },
+        ]
+        let nc = NotificationCenter.default
+        sysNotes = [
+            nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self = self, self.core == .system, self.url == raw else { return }
+                    self.finished()
+                }
+            },
+            nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self = self, self.core == .system, self.url == raw else { return }
+                    self.played ? self.interrupted() : self.engineFailed()
+                }
+            },
+        ]
+        p.play()
+        if rate != 1 { p.rate = Float(rate) }
+    }
+
+    private func sysStatus(_ st: AVPlayerItem.Status, raw: String, start: Double) {
+        guard core == .system, url == raw, let p = sys else { return }
+        if st == .failed { engineFailed(); return }
+        if st == .readyToPlay, start > 1, !played {
+            p.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
+        }
+    }
+
+    private func retireSystem() {
+        guard let p = sys else { return }
+        sysObs.forEach { $0.invalidate() }
+        sysObs = []
+        sysNotes.forEach { NotificationCenter.default.removeObserver($0) }
+        sysNotes = []
+        p.pause()
+        p.replaceCurrentItem(with: nil)
+        sysView.playerLayer.player = nil
+        sys = nil
+    }
+
+    // MARK: MPV / KSPlayer
+
+    private func attach(_ v: UIView) {
+        if v.superview !== videoView {
+            v.removeFromSuperview()
+            v.frame = videoView.bounds
+            v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            videoView.addSubview(v)
+        }
+        v.isHidden = false
+    }
+
+    private func startMPV(_ e: MPVEngine, raw: String) {
+        attach(e.view)
+        e.onEvent = { [weak self] ev in self?.mpvEvent(ev, raw: raw) }
+        e.setVideoEnabled(!inBackground)
+        e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
+               aspect: nil, start: pendingStart, vod: true, speed: rate)
+    }
+
+    private func mpvEvent(_ ev: MPVEvent, raw: String) {
+        guard core == .mpv, url == raw else { return }
+        switch ev {
+        case .buffering(let b): setBuffering(b)
+        case .size(let w, let h):
+            if h > 0 { videoOK = true; setVideoSize(CGSize(width: w, height: h)) }
+        case .video(let on): if on { videoOK = true }
+        case .ended(let err):
+            if !played { engineFailed() }
+            else if !err && (duration <= 0 || nearEnd) { finished() }
+            else { interrupted() }
+        default: break
+        }
+    }
+
+    private func startKS(_ e: KSEngine, raw: String) {
+        attach(e.view)
+        e.onEvent = { [weak self] ev in self?.ksEvent(ev, raw: raw) }
+        e.setVideoEnabled(!inBackground)
+        e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
+               aspect: nil, start: pendingStart, vod: true, speed: rate)
+    }
+
+    private func ksEvent(_ ev: KSEvent, raw: String) {
+        guard core == .ks, url == raw else { return }
+        switch ev {
+        case .buffering(let b): setBuffering(b)
+        case .firstFrame(let w, let h):
+            videoOK = true
+            if h > 0 { setVideoSize(CGSize(width: w, height: h)) }
+        case .ended(let err):
+            if !played { engineFailed() }
+            else if !err && (duration <= 0 || nearEnd) { finished() }
+            else { interrupted() }
+        default: break
+        }
+    }
+
+    // MARK: 进度 / 看门狗
+
+    private func startTimer() {
+        timer?.invalidate()
+        let t = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.tick() }
+        }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
+    /// 当前内核报告的（位置，总长）
+    private func engineTime() -> (Double, Double) {
+        switch core {
+        case .vlc:
+            guard vlc.media != nil else { return (0, 0) }
+            let pos = Double(vlc.time.intValue) / 1000
+            var dur = Double(vlc.media?.length.intValue ?? 0) / 1000
+            // 长度还没读出来时用播放比例估算
+            if dur <= 0, vlc.position > 0.01, pos > 0 { dur = pos / Double(vlc.position) }
+            return (pos, dur)
+        case .system:
+            guard let p = sys else { return (0, 0) }
+            let pos = p.currentTime().seconds
+            let d = p.currentItem?.duration ?? .invalid
+            return (pos.isFinite ? pos : 0, d.isNumeric && d.seconds.isFinite ? d.seconds : 0)
+        case .mpv:
+            guard let e = MPVEngine.existing, e.active else { return (0, 0) }
+            return (e.position, e.duration)
+        case .aether: break
+        case .ks:
+            guard let e = KSEngine.existing, e.active else { return (0, 0) }
+            return (e.position, e.duration)
+        }
+    }
+
+    private var enginePlaying: Bool {
+        switch core {
+        case .vlc: return vlc.isPlaying
+        case .system: return (sys?.rate ?? 0) > 0
+        case .mpv: return (MPVEngine.existing?.active ?? false) && !(MPVEngine.existing?.paused ?? true)
+        case .aether: return false
+        case .ks: return (KSEngine.existing?.active ?? false) && !(KSEngine.existing?.paused ?? true)
+        }
+    }
+
+    private var nearEnd: Bool { duration > 0 && position > duration - 8 }
+
+    private func tick() {
+        guard active, errorText == nil else { return }
+        let (pos, dur) = engineTime()
+        if dur > 0 { setDuration(dur) }
+        if pos > 0, abs(pos - lastPos) > 0.05 {
+            lastPos = pos
+            if !userPaused { progressed() }
+            setPosition(pos)
+        }
+        if userPaused { pushNowPlaying(); return }
+        let since = Date().timeIntervalSince(startedAt)
+        let idle = Date().timeIntervalSince(lastProgress)
+        if !played {
+            // 12 秒没起播：换内核（同一个地址、同一位置）
+            if since > 12 { engineFailed(); return }
+        } else {
+            // 有声音没画面：换内核（后台不判断；纯音频文件不会走到这里，因为别的内核也没画面时最后会停在最后一个内核）
+            if !videoOK, !inBackground, since > 8, chain.contains(where: { !tried.contains($0) }), duration > 0 {
+                pendingStart = position
+                engineFailed()
+                return
+            }
+            if idle > 25 { interrupted(); return }
+            setBuffering(idle > 1.5)
+        }
+        if Date().timeIntervalSince(lastSave) >= 5, played, duration > 0 {
+            lastSave = Date()
+            onProgress?(position, duration)
+        }
+        pushNowPlaying()
+    }
+
+    private func progressed() {
+        lastProgress = Date()
+        syncAudioGate()
+        if !played {
+            played = true
+            reconnects = 0
+            setPlaying(true)
+            setBuffering(false)
+            applyRate()
+            pushNowPlaying(force: true)
+        } else if !isPlaying {
+            setPlaying(true)
+        }
+    }
+
+    /// 起播失败：同一地址换下一个内核
+    private func engineFailed() {
+        guard active else { return }
+        if played { pendingStart = position }
+        startNext()
+    }
+
+    /// 播放中断：原内核从当前位置重连，3 次后换内核
+    private func interrupted() {
+        guard active, let s = url else { return }
+        pendingStart = position
+        if reconnects < 3 {
+            reconnects += 1
+            start(core, s)
+        } else {
+            reconnects = 0
+            startNext()
+        }
+    }
+
+    private func finished() {
+        guard active, !endedFired else { return }
+        endedFired = true
+        setPlaying(false)
+        setBuffering(false)
+        if duration > 0 { onProgress?(duration, duration) }
+        onEnded?()
+    }
+
+    private func fail(_ msg: String) {
+        teardown()
+        timer?.invalidate()
+        errorText = msg
+        setPlaying(false)
+        setBuffering(false)
+    }
+
+    /// 地址解析失败等：显示提示（不起播）
+    func showError(_ msg: String, title t: String, subtitle sub: String) {
+        stopLive?()
+        teardown()
+        timer?.invalidate()
+        url = nil
+        title = t
+        subtitle = sub
+        errorText = msg
+        setPlaying(false)
+        setBuffering(false)
+    }
+
+    /// 准备中（正在解析地址）
+    func preparing(title t: String, subtitle sub: String) {
+        stopLive?()
+        VODPlayer.ownsEngines = true
+        teardown()
+        timer?.invalidate()
+        url = nil
+        title = t
+        subtitle = sub
+        errorText = nil
+        position = 0
+        duration = 0
+        setPlaying(false)
+        setBuffering(true)
+    }
+
+    // MARK: 控制
+
+    func togglePause() {
+        guard active else { return }
+        if isPlaying || enginePlaying { pause() } else { resume() }
+    }
+
+    func pause() {
+        guard active else { return }
+        userPaused = true
+        switch core {
+        case .vlc: if vlc.isPlaying { vlc.pause() }
+        case .system: sys?.pause()
+        case .mpv: MPVEngine.existing?.setPaused(true)
+        case .aether: break
+        case .ks: KSEngine.existing?.setPaused(true)
+        }
+        setPlaying(false)
+        if duration > 0 { onProgress?(position, duration) }
+        pushNowPlaying(force: true)
+    }
+
+    func resume() {
+        guard active else { return }
+        if endedFired, let s = url {
+            // 播完了再点播放：从头开始
+            endedFired = false
+            pendingStart = 0
+            start(core, s)
+            return
+        }
+        userPaused = false
+        lastProgress = Date()
+        activateAudio()
+        switch core {
+        case .vlc: vlc.play()
+        case .system:
+            sys?.play()
+            if rate != 1 { sys?.rate = Float(rate) }
+        case .mpv: MPVEngine.existing?.setPaused(false)
+        case .aether: break
+        case .ks: KSEngine.existing?.setPaused(false)
+        }
+        setPlaying(true)
+        pushNowPlaying(force: true)
+    }
+
+    func seek(to t: Double) {
+        guard active else { return }
+        let target = max(0, duration > 0 ? min(t, duration - 1) : t)
+        position = target
+        lastPos = target
+        lastProgress = Date()
+        endedFired = false
+        if !played { pendingStart = target }
+        switch core {
+        case .vlc:
+            if vlc.isSeekable || played { vlc.time = VLCTime(int: Int32(min(target * 1000, Double(Int32.max)))) }
+        case .system:
+            sys?.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        case .mpv: MPVEngine.existing?.seek(to: target)
+        case .aether: break
+        case .ks: KSEngine.existing?.seek(to: target)
+        }
+        pushNowPlaying(force: true)
+    }
+
+    func skip(_ d: Double) { seek(to: position + d) }
+
+    /// 可换用的内核（当前地址）
+    var engines: [Core] { url.map { makeChain($0) } ?? [] }
+
+    /// 手动换内核：从当前位置用指定内核重新播放
+    func use(_ c: Core) {
+        guard let s = url else { return }
+        if played || position > 0 { pendingStart = position }
+        reconnects = 0
+        errorText = nil
+        tried = [c]
+        chain = makeChain(s)
+        start(c, s)
+    }
+
+    /// 出错后重试：所有内核从头再试一遍（从出错位置继续）
+    func retry() {
+        guard let s = url else { return }
+        pendingStart = position
+        errorText = nil
+        reconnects = 0
+        tried = []
+        chain = makeChain(s)
+        startNext()
+    }
+
+    func setRate(_ r: Double) {
+        rate = r
+        applyRate()
+        pushNowPlaying(force: true)
+    }
+
+    private func applyRate() {
+        let r = Float(rate)
+        switch core {
+        case .vlc: if vlc.media != nil, vlc.rate != r { vlc.rate = r }
+        case .system:
+            if let p = sys {
+                if #available(iOS 16.0, *) { p.defaultRate = r }
+                if p.rate > 0, p.rate != r { p.rate = r }
+            }
+        case .mpv: MPVEngine.existing?.setSpeed(rate)
+        case .aether: break
+        case .ks: KSEngine.existing?.setSpeed(rate)
+        }
+    }
+
+    /// 退出点播：停掉内核，交还 MPV / KSPlayer 给直播
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+        teardown()
+        url = nil
+        setPlaying(false)
+        setBuffering(false)
+        errorText = nil
+        artwork = nil
+        VODPlayer.ownsEngines = false
+        Thumbs.shared.paused = false
+        clearNowPlaying()
+    }
+
+    // MARK: 后台
+
+    func enterBackground() {
+        guard active, !inBackground else { return }
+        inBackground = true
+        if !(store?.backgroundPlay ?? true) {
+            if isPlaying { pause(); resumeOnForeground = true }
+            return
+        }
+        // 系统内核：画面层断开，声音才会在后台继续
+        if core == .system {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self = self, self.inBackground, self.core == .system else { return }
+                self.sysView.playerLayer.player = nil
+            }
+        }
+        if core == .mpv { MPVEngine.existing?.setVideoEnabled(false) }
+        if core == .ks { KSEngine.existing?.setVideoEnabled(false) }
+    }
+
+    func enterForeground() {
+        guard inBackground else { return }
+        inBackground = false
+        if let p = sys, sysView.playerLayer.player !== p { sysView.playerLayer.player = p }
+        if core == .mpv { MPVEngine.existing?.setVideoEnabled(true) }
+        if core == .ks { KSEngine.existing?.setVideoEnabled(true) }
+        startedAt = Date()   // 后台没画面的那段不算“没画面”
+        if resumeOnForeground {
+            resumeOnForeground = false
+            resume()
+        }
+    }
+
+    // MARK: 锁屏 / 控制中心 / 耳机
+
+    private func setupRemote() {
+        let rc = MPRemoteCommandCenter.shared()
+        rc.skipForwardCommand.preferredIntervals = [10]
+        rc.skipBackwardCommand.preferredIntervals = [10]
+        for c in [rc.skipForwardCommand, rc.skipBackwardCommand, rc.changePlaybackPositionCommand, rc.changePlaybackRateCommand] as [MPRemoteCommand] {
+            c.isEnabled = true
+        }
+        rc.changePlaybackRateCommand.supportedPlaybackRates = Self.rates.map { NSNumber(value: $0) }
+        guard !remoteReady else { return }
+        remoteReady = true
+        func add(_ c: MPRemoteCommand, _ f: @escaping @MainActor (VODPlayer, MPRemoteCommandEvent) -> Void) {
+            c.isEnabled = true
+            c.addTarget { [weak self] ev in
+                MainActor.assumeIsolated {
+                    guard let self = self, self.active else { return MPRemoteCommandHandlerStatus.noActionableNowPlayingItem }
+                    f(self, ev)
+                    return MPRemoteCommandHandlerStatus.success
+                }
+            }
+        }
+        add(rc.playCommand) { p, _ in p.resume() }
+        add(rc.pauseCommand) { p, _ in p.pause() }
+        add(rc.togglePlayPauseCommand) { p, _ in p.togglePause() }
+        add(rc.skipForwardCommand) { p, _ in p.skip(10) }
+        add(rc.skipBackwardCommand) { p, _ in p.skip(-10) }
+        add(rc.nextTrackCommand) { p, _ in p.onNext?() }
+        add(rc.previousTrackCommand) { p, _ in p.onPrevious?() }
+        add(rc.changePlaybackPositionCommand) { p, ev in
+            if let e = ev as? MPChangePlaybackPositionCommandEvent { p.seek(to: e.positionTime) }
+        }
+        add(rc.changePlaybackRateCommand) { p, ev in
+            if let e = ev as? MPChangePlaybackRateCommandEvent { p.setRate(Double(e.playbackRate)) }
+        }
+    }
+
+    private func pushNowPlaying(force: Bool = false) {
+        guard active else { return }
+        let key = "\(title)|\(subtitle)|\(isPlaying)|\(Int(position))|\(Int(duration))|\(rate)"
+        if !force && key == lastNowPlaying { return }
+        lastNowPlaying = key
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: subtitle.isEmpty ? title : "\(title) · \(subtitle)",
+            MPMediaItemPropertyArtist: title,
+            MPMediaItemPropertyAlbumTitle: "NPTV",
+            MPNowPlayingInfoPropertyIsLiveStream: false,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: position,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? rate : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: rate,
+        ]
+        if duration > 0 { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if let img = artwork {
+            info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
+    private func clearNowPlaying() {
+        lastNowPlaying = ""
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        // 恢复直播的锁屏按钮（上一台 / 下一台）
+        let rc = MPRemoteCommandCenter.shared()
+        for c in [rc.skipForwardCommand, rc.skipBackwardCommand, rc.changePlaybackPositionCommand, rc.changePlaybackRateCommand] as [MPRemoteCommand] {
+            c.isEnabled = false
+        }
+    }
+
+    /// 时间显示：1:02:03 / 12:34
+    static func timeText(_ t: Double) -> String {
+        guard t.isFinite, t >= 0 else { return "--:--" }
+        let s = Int(t)
+        let h = s / 3600, m = (s % 3600) / 60, sec = s % 60
+        return h > 0 ? String(format: "%d:%02d:%02d", h, m, sec) : String(format: "%02d:%02d", m, sec)
+    }
+}

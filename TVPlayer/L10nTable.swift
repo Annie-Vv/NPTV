@@ -277,7 +277,13 @@ enum L10nTable {
         t["这个版本没有包含 KSPlayer 内核，会使用 VLC"] = ["這個版本沒有包含 KSPlayer 核心，會使用 VLC", "This build doesn't include the KSPlayer engine; VLC will be used"]
         t["当前线路用 KSPlayer 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA"] = ["目前線路用 KSPlayer 播放，AirPlay 只能投聲音；投畫面請用螢幕鏡像或 DLNA", "This line plays with KSPlayer, so AirPlay sends audio only; use Screen Mirroring or DLNA for video"]
         t["KSPlayer 内核同样没有画中画；打开“回到桌面自动画中画”时会使用 VLC。"] = ["KSPlayer 核心同樣沒有子母畫面；打開「回到主畫面自動子母畫面」時會使用 VLC。", "The KSPlayer engine has no Picture in Picture either; with auto PiP on, VLC is used."]
+        t["用 AetherEngine（FFmpeg 解封装 + VideoToolbox 硬解 + 系统画面层显示）：同一个引擎换台，旧台先拆再起新台，不串音；HDR10 / HLG / 杜比视界原生显示，1080i 用 Metal 去隔行。只接 HTTP / HTTPS 线路，4 秒没画面或播不了的线路自动换 VLC。画中画、画面增强需要 VLC"] = ["用 AetherEngine（FFmpeg 解封裝 + VideoToolbox 硬體解碼 + 系統畫面層顯示）：同一個引擎換台，舊台先拆再起新台，不串音；HDR10 / HLG / 杜比視界原生顯示，1080i 用 Metal 去交錯。只接 HTTP / HTTPS 線路，4 秒沒畫面或播不了的線路自動換 VLC。子母畫面、畫面增強需要 VLC", "AetherEngine (FFmpeg demux + VideoToolbox decoding + system video layer): one persistent engine, the old channel is torn down before the new one starts — no audio overlap; native HDR10 / HLG / Dolby Vision, Metal deinterlacing for 1080i. HTTP / HTTPS lines only; lines with no picture within 4 s or that fail fall back to VLC. Picture in Picture and enhancement need VLC"]
+        t["AetherEngine 需要 iOS 17.4 或更新的系统，当前系统会使用 VLC"] = ["AetherEngine 需要 iOS 17.4 或更新的系統，目前系統會使用 VLC", "AetherEngine needs iOS 17.4 or later; VLC will be used on this system"]
+        t["这个版本没有包含 AetherEngine 内核，会使用 VLC"] = ["這個版本沒有包含 AetherEngine 核心，會使用 VLC", "This build doesn't include the AetherEngine engine; VLC will be used"]
+        t["AetherEngine 内核同样没有画中画，RTMP / RTSP / 组播线路仍用 VLC。"] = ["AetherEngine 核心同樣沒有子母畫面，RTMP / RTSP / 群播線路仍用 VLC。", "The AetherEngine engine has no Picture in Picture either; RTMP / RTSP / multicast lines still use VLC."]
+        t["当前线路用 AetherEngine 播放，AirPlay 只能投声音；投画面请用屏幕镜像或 DLNA"] = ["目前線路用 AetherEngine 播放，AirPlay 只能投聲音；投畫面請用螢幕鏡像或 DLNA", "This line plays with AetherEngine, so AirPlay sends audio only; use Screen Mirroring or DLNA for video"]
         t["MPV 内核没有画中画；打开“回到桌面自动画中画”时会使用 VLC。"] = ["MPV 核心沒有子母畫面；打開「回到主畫面自動子母畫面」時會使用 VLC。", "The MPV engine has no Picture in Picture; with auto PiP on, VLC is used."]
+        L10nVOD.add(&t)
         return t
     }()
 }

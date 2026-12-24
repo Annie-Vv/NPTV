@@ -110,6 +110,9 @@ final class MPVEngine {
     private var videoOn = true
     /// 发出 loadfile 后、新线路 START_FILE 之前：旧线路的残余事件一律忽略
     private var pendingLoad = true
+    /// 点播：总时长 / 当前位置（秒，直播为 0）
+    private(set) var duration: Double = 0
+    private(set) var position: Double = 0
 
     private init?() {
         let v = MPVView(frame: .zero)
@@ -155,6 +158,7 @@ final class MPVEngine {
         c.observe(5, "video-format", .string)
         c.observe(6, "vo-configured", .flag)
         c.observe(7, "estimated-vf-fps", .double)
+        c.observe(8, "duration", .double)
         c.startEvents(MPVEngine.makeEventHandler())
     }
 
@@ -164,6 +168,7 @@ final class MPVEngine {
         case start
         case end(error: Bool)
         case ev(MPVEvent)
+        case duration(Double)
     }
 
     /// 在事件线程上把 mpv 事件翻译好，按顺序送回主线程（播放时间最多每 0.25 秒送一次）
@@ -202,6 +207,8 @@ final class MPVEngine {
                     if case .flag(let b) = v { post(.ev(.video(b))) } else { post(.ev(.video(false))) }
                 case (7, .double(let f)):
                     post(.ev(.fps(f)))
+                case (8, _):
+                    if case .double(let d) = v { post(.duration(d)) } else { post(.duration(0)) }
                 default:
                     break
                 }
@@ -222,7 +229,11 @@ final class MPVEngine {
             onEvent?(.ended(error: err))
         case .ev(let e):
             guard active, !pendingLoad else { return }
+            if case .time(let t) = e { position = t }
             onEvent?(e)
+        case .duration(let d):
+            guard active, !pendingLoad else { return }
+            duration = d.isFinite ? max(d, 0) : 0
         }
     }
 
@@ -232,10 +243,19 @@ final class MPVEngine {
     private func set(_ name: String, _ value: String) { command(["set", name, value]) }
 
     /// 起播一条线路（换台直接替换，旧线路在 mpv 内部先停掉）
-    func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?) {
+    /// start：点播从第几秒开始；vod：点播用大缓冲（直播保持小缓冲、起播快）；speed：播放速度
+    func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?,
+              start: Double = 0, vod: Bool = false, speed: Double = 1) {
         active = true
         pendingLoad = true
         paused = false
+        duration = 0
+        position = start
+        set("start", start > 1 ? String(format: "%.1f", start) : "none")
+        set("speed", String(format: "%.2f", speed))
+        set("demuxer-readahead-secs", vod ? "30" : "5")
+        set("demuxer-max-bytes", vod ? "150MiB" : "32MiB")
+        set("demuxer-max-back-bytes", vod ? "50MiB" : "4MiB")
         setMuted(m)
         set("volume", "100")
         set("hwdec", hwDecode ? "videotoolbox" : "no")
@@ -285,6 +305,16 @@ final class MPVEngine {
     /// 强制画面比例（"16:9" 之类），nil = 原始比例
     func setAspect(_ a: String?) { set("video-aspect-override", a ?? "no") }
 
+    /// 点播：跳到第几秒
+    func seek(to t: Double) {
+        guard active else { return }
+        position = max(t, 0)
+        command(["seek", String(format: "%.2f", max(t, 0)), "absolute"])
+    }
+
+    /// 点播：播放速度
+    func setSpeed(_ r: Double) { set("speed", String(format: "%.2f", r)) }
+
     /// 截一张当前画面（不含字幕/OSD），格式按扩展名
     func screenshot(to path: String) {
         guard active, videoOn else { return }
@@ -307,8 +337,13 @@ final class MPVEngine {
     var onEvent: ((MPVEvent) -> Void)?
     private(set) var active = false
     private(set) var paused = false
+    private(set) var duration: Double = 0
+    private(set) var position: Double = 0
     private init() {}
-    func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?) {}
+    func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?,
+              start: Double = 0, vod: Bool = false, speed: Double = 1) {}
+    func seek(to t: Double) {}
+    func setSpeed(_ r: Double) {}
     func stop() {}
     func setMuted(_ m: Bool) {}
     func setPaused(_ p: Bool) {}

@@ -1,0 +1,467 @@
+import SwiftUI
+import UIKit
+
+// 点播播放页：进度条、暂停、±10 秒、倍速、上一集 / 下一集、选集、横屏全屏、续播、自动下一集。
+
+/// 一次点播会话：当前影片、线路、集数；负责解析地址、起播、保存进度、自动下一集
+@MainActor
+final class VODPlayback: ObservableObject, Identifiable {
+    let id = UUID()
+    let item: VODItem
+    let lines: [VODLine]
+    @Published var line: Int
+    @Published var episode: Int
+    @Published var resolving = false
+    private weak var vod: VODStore?
+    private weak var player: VODPlayer?
+    private var task: Task<Void, Never>?
+
+    init(item: VODItem, lines: [VODLine], line: Int, episode: Int, vod: VODStore, player: VODPlayer) {
+        self.item = item
+        self.lines = lines
+        self.line = line
+        self.episode = episode
+        self.vod = vod
+        self.player = player
+    }
+
+    var episodes: [VODEpisode] { lines.indices.contains(line) ? lines[line].episodes : [] }
+    var current: VODEpisode? { episodes.indices.contains(episode) ? episodes[episode] : nil }
+    var hasNext: Bool { episode + 1 < episodes.count }
+    var hasPrevious: Bool { episode > 0 }
+    var lineName: String { lines.indices.contains(line) ? lines[line].name : "" }
+    var subtitle: String {
+        guard let e = current else { return "" }
+        return episodes.count > 1 ? e.name : (e.name == item.name ? "" : e.name)
+    }
+
+    /// 起播：先绑定回调，再解析地址（直接地址 → 解析接口），然后从上次位置继续
+    func start() {
+        guard let p = player, let v = vod else { return }
+        p.onProgress = { [weak self] pos, dur in self?.save(pos, dur) }
+        p.onEnded = { [weak self] in self?.ended() }
+        p.onNext = { [weak self] in self?.next() }
+        p.onPrevious = { [weak self] in self?.previous() }
+        let pic = item.pic
+        Task { [weak p] in
+            let img = await PosterCache.shared.image(pic)
+            p?.artwork = img
+        }
+        _ = v
+        play(episode: episode, line: line, resume: true)
+    }
+
+    func play(episode e: Int, line l: Int? = nil, resume: Bool) {
+        guard let p = player, let v = vod else { return }
+        if let l = l, lines.indices.contains(l) { line = l }
+        guard episodes.indices.contains(e) else { return }
+        // 换集前先存一下上一集的进度
+        if p.active, p.position > 0 { save(p.position, p.duration) }
+        episode = e
+        let ep = episodes[e]
+        let title = item.name
+        let sub = subtitle
+        let start = resume ? v.resumePosition(item: item, episode: e, lineName: lineName) : 0
+        let parses = v.parses.filter { $0.enabled }
+        task?.cancel()
+        resolving = true
+        p.preparing(title: title, subtitle: sub)
+        // 先记一条历史（还没开始播也能在“继续观看”里找到）
+        v.saveProgress(item: item, line: line, lineName: lineName, episode: e, episodeName: ep.name, position: start, duration: 0)
+        task = Task { [weak self] in
+            let r = await VODService.resolve(ep.url, parses: parses)
+            guard let self = self, !Task.isCancelled, self.episode == e else { return }
+            self.resolving = false
+            switch r {
+            case .media(let u):
+                p.play(u, title: title, subtitle: sub, start: start)
+            case .failed:
+                p.showError(parses.isEmpty ? L("此集需要解析，无法直接播放") : L("此集需要解析，已尝试的解析接口都没能取到播放地址"),
+                            title: title, subtitle: sub)
+            }
+        }
+    }
+
+    func save(_ pos: Double, _ dur: Double) {
+        guard let v = vod, let ep = current, pos >= 0 else { return }
+        v.saveProgress(item: item, line: line, lineName: lineName, episode: episode, episodeName: ep.name, position: pos, duration: dur)
+    }
+
+    private func ended() {
+        guard let v = vod else { return }
+        if v.autoNext && hasNext { play(episode: episode + 1, resume: false) }
+    }
+
+    func next() { if hasNext { play(episode: episode + 1, resume: false) } }
+    func previous() { if hasPrevious { play(episode: episode - 1, resume: false) } }
+
+    /// 关闭：保存进度，停止播放（播放器在后台回收）
+    func close() {
+        task?.cancel()
+        guard let p = player else { return }
+        if p.active, p.position > 0 { save(p.position, p.duration) }
+        p.onProgress = nil
+        p.onEnded = nil
+        p.onNext = nil
+        p.onPrevious = nil
+        p.artwork = nil
+        p.stop()
+    }
+}
+
+/// 点播画面
+struct VODVideoSurface: UIViewRepresentable {
+    let player: VODPlayer
+    var mode: FitMode
+    func makeUIView(context: Context) -> VideoHost {
+        let host = VideoHost()
+        host.backgroundColor = .black
+        host.clipsToBounds = true
+        host.isUserInteractionEnabled = false
+        attach(host)
+        host.mode = mode
+        return host
+    }
+    func updateUIView(_ uiView: VideoHost, context: Context) {
+        if uiView.video?.superview !== uiView { attach(uiView) }
+        uiView.mode = mode
+    }
+    private func attach(_ host: VideoHost) {
+        let v = player.videoView
+        v.removeFromSuperview()
+        v.translatesAutoresizingMaskIntoConstraints = true
+        v.autoresizingMask = []
+        host.addSubview(v)
+        host.video = v
+        host.setNeedsLayout()
+    }
+}
+
+struct VODPlayerScreen: View {
+    @EnvironmentObject var vod: VODStore
+    @EnvironmentObject var player: VODPlayer
+    @EnvironmentObject var store: Store
+    @ObservedObject var session: VODPlayback
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.verticalSizeClass) private var vSize
+
+    @State private var controls = true
+    @State private var hideTask: Task<Void, Never>?
+    @State private var scrub: Double = 0
+    @State private var scrubbing = false
+    @State private var showEpisodes = false
+    @State private var fit: FitMode = .fit
+    @State private var started = false
+
+    private var land: Bool { vSize == .compact }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Color.black.ignoresSafeArea()
+                VODVideoSurface(player: player, mode: fit)
+                    .ignoresSafeArea()
+                    .frame(width: geo.size.width, height: land ? geo.size.height : min(geo.size.width * 9 / 16, geo.size.height))
+                    .frame(maxHeight: .infinity)
+                Color.black.opacity(0.001)
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleControls() }
+                    .onTapGesture(count: 2) { player.togglePause(); bump() }
+                if player.isBuffering || session.resolving {
+                    VStack(spacing: 8) {
+                        ProgressView().progressViewStyle(.circular).tint(.white).scaleEffect(1.3)
+                        if session.resolving { Text(L("正在获取播放地址…")).font(.caption).foregroundColor(.white.opacity(0.8)) }
+                    }
+                    .allowsHitTesting(false)
+                }
+                if let e = player.errorText { errorView(e) }
+                if controls { overlay.transition(.opacity) }
+                if showEpisodes { episodePanel(geo) }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden(land || !controls)
+        .modifier(LandscapeSystemGestures(on: land))
+        .onAppear {
+            guard !started else { return }
+            started = true
+            session.start()
+            bump()
+        }
+        .onDisappear {
+            hideTask?.cancel()
+            session.close()
+            Orientation.unlock()
+        }
+    }
+
+    // MARK: 控制层
+
+    private var overlay: some View {
+        VStack(spacing: 0) {
+            topBar
+            Spacer()
+            centerButtons
+            Spacer()
+            bottomBar
+        }
+        .background(
+            LinearGradient(colors: [.black.opacity(0.65), .clear, .clear, .black.opacity(0.7)], startPoint: .top, endPoint: .bottom)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+        )
+    }
+
+    private var topBar: some View {
+        HStack(spacing: 12) {
+            circleButton("chevron.down") { close() }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(session.item.name).font(.headline).foregroundColor(.white).lineLimit(1)
+                let sub = [session.subtitle, session.lineName].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !sub.isEmpty { Text(sub).font(.caption).foregroundColor(.white.opacity(0.75)).lineLimit(1) }
+            }
+            Spacer()
+            engineMenu
+            Button { fit = fit.next; bump() } label: {
+                Text(fit.title).font(.caption.weight(.semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Capsule().fill(Color.white.opacity(0.18)))
+            }
+        }
+        .padding(.horizontal, 14).padding(.top, 8)
+    }
+
+    private var engineMenu: some View {
+        Menu {
+            ForEach(player.engines, id: \.self) { c in
+                Button { player.use(c); bump() } label: {
+                    if c == player.core { Label(Self.coreName(c), systemImage: "checkmark") } else { Text(Self.coreName(c)) }
+                }
+            }
+        } label: {
+            Text(Self.coreName(player.core)).font(.caption.weight(.semibold)).foregroundColor(.white)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Capsule().fill(Color.white.opacity(0.18)))
+        }
+        .disabled(player.engines.count < 2)
+    }
+
+    static func coreName(_ c: PlayerController.Core) -> String {
+        switch c {
+        case .vlc: return "VLC"
+        case .system: return L("系统")
+        case .mpv: return "MPV"
+        case .aether: return "Aether"
+        case .ks: return "KSPlayer"
+        }
+    }
+
+    private var centerButtons: some View {
+        HStack(spacing: land ? 56 : 40) {
+            Button { session.previous(); bump() } label: { icon("backward.end.fill", 22) }
+                .disabled(!session.hasPrevious).opacity(session.hasPrevious ? 1 : 0.35)
+            Button { player.skip(-10); bump() } label: { icon("gobackward.10", 26) }
+            Button { player.togglePause(); bump() } label: {
+                icon(player.isPlaying ? "pause.fill" : "play.fill", 34)
+                    .frame(width: 66, height: 66)
+                    .background(Circle().fill(Color.white.opacity(0.16)))
+            }
+            Button { player.skip(10); bump() } label: { icon("goforward.10", 26) }
+            Button { session.next(); bump() } label: { icon("forward.end.fill", 22) }
+                .disabled(!session.hasNext).opacity(session.hasNext ? 1 : 0.35)
+        }
+    }
+
+    private var bottomBar: some View {
+        VStack(spacing: 6) {
+            HStack(spacing: 10) {
+                Text(VODPlayer.timeText(scrubbing ? scrub : player.position))
+                    .font(.caption.monospacedDigit()).foregroundColor(.white)
+                Slider(value: Binding(get: { scrubbing ? scrub : min(player.position, max(player.duration, 1)) },
+                                      set: { scrub = $0 }),
+                       in: 0...max(player.duration, 1), onEditingChanged: { editing in
+                    if editing {
+                        scrub = player.position
+                        scrubbing = true
+                        player.scrubbing = true
+                        hideTask?.cancel()
+                    } else {
+                        player.seek(to: scrub)
+                        scrubbing = false
+                        player.scrubbing = false
+                        bump()
+                    }
+                })
+                .tint(Color(red: 1, green: 0.3, blue: 0.42))
+                .disabled(player.duration <= 0)
+                Text(player.duration > 0 ? VODPlayer.timeText(player.duration) : "--:--")
+                    .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.8))
+            }
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(VODPlayer.rates, id: \.self) { r in
+                        Button { player.setRate(r); bump() } label: {
+                            if abs(r - player.rate) < 0.01 { Label(Self.rateText(r), systemImage: "checkmark") } else { Text(Self.rateText(r)) }
+                        }
+                    }
+                } label: { pill(abs(player.rate - 1) < 0.01 ? L("倍速") : Self.rateText(player.rate), "speedometer") }
+                if session.episodes.count > 1 {
+                    Button { withAnimation(.easeOut(duration: 0.22)) { showEpisodes = true; controls = false } } label: {
+                        pill(L("选集"), "list.number")
+                    }
+                }
+                Button { vod.autoNext.toggle(); bump() } label: {
+                    pill(L("自动下一集"), vod.autoNext ? "checkmark.circle.fill" : "circle")
+                }
+                Spacer()
+                Button {
+                    Orientation.set(landscape: !land)
+                    bump()
+                } label: { icon(land ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", 18) }
+            }
+        }
+        .padding(.horizontal, 16).padding(.bottom, land ? 10 : 18)
+    }
+
+    static func rateText(_ r: Double) -> String {
+        r == r.rounded() ? String(format: "%.0f×", r) : (r * 100).truncatingRemainder(dividingBy: 10) == 0 ? String(format: "%.1f×", r) : String(format: "%.2f×", r)
+    }
+
+    private func errorView(_ e: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill").font(.title).foregroundColor(.orange)
+            Text(e).font(.subheadline).foregroundColor(.white).multilineTextAlignment(.center).padding(.horizontal, 30)
+            HStack(spacing: 10) {
+                Button {
+                    if player.active { player.retry() } else { session.play(episode: session.episode, resume: true) }
+                } label: { pill(L("重试"), "arrow.clockwise") }
+                if lineCount > 1 {
+                    Button { nextLine() } label: { pill(L("换线路"), "arrow.triangle.branch") }
+                }
+                if session.hasNext {
+                    Button { session.next() } label: { pill(L("下一集"), "forward.end") }
+                }
+            }
+        }
+        .padding(20)
+        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.black.opacity(0.6)))
+    }
+
+    private var lineCount: Int { session.lines.count }
+
+    /// 当前线路播不了：换下一条有同一集的线路
+    private func nextLine() {
+        let name = session.current?.name
+        for k in 1..<max(lineCount, 1) {
+            let l = (session.line + k) % lineCount
+            let eps = session.lines[l].episodes
+            let e = eps.firstIndex { $0.name == name } ?? (eps.indices.contains(session.episode) ? session.episode : nil)
+            if let e = e { session.play(episode: e, line: l, resume: true); return }
+        }
+    }
+
+    private func episodePanel(_ geo: GeometryProxy) -> some View {
+        let w = land ? min(geo.size.width * 0.42, 380) : geo.size.width
+        return ZStack(alignment: land ? .trailing : .bottom) {
+            Color.black.opacity(0.35).ignoresSafeArea()
+                .onTapGesture { withAnimation { showEpisodes = false } }
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(L("选集")).font(.headline).foregroundColor(.white)
+                    if lineCount > 1 {
+                        Menu {
+                            ForEach(session.lines.indices, id: \.self) { i in
+                                Button {
+                                    let eps = session.lines[i].episodes
+                                    let e = eps.firstIndex { $0.name == session.current?.name } ?? min(session.episode, max(eps.count - 1, 0))
+                                    session.play(episode: e, line: i, resume: true)
+                                } label: {
+                                    if i == session.line { Label(session.lines[i].name, systemImage: "checkmark") } else { Text(session.lines[i].name) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(session.lineName).lineLimit(1)
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }
+                            .font(.caption.weight(.semibold)).foregroundColor(.white.opacity(0.85))
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Capsule().fill(Color.white.opacity(0.15)))
+                        }
+                    }
+                    Spacer()
+                    Button { withAnimation { showEpisodes = false } } label: { icon("xmark", 15) }
+                }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 72), spacing: 8)], spacing: 8) {
+                            ForEach(session.episodes.indices, id: \.self) { i in
+                                let on = i == session.episode
+                                Button {
+                                    session.play(episode: i, resume: true)
+                                    withAnimation { showEpisodes = false }
+                                } label: {
+                                    Text(session.episodes[i].name).font(.caption.weight(on ? .bold : .regular))
+                                        .lineLimit(1).minimumScaleFactor(0.7)
+                                        .foregroundColor(.white)
+                                        .frame(maxWidth: .infinity).padding(.vertical, 9).padding(.horizontal, 4)
+                                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.white.opacity(0.12)))
+                                }
+                                .id(i)
+                            }
+                        }
+                    }
+                    .onAppear { proxy.scrollTo(session.episode, anchor: .center) }
+                }
+            }
+            .padding(16)
+            .frame(width: w)
+            .frame(maxHeight: land ? .infinity : geo.size.height * 0.55)
+            .background(Rectangle().fill(.ultraThinMaterial).environment(\.colorScheme, .dark).ignoresSafeArea())
+            .transition(.move(edge: land ? .trailing : .bottom))
+        }
+    }
+
+    // MARK: 小部件
+
+    private func icon(_ name: String, _ size: CGFloat) -> some View {
+        Image(systemName: name).font(.system(size: size, weight: .semibold)).foregroundColor(.white)
+            .frame(minWidth: 36, minHeight: 36)
+            .contentShape(Rectangle())
+    }
+
+    private func circleButton(_ name: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: name).font(.system(size: 16, weight: .bold)).foregroundColor(.white)
+                .frame(width: 36, height: 36).background(Circle().fill(Color.white.opacity(0.18)))
+        }
+    }
+
+    private func pill(_ t: String, _ icon: String) -> some View {
+        Label(t, systemImage: icon).font(.caption.weight(.semibold)).foregroundColor(.white)
+            .padding(.horizontal, 11).padding(.vertical, 7)
+            .background(Capsule().fill(Color.white.opacity(0.18)))
+    }
+
+    private func toggleControls() {
+        withAnimation(.easeOut(duration: 0.2)) { controls.toggle() }
+        if controls { bump() }
+    }
+
+    /// 显示控制层，3.5 秒没操作自动隐藏（暂停 / 出错 / 拖动时不隐藏）
+    private func bump() {
+        if !controls { withAnimation(.easeOut(duration: 0.2)) { controls = true } }
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            guard !Task.isCancelled, player.isPlaying, !scrubbing, player.errorText == nil else { return }
+            withAnimation(.easeOut(duration: 0.3)) { controls = false }
+        }
+    }
+
+    private func close() {
+        if land { Orientation.set(landscape: false) }
+        dismiss()
+    }
+}

@@ -235,6 +235,15 @@ struct PlaybackSettingsView: View {
     @EnvironmentObject var store: Store
     @State private var v6 = false
 
+    /// 内核列表下面的说明（拆开拼，避免一长串三目运算拖慢类型检查）
+    private var kernelFooter: String {
+        var t = L("切换后从下一次起播开始生效。画面增强和 VLC 线路的画中画需要 VLC 内核，开启时会自动使用 VLC。")
+        if MPVEngine.available { t += "\n" + L("MPV 内核没有画中画；打开“回到桌面自动画中画”时会使用 VLC。") }
+        if KSEngine.available { t += "\n" + L("KSPlayer 内核同样没有画中画；打开“回到桌面自动画中画”时会使用 VLC。") }
+        if AetherKernel.available { t += "\n" + L("AetherEngine 内核同样没有画中画，RTMP / RTSP / 组播线路仍用 VLC。") }
+        return t
+    }
+
     var body: some View {
         Form {
             Section {
@@ -251,9 +260,12 @@ struct PlaybackSettingsView: View {
                         }
                         .padding(.vertical, 3)
                     }
+                    // AetherEngine 需要 iOS 17.4+ 且包里有 NPTVAether 框架：不满足时灰掉（说明文字里写原因）
+                    .disabled(k == .aether && !AetherKernel.available)
+                    .opacity(k == .aether && !AetherKernel.available ? 0.5 : 1)
                 }
             } header: { Text(L("播放内核")) } footer: {
-                Text(L("切换后从下一次起播开始生效。画面增强和 VLC 线路的画中画需要 VLC 内核，开启时会自动使用 VLC。") + (MPVEngine.available ? "\n" + L("MPV 内核没有画中画；打开“回到桌面自动画中画”时会使用 VLC。") : "") + (KSEngine.available ? "\n" + L("KSPlayer 内核同样没有画中画；打开“回到桌面自动画中画”时会使用 VLC。") : ""))
+                Text(kernelFooter)
             }
 
             Section {

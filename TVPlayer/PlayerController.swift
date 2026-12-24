@@ -32,7 +32,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 增强是否真的在跑
     @Published private(set) var enhanceActive = false
 
-    enum Core { case vlc, system, mpv, ks }
+    enum Core { case vlc, system, mpv, ks, aether }
     /// 当前用的内核
     @Published private(set) var core: Core = .vlc
     /// 当前线路的编码和动态范围（H.265 · HLG 之类）
@@ -70,6 +70,11 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var ksBad = Set<String>()       // KSPlayer 播不了 / 没画面的线路，之后直接用 VLC
     private var ksVideoOK = false           // 当前 KSPlayer 线路已经出画面
     private var ksLastTime = -1.0
+    // AetherEngine 内核（iOS 17.4+，NPTVAether 框架运行时加载）
+    private var aetherBad = Set<String>()   // AetherEngine 播不了 / 没画面的线路，之后直接用 VLC
+    private var aetherVideoOK = false       // 当前 AetherEngine 线路已经出画面
+    private var aetherLastTime = -1.0
+    private var aetherCodec = ""
     // VLC 画中画：把 VLC 画面交给 AVSampleBufferDisplayLayer
     private var pipTap = false
     private var pipTapFailed = false
@@ -99,6 +104,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         }
         if core == .ks {
             if let e = KSEngine.existing, e.active { e.setMuted(!audioGateOpen) }
+            return
+        }
+        if core == .aether {
+            if let e = AetherKernel.existing, e.active { e.setMuted(!audioGateOpen) }
             return
         }
         guard core == .vlc, player.media != nil else { return }
@@ -256,7 +265,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.want(superRes: wantSR, frameInterp: wantFI) }
             return
         }
-        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil || core == .system || core == .mpv || core == .ks {
+        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil || core == .system || core == .mpv || core == .ks || core == .aether {
             start(c.urls[lineIndex])
         } else {
             rebuildPlayer(tap: shouldTap)
@@ -405,7 +414,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func wantsSystemIgnoringPiP(_ s: String) -> Bool {
         if vlcOnly.contains(s) { return false }
         switch store?.kernel ?? .auto {
-        case .vlc, .mpv, .ks: return false
+        case .vlc, .mpv, .ks, .aether: return false
         case .auto: return StreamProto.isHLS(s) && airPlayOn   // 平时全用 VLC：换台最快；AirPlay 时 HLS 换系统内核投画面
         case .system: return StreamProto.isHTTP(s)
         }
@@ -438,7 +447,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if pipActive && core == .vlc { return false }
         if vlcOnly.contains(s) { return false }
         switch store?.kernel ?? .auto {
-        case .vlc, .mpv, .ks: return false
+        case .vlc, .mpv, .ks, .aether: return false
         case .auto: return StreamProto.isHLS(s) && airPlayOn   // 平时全用 VLC：换台最快；AirPlay 时 HLS 换系统内核投画面
         case .system: return StreamProto.isHTTP(s)
         }
@@ -452,7 +461,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch store?.kernel ?? .auto {
         case .mpv: return true
         case .auto: return MPVEngine.autoPreferred
-        case .vlc, .system, .ks: return false
+        case .vlc, .system, .ks, .aether: return false
         }
     }
 
@@ -464,7 +473,19 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch store?.kernel ?? .auto {
         case .ks: return true
         case .auto: return KSEngine.autoPreferred && !MPVEngine.autoPreferred
-        case .vlc, .system, .mpv: return false
+        case .vlc, .system, .mpv, .aether: return false
+        }
+    }
+
+    /// 这条线路用不用 AetherEngine 内核（在 wantsSystem 之后判断；只接 HTTP / HTTPS，其他协议引擎没有网络栈）
+    private func wantsAether(_ s: String) -> Bool {
+        // 画面增强、VLC 画中画、自动画中画都要 VLC 交出画面（AetherEngine 内核暂不接画中画）
+        if shouldTap || pipTap || pipActive { return false }
+        if !StreamProto.isHTTP(s) || aetherBad.contains(s) || !AetherKernel.available { return false }
+        switch store?.kernel ?? .auto {
+        case .aether: return true
+        case .auto: return AetherKernel.autoPreferred && !MPVEngine.autoPreferred && !KSEngine.autoPreferred
+        case .vlc, .system, .mpv, .ks: return false
         }
     }
 
@@ -473,6 +494,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     func applyAspect() {
         if core == .mpv { MPVEngine.existing?.setAspect(store?.aspect.vlc) }
         if core == .ks { KSEngine.existing?.setAspect(store?.aspect) }
+        if core == .aether { AetherKernel.existing?.setAspect(store?.aspect) }
         guard let a = store?.aspect.vlc else { player.videoAspectRatio = nil; return }
         if Self.aspectC[a] == nil { Self.aspectC[a] = strdup(a) }
         player.videoAspectRatio = Self.aspectC[a]
@@ -495,9 +517,13 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func setCore(_ e: Core) {
         if core != e { core = e }
         sysView.isHidden = e != .system
-        if let mv = MPVEngine.existing?.view { mv.isHidden = e != .mpv }
-        if let kv = KSEngine.existing?.view { kv.isHidden = e != .ks }
-        if e == .system || e == .mpv || e == .ks {
+        // 点播正在用 MPV / KSPlayer 单例：不要隐藏它们的画面
+        if !VODPlayer.ownsEngines {
+            if let mv = MPVEngine.existing?.view { mv.isHidden = e != .mpv }
+            if let kv = KSEngine.existing?.view { kv.isHidden = e != .ks }
+        }
+        if let av = AetherKernel.existing?.view { av.isHidden = e != .aether }
+        if e == .system || e == .mpv || e == .ks || e == .aether {
             vlcView.isHidden = true
             enhancedView.isHidden = true
         }
@@ -512,24 +538,35 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if wantsSystem(s), let url = URL(string: s) {
             stopMPV()
             stopKS()
+            stopAether()
             if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC
             startSystem(url, raw: s)
             return
         }
         if wantsMPV(s), URL(string: s) != nil, let e = MPVEngine.shared {
             stopKS()
+            stopAether()
             if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC（后台回收，防串音闸门照常生效）
             startMPV(e, raw: s)
             return
         }
         if wantsKS(s), URL(string: s) != nil, let e = KSEngine.shared {
             stopMPV()
+            stopAether()
             if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC（后台回收，防串音闸门照常生效）
             startKS(e, raw: s)
             return
         }
+        if wantsAether(s), URL(string: s) != nil, let e = AetherKernel.shared {
+            stopMPV()
+            stopKS()
+            if player.media != nil || tapMode { rebuildPlayer(tap: false) }   // 停掉 VLC（后台回收，防串音闸门照常生效）
+            startAether(e, raw: s)
+            return
+        }
         stopMPV()
         stopKS()
+        stopAether()
         let useTap = shouldTap
         rebuildPlayer(tap: useTap)   // 每次起播都换新播放器，旧的在后台回收，换台/换线不再卡主线程
         setCore(.vlc)
@@ -611,7 +648,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     /// 换到别的内核 / 退出播放：停掉 MPV（核心保留）
     private func stopMPV() {
-        guard let e = MPVEngine.existing else { return }
+        // 点播正在用 MPV 单例：直播这边停止时不要把它停掉
+        guard let e = MPVEngine.existing, !VODPlayer.ownsEngines else { return }
         e.onEvent = nil
         e.stop()
         e.view.isHidden = true
@@ -713,7 +751,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     /// 换到别的内核 / 退出播放：停掉 KSPlayer（播放器对象保留；关闭在 KSPlayer 后台队列里做，主线程不等）
     private func stopKS() {
-        guard let e = KSEngine.existing else { return }
+        guard let e = KSEngine.existing, !VODPlayer.ownsEngines else { return }
         e.onEvent = nil
         e.stop()
         e.view.isHidden = true
@@ -769,6 +807,110 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func ksFailed(raw: String) {
         guard core == .ks, currentURL == raw else { return }
         ksBad.insert(raw)
+        start(raw)
+    }
+
+    // MARK: AetherEngine 内核
+
+    /// 和 VLC 一样的 UA：部分 CDN 会拦不认识的 UA
+    private static let appleUA = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
+
+    private func startAether(_ e: AetherKernel, raw: String) {
+        activateAudio()
+        setupRemote()
+        if e.view.superview !== videoView {
+            e.view.frame = videoView.bounds
+            e.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            videoView.addSubview(e.view)
+        }
+        e.onEvent = { [weak self] ev in self?.aetherEvent(ev, raw: raw) }
+        setCore(.aether)
+        aetherVideoOK = false
+        aetherLastTime = -1
+        aetherCodec = ""
+        e.load(raw, muted: !audioGateOpen, hls: StreamProto.isHLS(raw), userAgent: Self.appleUA, aspect: store?.aspect)
+        setStatus(lineLabel + " " + L("连接中…"))
+        setPlaying(false)
+        setBuffering(true)
+        setVideoSize(.zero)
+        startedAt = Date()
+        lastProgress = Date()
+        startWatchdog()
+    }
+
+    /// 换到别的内核 / 退出播放：停掉 AetherEngine（引擎保留，下次直接 load）
+    private func stopAether() {
+        guard let e = AetherKernel.existing else { return }
+        e.onEvent = nil
+        if e.active { e.stop() }
+        e.view.isHidden = true
+    }
+
+    private func aetherEvent(_ ev: AetherEvent, raw: String) {
+        guard core == .aether, currentURL == raw else { return }
+        switch ev {
+        case .opened:
+            break
+        case .time(let t):
+            if t == aetherLastTime { return }
+            aetherLastTime = t
+            if AetherKernel.existing?.paused == true { return }
+            // 有画面才算播起来（只有声音没画面时交给看门狗 4 秒后换 VLC）
+            if aetherVideoOK || inBackground { progressed() } else { lastProgress = Date() }
+            // 正在看的频道每 30 秒截一张，当作列表里的预览图（后台不截）
+            if !inBackground, aetherVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
+                lastSnap = Date()
+                let name = c.name
+                AetherKernel.existing?.snapshot { img in
+                    if let img = img { Thumbs.shared.put(name, img) }
+                }
+            }
+            let res = videoSize.height > 0 ? " · \(Int(videoSize.height))p" : ""
+            setStatus(lineLabel + res)
+        case .buffering(let b):
+            setBuffering(b)
+        case .firstFrame(let w, let h):
+            aetherVideoOK = true
+            progressed()
+            aetherSize(w, h)
+        case .size(let w, let h):
+            aetherSize(w, h)
+        case .codec(let c):
+            aetherCodec = Self.mpvCodec(c)
+            setFormat(StreamFormat(codec: aetherCodec, range: format.range))
+        case .range(let r):
+            let name: String
+            switch r {
+            case "DV": name = "Dolby Vision"
+            case "HDR10+": name = "HDR10"
+            default: name = r
+            }
+            setFormat(StreamFormat(codec: aetherCodec, range: name))
+        case .fps(let f):
+            guard f > 0, let c = channel, var info = store?.nowVideo, info.channel == c.name, abs(info.fps - f) > 0.5 else { return }
+            info.fps = (f * 100).rounded() / 100
+            store?.nowVideo = info
+        case .ended(let err):
+            if !linePlayed { aetherFailed(raw: raw) }   // 一次画面都没出过：可能是引擎不支持，同一条线路换 VLC
+            else { recover(reason: err ? L("线路出错") : L("线路中断")) }
+        }
+    }
+
+    private func aetherSize(_ w: Int, _ h: Int) {
+        let sz = CGSize(width: w, height: h)
+        guard h > 0, sz != videoSize else { return }
+        setVideoSize(sz)
+        if let c = channel {
+            let old = store?.nowVideo
+            let info = VideoInfo(channel: c.name, width: w, height: h, fps: old?.channel == c.name ? (old?.fps ?? 0) : 0)
+            if store?.nowVideo != info { store?.nowVideo = info }
+        }
+    }
+
+    /// AetherEngine 播不了 / 没画面：同一条线路换 VLC 再试，不算换线
+    private func aetherFailed(raw: String) {
+        guard core == .aether, currentURL == raw else { return }
+        aetherBad.insert(raw)
         start(raw)
     }
 
@@ -1055,6 +1197,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         retireSystem()
         stopMPV()
         stopKS()
+        stopAether()
         setFormat(StreamFormat())
         setCore(.vlc)
         if player.media != nil || tapMode {
@@ -1088,6 +1231,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case .system: return (sys?.rate ?? 0) > 0
         case .mpv: return (MPVEngine.existing?.active ?? false) && !(MPVEngine.existing?.paused ?? true)
         case .ks: return (KSEngine.existing?.active ?? false) && !(KSEngine.existing?.paused ?? true)
+        case .aether: return (AetherKernel.existing?.active ?? false) && !(AetherKernel.existing?.paused ?? true)
         case .vlc: return player.isPlaying
         }
     }
@@ -1097,6 +1241,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case .system: sys?.pause()
         case .mpv: MPVEngine.existing?.setPaused(true)
         case .ks: KSEngine.existing?.setPaused(true)
+        case .aether: AetherKernel.existing?.setPaused(true)
         case .vlc: player.pause()
         }
     }
@@ -1106,6 +1251,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case .system: return sys != nil
         case .mpv: return MPVEngine.existing?.active ?? false
         case .ks: return KSEngine.existing?.active ?? false
+        case .aether: return AetherKernel.existing?.active ?? false
         case .vlc: return player.media != nil
         }
     }
@@ -1131,6 +1277,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case .system: sys?.play()
         case .mpv: MPVEngine.existing?.setPaused(false)
         case .ks: KSEngine.existing?.setPaused(false)
+        case .aether: AetherKernel.existing?.setPaused(false)
         case .vlc: player.play()
         }
         pip.setPaused(false)
@@ -1170,6 +1317,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if core == .mpv { MPVEngine.existing?.setVideoEnabled(false) }
         // KSPlayer：后台同样不显示画面，声音继续
         if core == .ks { KSEngine.existing?.setVideoEnabled(false) }
+        // AetherEngine：后台由引擎自己处理（原生路径继续出声，软件路径转纯音频）
+        if core == .aether { AetherKernel.existing?.setVideoEnabled(false) }
         // 继续播声音；画面增强先停掉（后台不能用 GPU），回到前台再恢复
         if tapMode, !pipTap, !autoTap, let c = channel, c.urls.indices.contains(lineIndex) {
             start(c.urls[lineIndex])
@@ -1185,6 +1334,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if core == .mpv && !mpvVideoOK { startedAt = Date() }   // 后台起播的线路：给视频输出重新建立留时间
         KSEngine.existing?.setVideoEnabled(true)
         if core == .ks && !ksVideoOK { startedAt = Date() }
+        if core == .aether { AetherKernel.existing?.setVideoEnabled(true) }
+        if core == .aether && !aetherVideoOK { startedAt = Date() }
         guard channel != nil else { return }
         if resumeOnForeground {
             resumeOnForeground = false
@@ -1286,6 +1437,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         // KSPlayer 4 秒还没出第一帧画面（不管有没有声音）：同一条线路换 VLC 再试一次
         if core == .ks, !ksVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
             ksFailed(raw: u); return
+        }
+        // AetherEngine 4 秒还没出第一帧画面（不管有没有声音）：同一条线路换 VLC 再试一次
+        if core == .aether, !aetherVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
+            aetherFailed(raw: u); return
         }
         // VLC 显示在播但 8 秒还没解出一帧画面（黑屏没声音，录屏里 4K 台出现过）：当作没连上，重连 / 换线
         if core == .vlc, isPlaying, videoSize.height <= 0, !inBackground, Date().timeIntervalSince(startedAt) > 8 {

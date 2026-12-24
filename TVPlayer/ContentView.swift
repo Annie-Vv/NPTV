@@ -18,6 +18,9 @@ struct NPTVApp: App {
 struct RootView: View {
     @EnvironmentObject var store: Store
     @StateObject private var player = PlayerController()
+    /// 影视（点播）：源 / 收藏 / 历史，和点播播放器
+    @StateObject private var vod = VODStore()
+    @StateObject private var vodPlayer = VODPlayer()
     @State private var tab = 0
     @State private var playing: Channel?
     @State private var zapList: [Channel] = []
@@ -34,6 +37,8 @@ struct RootView: View {
             .environment(\.layoutDirection, L10n.isRTL ? .rightToLeft : .leftToRight)
             .environment(\.locale, L10n.locale)
             .preferredColorScheme(store.appearance.scheme)
+            .environmentObject(vod)
+            .environmentObject(vodPlayer)
             .onChange(of: playing?.name) { n in
                 if n != nil { player.screenVisible = true }
                 Thumbs.shared.paused = n != nil || player.pipActive
@@ -42,9 +47,12 @@ struct RootView: View {
             .onChange(of: store.channels.count) { _ in prefetchThumbs() }
             .onChange(of: scenePhase) { ph in
                 switch ph {
-                case .background: player.enterBackground()
+                case .background:
+                    player.enterBackground()
+                    vodPlayer.enterBackground()
                 case .active:
                     player.enterForeground()
+                    vodPlayer.enterForeground()
                     Updater.shared.autoCheckIfNeeded()
                 default: break
                 }
@@ -56,6 +64,12 @@ struct RootView: View {
             }
             .onAppear {
                 player.store = store
+                vodPlayer.store = store
+                // 开始点播前停掉直播（含画中画小窗），两边不会同时出声
+                vodPlayer.stopLive = { [weak p = player] in
+                    guard let p = p, p.channel != nil || p.pipActive else { return }
+                    p.stop()
+                }
                 player.restoreUI = {
                     if playing == nil, let c = player.channel { playing = c }
                 }
@@ -68,6 +82,7 @@ struct RootView: View {
                 guard m != nil else { return }
                 if playing != nil { playing = nil }
                 player.stop()
+                vodPlayer.stop()
             }
             .fullScreenCover(item: $playing, onDismiss: {
                 player.screenVisible = false
@@ -86,6 +101,7 @@ struct RootView: View {
         if #available(iOS 18.0, *) {
             TabView(selection: $tab) {
                 Tab(L("首页"), systemImage: "play.tv.fill", value: 0) { HomeView(open: open, goConfig: goConfig) }
+                Tab(L("影视"), systemImage: "film.fill", value: 4) { VODHomeView() }
                 Tab(L("配置"), systemImage: "list.bullet.rectangle.portrait.fill", value: 1) { ConfigView() }
                 Tab(L("设置"), systemImage: "gearshape.fill", value: 2) { SettingsView() }
                 Tab(value: 3, role: .search) { SearchView(open: open) }
@@ -94,6 +110,7 @@ struct RootView: View {
         } else {
             TabView(selection: $tab) {
                 HomeView(open: open, goConfig: goConfig).tabItem { Label(L("首页"), systemImage: "play.tv.fill") }.tag(0)
+                VODHomeView().tabItem { Label(L("影视"), systemImage: "film.fill") }.tag(4)
                 SearchView(open: open).tabItem { Label(L("搜索"), systemImage: "magnifyingglass") }.tag(3)
                 ConfigView().tabItem { Label(L("配置"), systemImage: "list.bullet.rectangle.portrait.fill") }.tag(1)
                 SettingsView().tabItem { Label(L("设置"), systemImage: "gearshape.fill") }.tag(2)
@@ -107,6 +124,8 @@ struct RootView: View {
     }
 
     private func open(_ c: Channel, _ list: [Channel]) {
+        // 看直播时停掉点播（播放器在后台回收）
+        if vodPlayer.active { vodPlayer.stop() }
         player.store = store
         zapList = list
         player.play(c)

@@ -62,10 +62,18 @@ final class KSEngine {
         onEvent?(ev)
     }
 
-    func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?) {
+    func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?,
+              start: Double = 0, vod: Bool = false, speed: Double = 1) {
         apply(aspect)
-        core.load(url, muted: muted, hwDecode: hwDecode, maxHeight: maxHeight, aspect: aspect?.ratio)
+        core.load(url, muted: muted, hwDecode: hwDecode, maxHeight: maxHeight, aspect: aspect?.ratio,
+                  startAt: start, vod: vod, rate: Float(speed))
     }
+
+    /// 点播：总时长 / 当前位置（秒）
+    var duration: Double { core.duration }
+    var position: Double { core.currentTime }
+    func seek(to t: Double) { core.seek(to: t) }
+    func setSpeed(_ r: Double) { core.setRate(Float(r)) }
 
     func stop() { core.stop() }
     func setMuted(_ m: Bool) { core.setMuted(m) }
@@ -101,8 +109,13 @@ final class KSEngine {
     var onEvent: ((KSEvent) -> Void)?
     var active: Bool { false }
     var paused: Bool { false }
+    var duration: Double { 0 }
+    var position: Double { 0 }
     private init() {}
-    func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?) {}
+    func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?,
+              start: Double = 0, vod: Bool = false, speed: Double = 1) {}
+    func seek(to t: Double) {}
+    func setSpeed(_ r: Double) {}
     func stop() {}
     func setMuted(_ m: Bool) {}
     func setPaused(_ p: Bool) {}

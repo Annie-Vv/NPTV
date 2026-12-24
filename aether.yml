@@ -1,0 +1,97 @@
+# AetherEngine 内核（superuser404notfound/AetherEngine，LGPL-3.0 + App Store 例外；FFmpeg 由 FFmpegBuild
+# 以 AetherLib*.framework 动态库提供，LGPL-2.1+）。由 project.yml 的 include 引入；
+# 想整体关掉这个内核，只要把 project.yml 里 include 的那一行注释掉：App 代码在运行时发现包里没有
+# NPTVAether.framework 就自动只用其他内核，不需要改任何 Swift 代码。
+#
+# - AetherEngine 最低 iOS 17.4，所以单独做成 NPTVAether 动态框架（部署目标 17.4）。
+# - App（iOS 15）只嵌入、不链接它（link: false），也不 import；iOS 17.4+ 运行时 Bundle.load() 加载。
+#   这样 iOS 15/16 的设备启动时不会去加载它，也就不会因为缺少新系统符号而闪退。
+# - 构建工具链：AetherEngine 官方支持 Xcode 27；它每周用 Xcode 26.3（Swift 6.2）做兼容构建（best effort），
+#   NPTV 的 CI（macos-15-intel，最新的 Xcode 26 = 26.3）正好是这一档。所以版本锁死在一个通过了兼容构建的 tag。
+packages:
+  AetherEngine:
+    url: https://github.com/superuser404notfound/AetherEngine
+    exactVersion: 7.85.0
+
+targets:
+  NPTV:
+    dependencies:
+      # 只嵌入不链接：主程序的 load commands 里不会出现 NPTVAether / AetherLib*
+      - target: NPTVAether
+        embed: true
+        link: false
+    postBuildScripts:
+      - name: Embed and check AetherEngine kernel
+        shell: /bin/bash
+        showEnvVars: false
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          FW="$TARGET_BUILD_DIR/$FRAMEWORKS_FOLDER_PATH"
+          AE="$FW/NPTVAether.framework"
+          if [ ! -f "$AE/NPTVAether" ]; then
+            echo "warning: NPTVAether.framework not embedded; the AetherEngine kernel will be unavailable"
+            exit 0
+          fi
+          # 1) AetherEngine 依赖的 FFmpeg 动态框架（AetherLib*.framework）必须在 App 的 Frameworks 里。
+          #    App 不链接 NPTVAether，Xcode 不一定会自动把包里的动态框架嵌进来，这里补上。
+          while IFS= read -r f; do
+            n="$(basename "$f")"
+            if [ ! -d "$FW/$n" ]; then
+              rsync -a --exclude Headers --exclude Modules --exclude PrivateHeaders "$f" "$FW/"
+              echo "embedded $n"
+            fi
+          done < <(find "$BUILT_PRODUCTS_DIR" -maxdepth 2 -type d -name 'AetherLib*.framework' -not -path "$FW/*" 2>/dev/null | sort -u)
+          # 引擎的资源包（静音 Atmos 片段、隐私清单）：放进 NPTVAether.framework，Bundle.module 能找到
+          while IFS= read -r b; do
+            n="$(basename "$b")"
+            if [ ! -d "$AE/$n" ] && [ ! -d "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/$n" ]; then
+              rsync -a "$b" "$AE/"
+              echo "copied $n into NPTVAether.framework"
+            fi
+          done < <(find "$BUILT_PRODUCTS_DIR" -maxdepth 1 -type d -name 'AetherEngine_*.bundle' 2>/dev/null)
+          # 2) NPTVAether 和每个 AetherLib* 用到的 @rpath 库都要在包里，否则 iOS 17.4+ 加载时失败（会退回 VLC，但内核就废了）
+          fail=0
+          for bin in "$AE/NPTVAether" "$FW"/AetherLib*.framework/AetherLib*; do
+            [ -f "$bin" ] || continue
+            for dep in $(xcrun otool -L "$bin" | awk 'NR>1 && $1 ~ /^@rpath\// {print $1}'); do
+              rel="$(echo "$dep" | sed "s#^@rpath/##")"
+              if [ ! -e "$FW/$rel" ]; then echo "error: $(basename "$bin") needs $rel which is not in the app"; fail=1; fi
+            done
+          done
+          # 3) 主程序绝对不能链接 NPTVAether / AetherLib*（否则 iOS 15/16 启动即闪退）
+          if xcrun otool -L "$TARGET_BUILD_DIR/$EXECUTABLE_PATH" | grep -E 'NPTVAether|AetherLib'; then
+            echo "error: the NPTV executable links the AetherEngine kernel; it must only be loaded at runtime"; fail=1
+          fi
+          # 4) 引擎的 FFmpeg 符号必须绑定到 AetherLib*，不能绑到 MobileVLCKit / 其他 FFmpeg
+          if xcrun nm -m "$AE/NPTVAether" | grep -E '\(from (MobileVLCKit|NPTVMPV|Libav[a-z]+)\)'; then
+            echo "error: NPTVAether binds FFmpeg symbols to another player's FFmpeg"; fail=1
+          fi
+          xcrun nm -m "$AE/NPTVAether" | grep -E ' _(avcodec_open2|avformat_open_input) ' || true
+          [ "$fail" = 0 ] || exit 1
+          # 5) 这些框架只在 iOS 17.4+ 运行时才加载；Info.plist 里的 MinimumOSVersion（FFmpegBuild 写的是 26.0）
+          #    改成和 App 一致，避免签名 / 安装工具因为嵌入框架的最低系统高于 App 而拒绝安装到旧系统
+          for p in "$AE/Info.plist" "$FW"/AetherLib*.framework/Info.plist; do
+            [ -f "$p" ] && /usr/libexec/PlistBuddy -c "Set :MinimumOSVersion $IPHONEOS_DEPLOYMENT_TARGET" "$p" 2>/dev/null || true
+          done
+          du -sh "$AE" "$FW"/AetherLib*.framework 2>/dev/null || true
+
+  NPTVAether:
+    type: framework
+    platform: iOS
+    deploymentTarget: "17.4"
+    sources:
+      - path: AetherCore
+    dependencies:
+      - package: AetherEngine
+        product: AetherEngine
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.anniev.tvplayer.aether
+        PRODUCT_NAME: NPTVAether
+        GENERATE_INFOPLIST_FILE: "YES"
+        DEFINES_MODULE: "YES"
+        SKIP_INSTALL: "YES"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @loader_path/Frameworks"

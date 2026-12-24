@@ -32,6 +32,10 @@ public final class KSCore: NSObject {
     private var hwDecode = true
     private var maxHeight = -1
     private var aspect: CGFloat?
+    /// 点播：大缓冲、精确跳转、从上次位置开始
+    private var vod = false
+    private var startAt: Double = 0
+    private var rate: Float = 1
     private var gotFrame = false
     private var opened = false
     private var lastTime = -1.0
@@ -70,7 +74,11 @@ public final class KSCore: NSObject {
     // MARK: 控制（主线程调用；全部不等待网络 / 解码线程）
 
     /// 起播一条线路。已有播放器时直接 replace（旧线路在 KSPlayer 的后台队列里关闭）。
-    public func load(_ urlString: String, muted m: Bool, hwDecode hw: Bool, maxHeight mh: Int, aspect a: CGFloat?) {
+    public func load(_ urlString: String, muted m: Bool, hwDecode hw: Bool, maxHeight mh: Int, aspect a: CGFloat?,
+                     startAt st: Double = 0, vod v: Bool = false, rate r: Float = 1) {
+        vod = v
+        startAt = st
+        rate = r
         guard let url = URL(string: urlString) else {
             onEvent?(.ended(error: true))
             return
@@ -96,6 +104,7 @@ public final class KSCore: NSObject {
         guard let p = player else { return }
         p.isMuted = m
         p.playbackVolume = 1
+        p.playbackRate = rate
         attachView()
         p.prepareToPlay()
         startPoll()
@@ -141,6 +150,30 @@ public final class KSCore: NSObject {
         layoutVideo()
     }
 
+    /// 点播：总时长 / 当前位置（秒；直播为 0）
+    public var duration: Double {
+        guard active, let p = player else { return 0 }
+        let d = p.duration
+        return d.isFinite ? max(d, 0) : 0
+    }
+
+    public var currentTime: Double {
+        guard active, let p = player else { return 0 }
+        let t = p.currentPlaybackTime
+        return t.isFinite ? max(t, 0) : 0
+    }
+
+    /// 点播：跳到第几秒（KSPlayer 在自己的队列里 seek，主线程不等）
+    public func seek(to t: Double) {
+        guard active, let p = player else { return }
+        p.seek(time: max(t, 0)) { _ in }
+    }
+
+    public func setRate(_ r: Float) {
+        rate = r
+        player?.playbackRate = r
+    }
+
     public enum Fill { case fit, fill, stretch }
     public var fill: Fill = .fit { didSet { layoutVideo() } }
 
@@ -163,16 +196,17 @@ public final class KSCore: NSObject {
         o.asynchronousDecompression = false
         o.videoDisable = false
         o.isSecondOpen = true
-        o.preferredForwardBufferDuration = 1.0
-        o.maxBufferDuration = 12
-        o.isAccurateSeek = false
+        o.preferredForwardBufferDuration = vod ? 3.0 : 1.0
+        o.maxBufferDuration = vod ? 60 : 12
+        o.isAccurateSeek = vod
+        o.startPlayTime = vod ? startAt : 0
         o.autoSelectEmbedSubtitle = false
         o.registerRemoteControll = false         // 锁屏 / 控制中心由 NPTV 自己管
         o.canStartPictureInPictureAutomaticallyFromInline = false
         o.videoAdaptable = maxHeight <= 0        // 有分辨率上限时不自动升档
         // 探测：最多读 1 MB / 1 秒就开始播（默认 5 MB / 5 秒），换台更快
-        o.probesize = 1_000_000
-        o.maxAnalyzeDuration = 1_000_000
+        o.probesize = vod ? 5_000_000 : 1_000_000
+        o.maxAnalyzeDuration = vod ? 3_000_000 : 1_000_000
         // 和系统播放器一样的 UA（部分 CDN 拦截 FFmpeg / KSPlayer 默认 UA）
         o.userAgent = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
         // 网络：读超时 8 秒报错（交给 NPTV 换线），断流自动重连，重连最多等 2 秒
