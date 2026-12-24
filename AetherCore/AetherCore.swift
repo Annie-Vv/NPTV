@@ -44,7 +44,8 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
     @objc(view) public let view: UIView
     @objc(onEvent) public var onEvent: ((Int, Double, Double, String) -> Void)?
     @objc(active) public private(set) var active = false
-    @objc(paused) public private(set) var paused = false
+    private var pausedState = false
+    @objc(paused) public var paused: Bool { pausedState }
     @objc(ready) public var ready: Bool { engine != nil }
     @objc(engineVersion) public var engineVersion: String { AetherEngine.version }
 
@@ -222,7 +223,7 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
         lastH = 0
         retunes = 0
         retuning = false
-        paused = false
+        pausedState = false
         active = true
         view.isHidden = false
         e.volume = m ? 0 : 1
@@ -258,7 +259,7 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
     @objc(stop) public func stop() {
         generation += 1
         active = false
-        paused = false
+        pausedState = false
         retuning = false
         guard let e = engine else { return }
         e.volume = 0
@@ -272,7 +273,7 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
 
     @objc(setPaused:) public func setPaused(_ p: Bool) {
         guard active, let e = engine else { return }
-        paused = p
+        pausedState = p
         if p { e.pause() } else { e.play() }
     }
 
