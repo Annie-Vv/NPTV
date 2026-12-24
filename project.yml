@@ -55,6 +55,8 @@ targets:
         SKIP_INSTALL: "YES"
         TARGETED_DEVICE_FAMILY: "1,2"
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @loader_path/Frameworks"
+        # MPVKit 的静态库（libass / MoltenVK / FFmpeg 等）需要的系统库，SPM 没自动带上
+        OTHER_LDFLAGS: "$(inherited) -framework UIKit -framework CoreText -framework CoreGraphics -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework CoreAudio -framework CoreImage -framework AudioToolbox -framework AVFoundation -framework VideoToolbox -framework Metal -framework MetalKit -framework QuartzCore -framework IOSurface -framework Security -framework Foundation -framework OpenGLES -framework GameController -framework Accelerate -lz -lbz2 -liconv -lc++ -lxml2 -lresolv"
   NPTVWidget:
     type: app-extension
     platform: iOS
