@@ -112,7 +112,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     private func setPlaying(_ v: Bool) { if isPlaying != v { isPlaying = v } }
     private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
-    private func setVideoSize(_ v: CGSize) { if videoSize != v { videoSize = v } }
+    private func setVideoSize(_ v: CGSize) {
+        if videoSize != v { noteSize(v); videoSize = v }
+    }
     private func setPosition(_ p: Double) {
         guard !scrubbing, p.isFinite else { return }
         if abs(position - p) >= 0.25 { position = p }
@@ -142,7 +144,19 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         resumeOnForeground = false
         tried = []
         chain = makeChain(s)
+        VODLog.i("播放", "开始：\(t) \(sub)" + (start > 1 ? " · 从 \(Self.timeText(start)) 续播" : "") + " · 内核顺序 " + chain.map { Self.coreName($0) }.joined(separator: " → "))
+        VODLog.i("播放", "地址：\(VODLog.short(s))")
         startNext()
+    }
+
+    nonisolated static func coreName(_ c: Core) -> String {
+        switch c {
+        case .vlc: return "VLC"
+        case .system: return "系统"
+        case .mpv: return "MPV"
+        case .aether: return "Aether"
+        case .ks: return "KSPlayer"
+        }
     }
 
     /// 内核顺序：首选 → VLC → 系统（HTTP）→ MPV → KSPlayer
@@ -181,6 +195,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             return
         }
         tried.append(c)
+        VODLog.i("播放", "使用 \(Self.coreName(c)) 内核起播")
         start(c, s)
     }
 
@@ -310,11 +325,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func vlcState() {
         guard core == .vlc, active else { return }
         switch vlc.state {
-        case .error: played ? interrupted() : engineFailed()
+        case .error: played ? interrupted("VLC 报错") : engineFailed("VLC 报错")
         case .ended:
-            if !played { engineFailed() }
+            if !played { engineFailed("VLC 没开始播放就结束了") }
             else if duration <= 0 || nearEnd { finished() }
-            else { interrupted() }
+            else { interrupted("VLC 提前结束") }
         case .buffering: setBuffering(!isPlaying)
         case .paused: setPlaying(false)
         default: break
@@ -325,6 +340,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard core == .vlc, active else { return }
         let s = vlc.videoSize
         if s.height > 0 { videoOK = true; setVideoSize(s) }
+    }
+
+    private func noteSize(_ s: CGSize) {
+        guard s.height > 0, videoSize.height <= 0 else { return }
+        VODLog.i("播放", "画面 \(Int(s.width))×\(Int(s.height))（\(Self.coreName(core))）")
     }
 
     // MARK: 系统内核
@@ -375,10 +395,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     self.finished()
                 }
             },
-            nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] _ in
+            nc.addObserver(forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main) { [weak self] n in
+                let why = (n.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error)?.localizedDescription ?? "未知原因"
                 Task { @MainActor in
                     guard let self = self, self.core == .system, self.url == raw else { return }
-                    self.played ? self.interrupted() : self.engineFailed()
+                    self.played ? self.interrupted("系统内核中断：" + why) : self.engineFailed("系统内核失败：" + why)
                 }
             },
         ]
@@ -388,7 +409,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     private func sysStatus(_ st: AVPlayerItem.Status, raw: String, start: Double) {
         guard core == .system, url == raw, let p = sys else { return }
-        if st == .failed { engineFailed(); return }
+        if st == .failed {
+            engineFailed("系统内核无法打开：" + (p.currentItem?.error?.localizedDescription ?? "未知原因"))
+            return
+        }
         if st == .readyToPlay, start > 1, !played {
             p.seek(to: CMTime(seconds: start, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: CMTime(seconds: 1, preferredTimescale: 600))
         }
@@ -434,9 +458,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if h > 0 { videoOK = true; setVideoSize(CGSize(width: w, height: h)) }
         case .video(let on): if on { videoOK = true }
         case .ended(let err):
-            if !played { engineFailed() }
+            if !played { engineFailed("\(Self.coreName(core)) " + (err ? "报错" : "没开始播放就结束了")) }
             else if !err && (duration <= 0 || nearEnd) { finished() }
-            else { interrupted() }
+            else { interrupted("\(Self.coreName(core)) " + (err ? "报错" : "提前结束")) }
         default: break
         }
     }
@@ -457,9 +481,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             videoOK = true
             if h > 0 { setVideoSize(CGSize(width: w, height: h)) }
         case .ended(let err):
-            if !played { engineFailed() }
+            if !played { engineFailed("\(Self.coreName(core)) " + (err ? "报错" : "没开始播放就结束了")) }
             else if !err && (duration <= 0 || nearEnd) { finished() }
-            else { interrupted() }
+            else { interrupted("\(Self.coreName(core)) " + (err ? "报错" : "提前结束")) }
         default: break
         }
     }
@@ -526,15 +550,15 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let idle = Date().timeIntervalSince(lastProgress)
         if !played {
             // 12 秒没起播：换内核（同一个地址、同一位置）
-            if since > 12 { engineFailed(); return }
+            if since > 12 { engineFailed("12 秒没起播"); return }
         } else {
             // 有声音没画面：换内核（后台不判断；纯音频文件不会走到这里，因为别的内核也没画面时最后会停在最后一个内核）
             if !videoOK, !inBackground, since > 8, chain.contains(where: { !tried.contains($0) }), duration > 0 {
                 pendingStart = position
-                engineFailed()
+                engineFailed("有声音但 8 秒没有画面")
                 return
             }
-            if idle > 25 { interrupted(); return }
+            if idle > 25 { interrupted("25 秒没有进度"); return }
             setBuffering(idle > 1.5)
         }
         if Date().timeIntervalSince(lastSave) >= 5, played, duration > 0 {
@@ -549,6 +573,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         syncAudioGate()
         if !played {
             played = true
+            VODLog.i("播放", "起播成功：\(Self.coreName(core))，用时 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒")
             reconnects = 0
             setPlaying(true)
             setBuffering(false)
@@ -560,16 +585,19 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     /// 起播失败：同一地址换下一个内核
-    private func engineFailed() {
+    private func engineFailed(_ why: String = "") {
         guard active else { return }
+        let next = chain.first(where: { !tried.contains($0) })
+        VODLog.w("播放", "\(Self.coreName(core)) 失败" + (why.isEmpty ? "" : "（\(why)）") + (next.map { "，换 \(Self.coreName($0))" } ?? ""))
         if played { pendingStart = position }
         startNext()
     }
 
     /// 播放中断：原内核从当前位置重连，3 次后换内核
-    private func interrupted() {
+    private func interrupted(_ why: String = "") {
         guard active, let s = url else { return }
         pendingStart = position
+        VODLog.w("播放", "播放中断" + (why.isEmpty ? "" : "（\(why)）") + " · 位置 \(Self.timeText(position))" + (reconnects < 3 ? " · 第 \(reconnects + 1) 次重连" : " · 重连 3 次都失败，换内核"))
         if reconnects < 3 {
             reconnects += 1
             start(core, s)
@@ -582,6 +610,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func finished() {
         guard active, !endedFired else { return }
         endedFired = true
+        VODLog.i("播放", "播放完毕")
         setPlaying(false)
         setBuffering(false)
         if duration > 0 { onProgress?(duration, duration) }
@@ -589,6 +618,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func fail(_ msg: String) {
+        VODLog.e("播放", msg)
         teardown()
         timer?.invalidate()
         errorText = msg
@@ -598,6 +628,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     /// 地址解析失败等：显示提示（不起播）
     func showError(_ msg: String, title t: String, subtitle sub: String) {
+        VODLog.e("播放", "\(t) \(sub)：\(msg)")
         stopLive?()
         teardown()
         timer?.invalidate()
@@ -700,6 +731,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 手动换内核：从当前位置用指定内核重新播放
     func use(_ c: Core) {
         guard let s = url else { return }
+        VODLog.i("播放", "手动切换到 \(Self.coreName(c))")
         if played || position > 0 { pendingStart = position }
         reconnects = 0
         errorText = nil
@@ -711,6 +743,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 出错后重试：所有内核从头再试一遍（从出错位置继续）
     func retry() {
         guard let s = url else { return }
+        VODLog.i("播放", "手动重试")
         pendingStart = position
         errorText = nil
         reconnects = 0

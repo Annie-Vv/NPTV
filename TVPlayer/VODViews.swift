@@ -295,6 +295,7 @@ struct VODHomeView: View {
                             NavigationLink { VODSearchView() } label: { headerIcon("magnifyingglass") }
                             NavigationLink { VODLibraryView() } label: { headerIcon("clock.arrow.circlepath") }
                             NavigationLink { VODSourcesView() } label: { headerIcon("slider.horizontal.3") }
+                            NavigationLink { VODLogView() } label: { headerIcon("doc.text.magnifyingglass") }
                         }
                     }
                     if vod.enabledSources.isEmpty {

@@ -24,16 +24,27 @@ enum VODService {
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         if range { req.setValue("bytes=0-4095", forHTTPHeaderField: "Range") }
+        let t0 = Date()
         do {
             let (d, r) = try await session.data(for: req)
             guard let h = r as? HTTPURLResponse else { throw VODError.network("no response") }
             guard (200..<400).contains(h.statusCode) else { throw VODError.http(h.statusCode) }
+            VODLog.i("网络", "\(h.statusCode) · \(VODLog.ms(t0)) ms · \(d.count) 字节 · \(VODLog.short(url))")
             return (d, h)
         } catch let e as VODError {
+            VODLog.e("网络", "\(describe(e)) · \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
             throw e
         } catch let e as URLError {
+            if e.code == .cancelled {
+                VODLog.w("网络", "已取消 · \(VODLog.short(url))")
+            } else {
+                VODLog.e("网络", "\(e.code == .timedOut ? "超时" : e.localizedDescription)（\(e.code.rawValue)）· \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
+            }
             if e.code == .timedOut { throw VODError.timeout }
             throw VODError.network(e.localizedDescription)
+        } catch {
+            VODLog.e("网络", "\(error) · \(VODLog.short(url))")
+            throw error
         }
     }
 
@@ -54,7 +65,14 @@ enum VODService {
     private static func page(_ s: VODSource, _ url: URL?, timeout: TimeInterval = 12) async throws -> VODPage {
         guard let u = url else { throw VODError.badURL }
         let (d, _) = try await get(u, timeout: timeout)
-        return try CMSParser.parse(d, sourceID: s.id)
+        do {
+            let p = try CMSParser.parse(d, sourceID: s.id)
+            VODLog.i("接口", "\(s.name)：\(p.items.count) 部 · 分类 \(p.categories.count) 个 · 第 \(p.page)/\(p.pageCount) 页 · 共 \(p.total)")
+            return p
+        } catch {
+            VODLog.e("接口", "\(s.name)：返回内容解析失败（\(describe(error))）· 内容开头：\(VODLog.preview(d))")
+            throw error
+        }
     }
 
     /// 分类（ac=list）。有的接口分类列表很慢，失败时返回空数组，界面照样能看“最新”
@@ -137,6 +155,11 @@ enum VODService {
                     for _ in 0..<maxConcurrent { if let s = it.next() { add(s) } }
                     for await hit in g {
                         if Task.isCancelled { break }
+                        if let err = hit.error {
+                            VODLog.w("搜索", "「\(keyword)」\(hit.source.name)：失败（\(err)）· \(hit.ms) ms")
+                        } else {
+                            VODLog.i("搜索", "「\(keyword)」\(hit.source.name)：\(hit.items.count) 个结果 · \(hit.ms) ms")
+                        }
                         cont.yield(hit)
                         if let s = it.next() { add(s) }
                     }
@@ -160,15 +183,43 @@ enum VODService {
     /// 4. 都不行：.failed（界面提示“此集需要解析，无法直接播放”）
     static func resolve(_ raw: String, parses: [VODParse], timeout: TimeInterval = 8) async -> Resolved {
         let url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if MediaURL.looksLikeMedia(url) { return .media(url) }
+        if MediaURL.looksLikeMedia(url) {
+            VODLog.i("地址", "直链，直接播放：\(VODLog.short(url))")
+            return .media(url)
+        }
+        VODLog.i("地址", "不是直链，先探测：\(VODLog.short(url))")
         if let u = URL(string: url), url.lowercased().hasPrefix("http") {
-            if let r = try? await probe(u, timeout: timeout) { return .media(r) }
+            do {
+                if let r = try await probe(u, timeout: timeout) {
+                    VODLog.i("地址", "探测得到视频地址：\(VODLog.short(r))")
+                    return .media(r)
+                }
+                VODLog.w("地址", "探测：返回的不是视频，页面里也没找到视频地址")
+            } catch {
+                VODLog.w("地址", "探测失败：\(describe(error))")
+            }
+        } else {
+            VODLog.w("地址", "地址不是 http(s)，无法探测")
         }
-        for p in parses where p.enabled {
+        let enabled = parses.filter { $0.enabled }
+        if enabled.isEmpty { VODLog.w("地址", "没有可用的解析接口") }
+        for p in enabled {
             let full = p.url + url
-            guard let pu = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full) else { continue }
-            if let r = try? await viaParse(pu, timeout: timeout) { return .media(r) }
+            guard let pu = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full) else {
+                VODLog.w("地址", "解析接口地址无效：\(VODLog.short(full))")
+                continue
+            }
+            do {
+                if let r = try await viaParse(pu, timeout: timeout) {
+                    VODLog.i("地址", "解析接口成功：\(VODLog.short(r))")
+                    return .media(r)
+                }
+                VODLog.w("地址", "解析接口没返回视频地址：\(VODLog.short(p.url))")
+            } catch {
+                VODLog.w("地址", "解析接口失败（\(describe(error))）：\(VODLog.short(p.url))")
+            }
         }
+        VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
         return .failed
     }
 
@@ -220,8 +271,20 @@ enum VODService {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         // 很多配置站只认 TVBox 的 okhttp UA
         req.setValue("okhttp/3.12.13", forHTTPHeaderField: "User-Agent")
-        let (d, r) = try await session.data(for: req)
-        if let h = r as? HTTPURLResponse, !(200..<400).contains(h.statusCode) { throw VODError.http(h.statusCode) }
-        return d
+        let t0 = Date()
+        do {
+            let (d, r) = try await session.data(for: req)
+            if let h = r as? HTTPURLResponse, !(200..<400).contains(h.statusCode) {
+                VODLog.e("配置", "HTTP \(h.statusCode) · \(VODLog.short(url))")
+                throw VODError.http(h.statusCode)
+            }
+            VODLog.i("配置", "下载 \(d.count) 字节 · \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
+            return d
+        } catch let e as VODError {
+            throw e
+        } catch {
+            VODLog.e("配置", "下载失败（\(error.localizedDescription)）· \(VODLog.short(url))")
+            throw error
+        }
     }
 }

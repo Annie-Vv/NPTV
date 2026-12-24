@@ -2,6 +2,14 @@
 
 enum L10nVOD {
     static func add(_ t: inout [String: [String]]) {
+        if t["影视运行日志"] == nil { t["影视运行日志"] = ["影視運行日誌", "VOD Log"] }
+        if t["警告和错误"] == nil { t["警告和错误"] = ["警告和錯誤", "Warnings & Errors"] }
+        if t["暂无日志"] == nil { t["暂无日志"] = ["暫無日誌", "No log yet"] }
+        if t["清空日志？"] == nil { t["清空日志？"] = ["清空日誌？", "Clear the log?"] }
+        if t["查看日志"] == nil { t["查看日志"] = ["查看日誌", "View Log"] }
+        if t["错误"] == nil { t["错误"] = ["錯誤", "Error"] }
+        if t["警告"] == nil { t["警告"] = ["警告", "Warning"] }
+        if t["关闭"] == nil { t["关闭"] = ["關閉", "Close"] }
         if t["%@ 个可用影视源，已跳过 %@ 个安卓插件源"] == nil { t["%@ 个可用影视源，已跳过 %@ 个安卓插件源"] = ["%@ 個可用影視源，已略過 %@ 個安卓外掛源", "%@ usable VOD sources, skipped %@ Android plugin sources"] }
         if t["%@ 个已存在，未重复添加"] == nil { t["%@ 个已存在，未重复添加"] = ["%@ 個已存在，未重複新增", "%@ already exist, not added again"] }
         if t["%@ 个结果"] == nil { t["%@ 个结果"] = ["%@ 個結果", "%@ results"] }

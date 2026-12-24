@@ -63,6 +63,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         let sub = subtitle
         let start = resume ? v.resumePosition(item: item, episode: e, lineName: lineName) : 0
         let parses = v.parses.filter { $0.enabled }
+        VODLog.i("选集", "\(item.name) · \(lineName) · \(ep.name)" + (start > 1 ? " · 上次看到 \(VODPlayer.timeText(start))" : ""))
         task?.cancel()
         resolving = true
         p.preparing(title: title, subtitle: sub)
@@ -152,6 +153,7 @@ struct VODPlayerScreen: View {
     @State private var showEpisodes = false
     @State private var fit: FitMode = .fit
     @State private var started = false
+    @State private var showLog = false
 
     private var land: Bool { vSize == .compact }
 
@@ -342,8 +344,10 @@ struct VODPlayerScreen: View {
                     Button { session.next() } label: { pill(L("下一集"), "forward.end") }
                 }
             }
+            Button { showLog = true } label: { pill(L("查看日志"), "doc.text.magnifyingglass") }
         }
         .padding(20)
+        .sheet(isPresented: $showLog) { VODLogSheet() }
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.black.opacity(0.6)))
     }
 
