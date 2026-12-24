@@ -1156,6 +1156,12 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if core == .mpv, isPlaying, !mpvVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
             mpvFailed(raw: u); return
         }
+        // VLC 显示在播但 8 秒还没解出一帧画面（黑屏没声音，录屏里 4K 台出现过）：当作没连上，重连 / 换线
+        if core == .vlc, isPlaying, videoSize.height <= 0, !inBackground, Date().timeIntervalSince(startedAt) > 8 {
+            startedAt = Date()
+            recover(reason: L("没有画面"))
+            return
+        }
         // 起播 8 秒没画面、或播放中卡住 8 秒：马上换下一条线路
         if !isPlaying && Date().timeIntervalSince(startedAt) > 8 { recover(reason: L("连接超时")) }
         else if isPlaying && idle > 5 && linePlayed && Date().timeIntervalSince(lastReconnect) > 45 { recover(reason: L("画面卡住")) }

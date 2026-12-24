@@ -31,25 +31,49 @@ final class MPVMetalLayer: CAMetalLayer {
     }
 }
 
-final class MPVView: UIView {
+/// mpv 真正画画面的 Metal 视图。尺寸固定 1280×720pt（2x = 2560×1440 像素），不跟着横竖屏变：
+/// mpv 的 MoltenVK 交换链只在换节目时才按图层大小重建，旋转屏幕后图层变了它不知道，
+/// 画面会按旧尺寸缩在左上角。尺寸不变就没有这个问题，缩放交给外层视图的 transform。
+final class MPVRenderView: UIView {
+    static let size = CGSize(width: 1280, height: 720)
     override class var layerClass: AnyClass { MPVMetalLayer.self }
     var metalLayer: MPVMetalLayer { layer as! MPVMetalLayer }
 
     override init(frame: CGRect) {
-        super.init(frame: frame)
+        super.init(frame: CGRect(origin: .zero, size: Self.size))
         backgroundColor = .black
         isUserInteractionEnabled = false
-        contentScaleFactor = UIScreen.main.nativeScale
-        metalLayer.contentsScale = UIScreen.main.nativeScale
+        contentScaleFactor = 2
+        metalLayer.contentsScale = 2
         metalLayer.framebufferOnly = true
         metalLayer.backgroundColor = UIColor.black.cgColor
+        metalLayer.drawableSize = CGSize(width: Self.size.width * 2, height: Self.size.height * 2)
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
+/// 外层容器：跟随播放区域大小，把固定尺寸的 MPVRenderView 拉伸铺满（两者都是 16:9，不变形）
+final class MPVView: UIView {
+    let render = MPVRenderView(frame: .zero)
+    var metalLayer: MPVMetalLayer { render.metalLayer }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        isUserInteractionEnabled = false
+        addSubview(render)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        let s = metalLayer.contentsScale
-        metalLayer.drawableSize = CGSize(width: bounds.width * s, height: bounds.height * s)
+        let s = MPVRenderView.size
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        render.transform = .identity
+        render.bounds = CGRect(origin: .zero, size: s)
+        render.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        render.transform = CGAffineTransform(scaleX: bounds.width / s.width, y: bounds.height / s.height)
     }
 }
 
