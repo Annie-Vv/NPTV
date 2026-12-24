@@ -61,7 +61,7 @@ public final class MPVCore {
     /// 启动事件线程；handler 在这个线程上按顺序调用
     public func startEvents(_ handler: @escaping (Event) -> Void) {
         let h = handle
-        let t = Thread { _ in MPVCore.loop(h, handler) }
+        let t = Thread { MPVCore.loop(h, handler) }
         t.name = "mpv-events"
         t.qualityOfService = .userInitiated
         t.start()
