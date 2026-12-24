@@ -260,9 +260,10 @@ final class MPVEngine {
         position = start
         set("start", start > 1 ? String(format: "%.1f", start) : "none")
         set("speed", String(format: "%.2f", speed))
-        set("demuxer-readahead-secs", vod ? "30" : "5")
-        set("demuxer-max-bytes", vod ? "150MiB" : "32MiB")
-        set("demuxer-max-back-bytes", vod ? "50MiB" : "4MiB")
+        // 点播：预读 20 秒、最多 50 MiB（够流畅，又不过度占内存、流量和电量）
+        set("demuxer-readahead-secs", vod ? "20" : "5")
+        set("demuxer-max-bytes", vod ? "50MiB" : "32MiB")
+        set("demuxer-max-back-bytes", vod ? "16MiB" : "4MiB")
         setMuted(m)
         set("volume", "100")
         set("hwdec", hwDecode ? "videotoolbox" : "no")

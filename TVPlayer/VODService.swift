@@ -325,7 +325,7 @@ enum VODService {
             url = r.url
             extra = r.header
             if !r.parse {
-                // parse = 0：直接播放（不管扩展名）。不在这里等预检：m3u8 由本地加速检查，其他格式边播边预检
+                // parse = 0：直接播放（不管扩展名）。不在这里等预检：m3u8 由预解析取播放列表时判断，其他格式边播边预检
                 return .media(VODPlayable(url: url, headers: VODPreflight.headers(referer: nil, extra: extra), verified: false))
             }
             VODLog.i("地址", "远程爬虫要求解析：\(VODLog.short(url))")
@@ -335,7 +335,7 @@ enum VODService {
                 VODLog.i("地址", "直链（非 HTTP），直接播放：\(VODLog.short(url))")
                 return .media(VODPlayable(url: url))
             }
-            // 不再先等预检（以前要多等 1～4 秒）：m3u8 由本地加速取列表时顺便判断，其他格式边播边预检
+            // 不再先等预检（以前要多等 1～4 秒）：m3u8 由预解析取播放列表时顺便判断，其他格式边播边预检
             VODLog.i("地址", "直链，直接起播：\(VODLog.short(url))")
             return .media(VODPlayable(url: url, headers: VODPreflight.headers(referer: nil, extra: extra), verified: false))
         }
@@ -403,7 +403,7 @@ enum VODService {
         guard !cands.isEmpty else { return nil }
         VODLog.i("地址", "页面里找到 \(cands.count) 个视频地址：" + cands.map { VODLog.short($0) }.joined(separator: " | "))
         let hdr = VODPreflight.headers(referer: VODPreflight.origin(base.absoluteString), extra: extra)
-        // 只有一个地址：不用挑，直接交给播放（m3u8 由本地加速判断能不能用）
+        // 只有一个地址：不用挑，直接交给播放（m3u8 由预解析判断能不能用）
         if cands.count == 1 { return VODPlayable(url: cands[0], headers: hdr, verified: false) }
         guard let best = await VODPreflight.firstWorking(cands, headers: hdr) else {
             VODLog.w("地址", "页面里的 \(cands.count) 个视频地址预检都不可用")

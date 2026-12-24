@@ -203,17 +203,18 @@ public final class KSCore: NSObject {
         o.asynchronousDecompression = false
         o.videoDisable = false
         o.isSecondOpen = true
-        o.preferredForwardBufferDuration = vod ? 3.0 : 1.0
-        o.maxBufferDuration = vod ? 60 : 12
+        // 点播：缓冲 2 秒就开播；最多缓冲 30 秒（内存、流量、耗电都更省）
+        o.preferredForwardBufferDuration = vod ? 2.0 : 1.0
+        o.maxBufferDuration = vod ? 30 : 12
         o.isAccurateSeek = vod
         o.startPlayTime = vod ? startAt : 0
         o.autoSelectEmbedSubtitle = false
         o.registerRemoteControll = false         // 锁屏 / 控制中心由 NPTV 自己管
         o.canStartPictureInPictureAutomaticallyFromInline = false
         o.videoAdaptable = maxHeight <= 0        // 有分辨率上限时不自动升档
-        // 探测：最多读 1 MB / 1 秒就开始播（默认 5 MB / 5 秒），换台更快
-        o.probesize = vod ? 5_000_000 : 1_000_000
-        o.maxAnalyzeDuration = vod ? 3_000_000 : 1_000_000
+        // 探测：最多读 1 MB / 1 秒就开始播（默认 5 MB / 5 秒），起播更快（点播、直播都一样）
+        o.probesize = 1_000_000
+        o.maxAnalyzeDuration = 1_000_000
         // 和系统播放器一样的 UA（部分 CDN 拦截 FFmpeg / KSPlayer 默认 UA）
         o.userAgent = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
         // 网络：读超时 8 秒报错（交给 NPTV 换线），断流自动重连，重连最多等 2 秒
@@ -229,6 +230,7 @@ public final class KSCore: NSObject {
             // 很多资源站的片段没有扩展名或伪装成图片，会报 can't open input；放开限制（旧版 FFmpeg 不认识这两个选项会忽略）
             o.formatContextOptions["allowed_extensions"] = "ALL"
             o.formatContextOptions["extension_picky"] = 0
+            // 片段连接复用：FFmpeg 的 HLS 默认已开（http_persistent），不另设 multiple_requests（KSPlayer 注明它会让部分网盘链接放不了）
         }
         // 点播请求头：User-Agent 替换默认值；Referer 和其他头走 FFmpeg 的 headers 选项
         // （KSOptions.referer 会写成 "Referer: xxx" 的 referer 值，FFmpeg 会再加一次前缀，所以不用它）
