@@ -1,9 +1,9 @@
 {
-  "version": "1.7.8",
-  "build": 21,
-  "minBuild": 21,
+  "version": "1.8.4",
+  "build": 27,
+  "minBuild": 27,
   "force": true,
-  "notes": "• 新增 KSPlayer 播放内核（设置 › 播放内核 可选），播不了自动换回 VLC\n• MPV 横屏画面、4K 黑屏自动恢复等修复",
+  "notes": "• 新增影视：支持苹果CMS源、TVBox配置导入、搜索、收藏、历史、续播\n• 影视直连播放，起播更快，自动跳过插播广告，卡顿自动重连/换线路\n• 影视运行日志、源一键检测\n• 新增 AetherEngine 播放内核（直播和影视均可选）",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "date": "2026-12-24"
+  "date": "2026-12-25"
 }
