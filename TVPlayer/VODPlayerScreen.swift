@@ -497,7 +497,7 @@ struct VODPlayerScreen: View {
         case .vlc: return "VLC"
         case .system: return L("系统")
         case .mpv: return "MPV"
-        case .aether: return "Aether"
+        case .aether: return "AetherEngine"
         case .ks: return "KSPlayer"
         }
     }

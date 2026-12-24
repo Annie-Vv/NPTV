@@ -17,7 +17,7 @@ enum AetherEvent {
     case codec(String)
     case fps(Double)
     case range(String)           // 动态范围：HDR10 / HDR10+ / HLG / DV，SDR 为空
-    case ended(error: Bool)      // error = 打不开 / 出错；false = 流断了
+    case ended(error: Bool)      // error = 打不开 / 出错；false = 流断了（点播：播完）
 }
 
 /// 和 NPTVAether 框架里同名的 Objective-C 协议（选择子必须一字不差，见 AetherCore/AetherCore.swift）
@@ -37,6 +37,13 @@ protocol NPTVAetherCoreAPI: NSObjectProtocol {
     @objc(setVideoEnabled:) func setVideoEnabled(_ on: Bool)
     @objc(setFillMode:) func setFillMode(_ mode: Int)
     @objc(snapshot:) func snapshot(_ done: @escaping (UIImage?) -> Void)
+    // 点播（1.8.4 起）
+    @objc(nptvLoadVODURL:muted:headers:startAt:speed:) func loadVOD(url: String, muted: Bool, headers: [String: String], startAt: Double, speed: Double)
+    @objc(nptvSeekTo:) func seekTo(_ seconds: Double)
+    @objc(nptvSetSpeed:) func setSpeed(_ speed: Double)
+    @objc(nptvMediaPosition) var mediaPosition: Double { get }
+    @objc(nptvMediaDuration) var mediaDuration: Double { get }
+    @objc(nptvMaxSpeed) var maxSpeed: Double { get }
 }
 
 @MainActor
@@ -78,6 +85,11 @@ final class AetherKernel {
     /// 能不能用：包里有框架、系统 ≥ 17.4、之前没有加载失败
     nonisolated static var available: Bool { !failed && osSupported && bundled }
 
+    /// 框架带点播接口（加载后才知道；没加载前按“有”算，加载后发现没有就退回别的内核）
+    nonisolated(unsafe) private(set) static var vodSupported = true
+    /// 影视能不能用这个内核
+    nonisolated static var vodAvailable: Bool { available && vodSupported }
+
     private static func loadCore() -> NPTVAetherCoreAPI? {
         guard #available(iOS 17.4, *) else { return nil }
         guard let dir = Bundle.main.privateFrameworksPath,
@@ -101,6 +113,11 @@ final class AetherKernel {
             NSLog("[NPTV] NPTVAetherCore missing \(s)")
             return nil
         }
+        // 点播接口（1.8.4 新增）：缺了只影响影视，直播照常
+        let vodSels = ["nptvLoadVODURL:muted:headers:startAt:speed:", "nptvSeekTo:", "nptvSetSpeed:",
+                       "nptvMediaPosition", "nptvMediaDuration", "nptvMaxSpeed"]
+        vodSupported = vodSels.allSatisfy { obj.responds(to: NSSelectorFromString($0)) }
+        if !vodSupported { NSLog("[NPTV] NPTVAetherCore has no VOD interface") }
         let core: NPTVAetherCoreAPI = (obj as? NPTVAetherCoreAPI) ?? unsafeBitCast(obj, to: NPTVAetherCoreAPI.self)
         guard core.ready else {
             NSLog("[NPTV] AetherEngine init failed")
@@ -116,6 +133,8 @@ final class AetherKernel {
     var active: Bool { core.active }
     var paused: Bool { core.paused }
     var version: String { core.engineVersion }
+    /// 最近一次出错时引擎给的文字（日志用）
+    private(set) var lastErrorText = ""
 
     private init(_ core: NPTVAetherCoreAPI) {
         self.core = core
@@ -134,7 +153,9 @@ final class AetherKernel {
         case 3: ev = .buffering(a != 0)
         case 4: ev = .codec(s)
         case 5: ev = .fps(a)
-        case 6: ev = .ended(error: a != 0)
+        case 6:
+            lastErrorText = a != 0 ? s : ""
+            ev = .ended(error: a != 0)
         case 7: ev = .range(s)
         case 8: ev = .size(Int(a), Int(b))
         default: return
@@ -146,6 +167,21 @@ final class AetherKernel {
         setAspect(aspect)
         core.load(url: url, muted: muted, hls: hls, userAgent: userAgent)
     }
+
+    // MARK: 点播
+
+    /// 点播起播：isLive = false，带续播位置、Referer / UA 请求头、倍速
+    func loadVOD(_ url: String, muted: Bool, headers: [String: String], start: Double, speed: Double) {
+        guard Self.vodSupported else { return }
+        core.setFillMode(0)
+        core.loadVOD(url: url, muted: muted, headers: headers, startAt: start, speed: speed)
+    }
+    func seek(to t: Double) { if Self.vodSupported { core.seekTo(t) } }
+    func setSpeed(_ r: Double) { if Self.vodSupported { core.setSpeed(r) } }
+    var position: Double { Self.vodSupported ? core.mediaPosition : 0 }
+    var duration: Double { Self.vodSupported ? core.mediaDuration : 0 }
+    /// 引擎当前路线允许的最高倍速（AVPlayer 路线 2×）
+    var maxSpeed: Double { Self.vodSupported ? core.maxSpeed : 1 }
 
     func stop() { core.stop() }
     func setMuted(_ m: Bool) { core.setMuted(m) }

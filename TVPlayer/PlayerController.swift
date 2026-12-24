@@ -522,7 +522,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             if let mv = MPVEngine.existing?.view { mv.isHidden = e != .mpv }
             if let kv = KSEngine.existing?.view { kv.isHidden = e != .ks }
         }
-        if let av = AetherKernel.existing?.view { av.isHidden = e != .aether }
+        if !VODPlayer.ownsEngines, let av = AetherKernel.existing?.view { av.isHidden = e != .aether }
         if e == .system || e == .mpv || e == .ks || e == .aether {
             vlcView.isHidden = true
             enhancedView.isHidden = true
@@ -840,7 +840,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     /// 换到别的内核 / 退出播放：停掉 AetherEngine（引擎保留，下次直接 load）
     private func stopAether() {
-        guard let e = AetherKernel.existing else { return }
+        // 点播正在用这个单例：直播不去停它
+        guard let e = AetherKernel.existing, !VODPlayer.ownsEngines else { return }
         e.onEvent = nil
         if e.active { e.stop() }
         e.view.isHidden = true

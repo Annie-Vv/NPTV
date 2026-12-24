@@ -33,11 +33,18 @@ public protocol NPTVAetherCoreAPI: NSObjectProtocol {
     @objc(setVideoEnabled:) func setVideoEnabled(_ on: Bool)
     @objc(setFillMode:) func setFillMode(_ mode: Int)
     @objc(snapshot:) func snapshot(_ done: @escaping (UIImage?) -> Void)
+    // 点播（1.8.4 起）：选择子都带 NPTV 前缀，避免和 NSObject / UIKit 的同名方法冲突
+    @objc(nptvLoadVODURL:muted:headers:startAt:speed:) func loadVOD(url: String, muted: Bool, headers: [String: String], startAt: Double, speed: Double)
+    @objc(nptvSeekTo:) func seekTo(_ seconds: Double)
+    @objc(nptvSetSpeed:) func setSpeed(_ speed: Double)
+    @objc(nptvMediaPosition) var mediaPosition: Double { get }
+    @objc(nptvMediaDuration) var mediaDuration: Double { get }
+    @objc(nptvMaxSpeed) var maxSpeed: Double { get }
 }
 
 /// 事件编号（App 端 AetherKernel 按同样的编号解码）：
 /// 0 已打开（a = 0）· 1 第一帧画面 · 2 播放时间 a · 3 缓冲 a=1 / 恢复 a=0 · 4 编码名 s
-/// 5 帧率 a · 6 结束 a=1 出错 / a=0 流断了 · 7 动态范围 s（HDR10 / HLG / …，SDR 为空）· 8 画面尺寸 a×b
+/// 5 帧率 a · 6 结束 a=1 出错（s = 引擎的错误文字）/ a=0 流断了（点播：播完）· 7 动态范围 s（HDR10 / HLG / …，SDR 为空）· 8 画面尺寸 a×b
 @objc(NPTVAetherCore)
 @MainActor
 public final class AetherCore: NSObject, NPTVAetherCoreAPI {
@@ -55,6 +62,11 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
     private var url: URL?
     private var hls = false
     private var ua = ""
+    // 点播会话：isLive = false、带起播位置、请求头（Referer / UA）、倍速
+    private var vod = false
+    private var vodHeaders: [String: String] = [:]
+    private var vodStart: Double = 0
+    private var vodSpeed: Double = 1
     private var muted = false
     private var gotFrame = false
     private var lastTimeSent = Date.distantPast
@@ -150,7 +162,7 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
             .sink { [weak self] st in
                 guard let self = self, self.active, !self.retuning else { return }
                 switch st {
-                case .error: self.emit(6, 1)
+                case .error(let msg): self.emit(6, 1, 0, msg)
                 case .ended: self.emit(6, 0)
                 default: break
                 }
@@ -191,7 +203,7 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
     }
 
     private func handleLiveReset() {
-        guard active, let u = url, !retuning else { return }
+        guard active, !vod, let u = url, !retuning else { return }
         guard retunes < 1 else {
             emit(6, 0)
             return
@@ -216,6 +228,10 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
         url = u
         hls = h
         ua = userAgent
+        vod = false
+        vodHeaders = [:]
+        vodStart = 0
+        vodSpeed = 1
         muted = m
         gotFrame = false
         lastTime = -1
@@ -234,31 +250,107 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
     private func start(_ u: URL, gen: Int) async {
         guard let e = engine, gen == generation else { return }
         var o = LoadOptions()
-        o.isLive = true
-        o.liveJoinProfile = .fastZap            // 换台速度优先
-        o.nativeRemoteHLS = hls                 // HLS 交给 AVPlayer（HDR / PiP 级别的系统画质），TS 走引擎自己的读取
         o.autoplay = true
         o.deinterlaceMode = .auto               // 1080i：Metal bwdif 去隔行
-        if !ua.isEmpty { o.httpHeaders = ["User-Agent": ua] }
+        var startAt: Double? = nil
+        if vod {
+            // 点播：isLive = false，seek / 总长 / 倍速都可用；远程 HLS 点播引擎自己会走原生 AVPlayer 路线
+            o.isLive = false
+            o.nativeRemoteHLS = false
+            if !vodHeaders.isEmpty { o.httpHeaders = vodHeaders }
+            if vodStart > 1 { startAt = vodStart }
+        } else {
+            o.isLive = true
+            o.liveJoinProfile = .fastZap        // 换台速度优先
+            o.nativeRemoteHLS = hls             // HLS 交给 AVPlayer（HDR / PiP 级别的系统画质），TS 走引擎自己的读取
+            if !ua.isEmpty { o.httpHeaders = ["User-Agent": ua] }
+        }
         do {
-            let probe = try await e.load(url: u, options: o)
+            let probe = try await e.load(url: u, startPosition: startAt, options: o)
             guard gen == generation, active else { return }
             emit(0)
             if let c = probe?.videoCodecName, !c.isEmpty { emit(4, 0, 0, c) }
             if let f = probe?.videoFrameRate, f > 0 { emit(5, f) }
             e.volume = muted ? 0 : 1
+            if vod, vodSpeed != 1 { e.setRate(Float(vodSpeed)) }
         } catch is CancellationError {
             // 新的 load / stop 取代了这一次：不是失败
             return
         } catch {
             guard gen == generation, active else { return }
-            emit(6, 1)
+            emit(6, 1, 0, String(describing: error))
         }
+    }
+
+    // MARK: 点播
+
+    @objc(nptvLoadVODURL:muted:headers:startAt:speed:)
+    public func loadVOD(url s: String, muted m: Bool, headers h: [String: String], startAt st: Double, speed sp: Double) {
+        guard let e = engine, let u = URL(string: s) else {
+            emit(6, 1, 0, "invalid url")
+            return
+        }
+        generation += 1
+        url = u
+        hls = false
+        ua = ""
+        vod = true
+        vodHeaders = h
+        vodStart = st.isFinite ? max(0, st) : 0
+        vodSpeed = sp > 0 ? sp : 1
+        muted = m
+        gotFrame = false
+        lastTime = -1
+        lastW = 0
+        lastH = 0
+        retunes = 0
+        retuning = false
+        pausedState = false
+        active = true
+        view.isHidden = false
+        e.volume = m ? 0 : 1
+        let gen = generation
+        Task { @MainActor [weak self] in await self?.start(u, gen: gen) }
+    }
+
+    @objc(nptvSeekTo:) public func seekTo(_ seconds: Double) {
+        guard active, vod, let e = engine, seconds.isFinite else { return }
+        let gen = generation
+        Task { @MainActor [weak self] in
+            guard let self = self, gen == self.generation else { return }
+            await e.seek(to: max(0, seconds))
+        }
+    }
+
+    @objc(nptvSetSpeed:) public func setSpeed(_ speed: Double) {
+        vodSpeed = speed > 0 ? speed : 1
+        guard active, vod, let e = engine else { return }
+        e.setRate(Float(vodSpeed))
+        // setRate 在暂停时只记下速度，不会恢复播放；用户暂停着就保持暂停
+        if pausedState { e.pause() }
+    }
+
+    @objc(nptvMediaPosition) public var mediaPosition: Double {
+        guard active, let e = engine else { return 0 }
+        let t = e.currentTime
+        return t.isFinite ? max(0, t) : 0
+    }
+
+    @objc(nptvMediaDuration) public var mediaDuration: Double {
+        guard active, let e = engine else { return 0 }
+        let d = e.duration
+        return d.isFinite && d > 0 ? d : 0
+    }
+
+    @objc(nptvMaxSpeed) public var maxSpeed: Double {
+        guard let e = engine else { return 2 }
+        return Double(e.maxSupportedRate)
     }
 
     @objc(stop) public func stop() {
         generation += 1
         active = false
+        vod = false
         pausedState = false
         retuning = false
         guard let e = engine else { return }
