@@ -701,7 +701,7 @@ struct PlayerBody: View {
                     ForEach(shownChannels) { c in
                         let on = c.name == player.channel?.name
                         Button {
-                            pick(c); flash(c.name)
+                            pick(c)      // 面板里已经高亮当前台，不再在画面中间弹台名（会压在列表上）
                         } label: {
                             HStack(spacing: 10) {
                                 Logo(url: c.logo, name: c.name).frame(width: 46, height: 28)

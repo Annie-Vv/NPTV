@@ -78,6 +78,16 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var autoSwitch = false          // 下一次 play 是自动换线
     private var keepPref = false            // 自动换线后，不把备用线路记成首选
     private var retryRounds = 0
+    // 防串音闸门：旧播放器彻底停掉之前，新频道保持静音（最多等 2 秒，避免旧播放器卡在网络上时新台一直没声）
+    private var retiring = 0
+    private var retireStarted = Date.distantPast
+    private var audioGateOpen: Bool { retiring == 0 || Date().timeIntervalSince(retireStarted) > 2 }
+    private func syncAudioGate() {
+        guard core == .vlc, player.media != nil else { return }
+        let mute = !audioGateOpen
+        if player.audio?.isMuted != mute { player.audio?.isMuted = mute }
+        if !mute, (player.audio?.volume ?? 100) != 100 { player.audio?.volume = 100 }
+    }
     private var lastSnap = Date.distantPast
     weak var store: Store?
 
@@ -146,7 +156,14 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         oldHolder.isHidden = true
         player = VLCMediaPlayer()
         holder = makeHolder()
-        VLCReaper.retire(old, keep: keep) { oldHolder.removeFromSuperview() }
+        retiring += 1
+        retireStarted = Date()
+        VLCReaper.retire(old, keep: keep) { [weak self] in
+            oldHolder.removeFromSuperview()
+            guard let self = self else { return }
+            self.retiring = max(0, self.retiring - 1)
+            self.syncAudioGate()
+        }
     }
 
     // MARK: 只在变化时发布
@@ -477,6 +494,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         opts["http-user-agent"] = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
         // 清晰度：自适应（多档）线路直接选最高一档（有分辨率上限时在上限内选最高），不从低清慢慢爬
         opts["adaptive-logic"] = "highest"
+        // 换台从 GOP 中间接入时，软解会先吐出灰色花屏帧：不显示损坏帧，等到关键帧再出画面
+        opts["avcodec-corrupted"] = false
+        opts["avcodec-skip-frame"] = 0
         // 隔行信号（不少 IPTV 是 1080i）：自动识别后用 yadif2x 去隔行，50 帧流畅、无梳齿；逐行信号不处理
         // （硬解时 VideoToolbox 自己做时域去隔行，这里只在软解兜底时生效）
         opts["deinterlace"] = -1
@@ -487,7 +507,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         opts["preferred-resolution"] = mh
         if mh > 0 { opts["adaptive-maxheight"] = mh }
         m.addOptions(opts)
-        player.audio?.isMuted = false
+        player.audio?.isMuted = !audioGateOpen
         player.audio?.volume = 100
         player.media = m
         applyAspect()
@@ -995,6 +1015,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 画面在走：第一次走起来时记住这条能播的线路
     private func progressed() {
         lastProgress = Date()
+        syncAudioGate()
         if !isPlaying {
             setPlaying(true)
             setBuffering(false)
