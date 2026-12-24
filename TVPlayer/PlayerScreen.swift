@@ -898,6 +898,24 @@ struct PlayerBody: View {
         .environment(\.colorScheme, .dark)
     }
 
+    // MARK: 画面比例
+
+    /// 全局比例选了铺满 / 拉伸时竖屏横屏都用它；否则横屏用横屏按钮的模式，竖屏完整显示
+    private func surfaceMode(_ land: Bool) -> FitMode {
+        switch store.aspect {
+        case .fill: return .fill
+        case .stretch: return .stretch
+        case .auto: return land ? store.fitMode : .fit
+        default: return .fit      // 指定了 16:9 / 4:3 / 21:9：按这个比例完整显示
+        }
+    }
+    private var surfaceAspect: CGFloat {
+        if let r = store.aspect.ratio { return r }
+        let s = player.videoSize
+        if s.width > 0, s.height > 0 { return s.width / s.height }
+        return 16.0 / 9.0
+    }
+
     // MARK: 工具
 
     private func exitFull() { Orientation.set(landscape: false) }
