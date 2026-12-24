@@ -50,6 +50,8 @@ targets:
               echo "copied $n into NPTVAether.framework"
             fi
           done < <(find "$BUILT_PRODUCTS_DIR" -maxdepth 1 -type d -name 'AetherEngine_*.bundle' 2>/dev/null)
+          # FFmpegBuild 的框架是只读权限（r--r--r--），签名工具（zsign/LCSign）重签时写不了 _CodeSignature/CodeResources → 签名失败。统一加上写权限
+          chmod -R u+w "$FW"/AetherLib*.framework "$AE" 2>/dev/null || true
           # 2) NPTVAether 和每个 AetherLib* 用到的 @rpath 库都要在包里，否则 iOS 17.4+ 加载时失败（会退回 VLC，但内核就废了）
           fail=0
           for bin in "$AE/NPTVAether" "$FW"/AetherLib*.framework/AetherLib*; do
