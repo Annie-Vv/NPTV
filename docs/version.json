@@ -1,9 +1,9 @@
 {
-  "version": "1.7.5",
-  "build": 18,
-  "minBuild": 18,
+  "version": "1.7.7",
+  "build": 20,
+  "minBuild": 20,
   "force": true,
-  "notes": "• 换台防串音：旧频道完全停止前新频道不出声\n• 切 4K 等频道时不再出现灰色花屏，等完整画面再显示\n• 横屏频道面板点台不再弹台名遮挡列表",
+  "notes": "• 新增 MPV 播放内核（设置 › 播放内核 可选），换台不串音\n• 修复 MPV 横屏后画面缩在左上角\n• 黑屏没画面超过 8 秒自动重连 / 换线路",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "date": "2026-12-24"
 }
