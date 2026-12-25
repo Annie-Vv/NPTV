@@ -598,17 +598,14 @@ struct VODPlayerScreen: View {
     }
 
     private var engineMenu: some View {
-        Menu {
-            ForEach(player.engines, id: \.self) { c in
-                Button { player.use(c); bump() } label: {
-                    if c == player.core { Label(Self.coreName(c), systemImage: "checkmark") } else { Text(Self.coreName(c)) }
-                }
-            }
-        } label: {
+        StableMenu(key: "\(player.core)|\(player.engines.map { "\($0)" }.joined(separator: ","))",
+                   items: player.engines.map { c -> (String, Bool, () -> Void) in (Self.coreName(c), c == player.core, { player.use(c); bump() }) },
+                   onOpen: { menuOpened() }) {
             Text(Self.coreName(player.core)).font(.caption.weight(.semibold)).foregroundColor(.white)
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .background(Capsule().fill(Color.white.opacity(0.18)))
         }
+        .equatable()
         .disabled(player.engines.count < 2)
     }
 
@@ -664,13 +661,12 @@ struct VODPlayerScreen: View {
                     .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.8))
             }
             HStack(spacing: 10) {
-                Menu {
-                    ForEach(VODPlayer.rates, id: \.self) { r in
-                        Button { player.setRate(r); bump() } label: {
-                            if abs(r - player.rate) < 0.01 { Label(Self.rateText(r), systemImage: "checkmark") } else { Text(Self.rateText(r)) }
-                        }
-                    }
-                } label: { pill(abs(player.rate - 1) < 0.01 ? L("倍速") : Self.rateText(player.rate), "speedometer") }
+                StableMenu(key: "\(player.rate)",
+                           items: VODPlayer.rates.map { r -> (String, Bool, () -> Void) in (Self.rateText(r), abs(r - player.rate) < 0.01, { player.setRate(r); bump() }) },
+                           onOpen: { menuOpened() }) {
+                    pill(abs(player.rate - 1) < 0.01 ? L("倍速") : Self.rateText(player.rate), "speedometer")
+                }
+                .equatable()
                 if session.episodes.count > 1 {
                     Button { withAnimation(.easeOut(duration: 0.22)) { showEpisodes = true; controls = false } } label: {
                         pill(L("选集"), "list.number")
@@ -743,17 +739,13 @@ struct VODPlayerScreen: View {
                 HStack {
                     Text(L("选集")).font(.headline).foregroundColor(.white)
                     if lineCount > 1 {
-                        Menu {
-                            ForEach(session.lines.indices, id: \.self) { i in
-                                Button {
-                                    let eps = session.lines[i].episodes
-                                    let e = eps.firstIndex { $0.name == session.current?.name } ?? min(session.episode, max(eps.count - 1, 0))
-                                    session.play(episode: e, line: i, resume: true)
-                                } label: {
-                                    if i == session.line { Label(session.lines[i].name, systemImage: "checkmark") } else { Text(session.lines[i].name) }
-                                }
-                            }
-                        } label: {
+                        StableMenu(key: "\(session.line)|\(session.lines.map(\.name).joined(separator: ","))",
+                                   items: session.lines.indices.map { i -> (String, Bool, () -> Void) in (session.lines[i].name, i == session.line, {
+                                       let eps = session.lines[i].episodes
+                                       let e = eps.firstIndex { $0.name == session.current?.name } ?? min(session.episode, max(eps.count - 1, 0))
+                                       session.play(episode: e, line: i, resume: true)
+                                   }) },
+                                   onOpen: {}) {
                             HStack(spacing: 3) {
                                 Text(session.lineName).lineLimit(1)
                                 Image(systemName: "chevron.down").font(.caption2)
@@ -762,6 +754,7 @@ struct VODPlayerScreen: View {
                             .padding(.horizontal, 9).padding(.vertical, 4)
                             .background(Capsule().fill(Color.white.opacity(0.15)))
                         }
+                        .equatable()
                     }
                     Spacer()
                     Button { withAnimation { showEpisodes = false } } label: { icon("xmark", 15) }
@@ -823,6 +816,16 @@ struct VODPlayerScreen: View {
         if controls { bump() }
     }
 
+    /// 菜单（内核 / 倍速）打开时：控制层先不自动隐藏（以前 3.5 秒一到控制层连同打开的菜单一起消失），15 秒没选再收起
+    private func menuOpened() {
+        hideTask?.cancel()
+        hideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, player.isPlaying, !scrubbing, player.errorText == nil else { return }
+            withAnimation(.easeOut(duration: 0.3)) { controls = false }
+        }
+    }
+
     /// 显示控制层，3.5 秒没操作自动隐藏（暂停 / 出错 / 拖动时不隐藏）
     private func bump() {
         if !controls { withAnimation(.easeOut(duration: 0.2)) { controls = true } }
@@ -837,5 +840,35 @@ struct VODPlayerScreen: View {
     private func close() {
         if land { Orientation.set(landscape: false) }
         dismiss()
+    }
+}
+
+
+/// 不闪的菜单：播放进度每 0.5 秒刷新一次整个播放页，普通 Menu 跟着重建，打开时会一闪一闪。
+/// 这里只有 key（当前选中项 + 选项列表）变了才重建菜单（.equatable()），进度刷新不影响它
+struct StableMenu<MenuLabel: View>: View, Equatable {
+    let key: String
+    let items: [(String, Bool, () -> Void)]
+    let onOpen: () -> Void
+    let label: MenuLabel
+
+    init(key: String, items: [(String, Bool, () -> Void)], onOpen: @escaping () -> Void, @ViewBuilder label: () -> MenuLabel) {
+        self.key = key
+        self.items = items
+        self.onOpen = onOpen
+        self.label = label()
+    }
+
+    static func == (a: StableMenu, b: StableMenu) -> Bool { a.key == b.key }
+
+    var body: some View {
+        Menu {
+            ForEach(items.indices, id: \.self) { i in
+                Button(action: items[i].2) {
+                    if items[i].1 { Label(items[i].0, systemImage: "checkmark") } else { Text(items[i].0) }
+                }
+            }
+            .onAppear { onOpen() }
+        } label: { label }
     }
 }

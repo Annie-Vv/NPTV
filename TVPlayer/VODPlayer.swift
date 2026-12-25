@@ -96,6 +96,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var userPaused = false
     private var inBackground = false
     private var resumeOnForeground = false
+    /// 进后台 / 被打断（来消息、来电、别的 App 放声音）前是不是在播：回来后没被用户暂停就接着播
+    private var wasPlayingBeforeHold = false
+    private var interruptObs: NSObjectProtocol?
     private var timer: Timer?
     private var lastSave = Date()
     private var lastNowPlaying = ""
@@ -364,6 +367,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func activateAudio() {
+        observeInterruptions()
         let s = AVAudioSession.sharedInstance()
         try? s.setCategory(.playback, mode: .moviePlayback)
         try? s.setActive(true)
@@ -782,10 +786,17 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 onAdSkipped?(max(1, Int((a.end - pos).rounded())))
                 return
             }
-            // 内核自己停着（来电等打断、外部暂停）：不算卡顿
+            // 内核自己停着（来电等打断、外部暂停）：不算卡顿；播放键跟着真实状态显示“播放”
             if engineHeld {
                 lastProgress = Date()
-            } else if idle > 15 {
+                if isPlaying { wasPlayingBeforeHold = true; setPlaying(false); setBuffering(false) }
+                pushNowPlaying()
+                return
+            } else if !isPlaying, enginePlaying {
+                // 内核自己又播起来了（打断结束、控制中心点了播放）
+                setPlaying(true)
+            }
+            if idle > 15 {
                 stalled("缓冲超过 15 秒")
                 return
             }
@@ -954,6 +965,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func pause() {
         guard active else { return }
         userPaused = true
+        wasPlayingBeforeHold = false
         switch core {
         case .vlc: if vlc.isPlaying { vlc.pause() }
         case .system: sys?.pause()
@@ -1084,6 +1096,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func enterBackground() {
         guard active, !inBackground else { return }
         inBackground = true
+        wasPlayingBeforeHold = isPlaying && !userPaused
         if !(store?.backgroundPlay ?? true) {
             if isPlaying { pause(); resumeOnForeground = true }
             return
@@ -1114,6 +1127,44 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if resumeOnForeground {
             resumeOnForeground = false
             resume()
+        } else if wasPlayingBeforeHold, !userPaused {
+            // 在后台被系统 / 别的 App 停了（点开消息、来电等）：回来接着播，播放键同步
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                guard let self = self, self.active, !self.inBackground, !self.userPaused else { return }
+                if !self.enginePlaying || self.engineHeld {
+                    VODLog.i("播放", "回到前台：后台时被暂停了，自动继续播放")
+                    self.resume()
+                } else {
+                    self.setPlaying(true)
+                }
+                self.wasPlayingBeforeHold = false
+            }
+        }
+    }
+
+    /// 音频被打断（来电、语音消息、别的 App 放声音）：打断时播放键变“播放”，结束后系统说可以恢复就接着播
+    private func observeInterruptions() {
+        guard interruptObs == nil else { return }
+        interruptObs = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated {
+                guard let self = self, self.active,
+                      let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if type == .began {
+                    if self.isPlaying, !self.userPaused { self.wasPlayingBeforeHold = true }
+                    self.setPlaying(false)
+                    VODLog.i("播放", "声音被打断（来电 / 消息 / 别的 App），暂停")
+                } else {
+                    let o = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    let should = AVAudioSession.InterruptionOptions(rawValue: o).contains(.shouldResume)
+                    if self.wasPlayingBeforeHold, !self.userPaused, should, !self.inBackground || (self.store?.backgroundPlay ?? true) {
+                        self.wasPlayingBeforeHold = false
+                        VODLog.i("播放", "打断结束，继续播放")
+                        self.resume()
+                    }
+                }
+            }
         }
     }
 
