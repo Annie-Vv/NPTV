@@ -820,8 +820,7 @@ struct VODDetailView: View {
                 let on = watched == i
                 let gone = episodeDead(line: line, episode: i)
                 Button { play(line: line, episode: i) } label: {
-                    Text(eps[i].name).font(.caption.weight(on ? .bold : .medium)).lineLimit(1).minimumScaleFactor(0.7)
-                        .strikethrough(gone)
+                    Text(eps[i].name).strikethrough(gone).font(.caption.weight(on ? .bold : .medium)).lineLimit(1).minimumScaleFactor(0.7)
                         .foregroundColor(on ? .white : .primary)
                         .opacity(gone ? 0.4 : 1)
                         .frame(maxWidth: .infinity).padding(.vertical, 10).padding(.horizontal, 4)
