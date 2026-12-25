@@ -144,6 +144,8 @@ final class MPVEngine {
             ("demuxer-max-bytes", "32MiB"),
             ("demuxer-max-back-bytes", "4MiB"),
             ("demuxer-lavf-analyzeduration", "1"),
+            // 探测最多读 1 MB 就开播（FFmpeg 默认 5 MB）：和 KSPlayer 内核、IJK 系播放器的快速起播设置一样
+            ("demuxer-lavf-probesize", "1000000"),
             ("network-timeout", "8"),
             ("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=2"),
             ("user-agent", MPVEngine.defaultUA),

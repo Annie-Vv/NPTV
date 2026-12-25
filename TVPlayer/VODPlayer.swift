@@ -46,6 +46,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var onPrevious: (() -> Void)?
     /// 所有内核都放不了这个地址：返回 true 表示外面接手（自动换线路），不显示错误面板
     var onAllEnginesFailed: ((String) -> Bool)?
+    /// 跳过了一段插播广告（秒数）：播放页弹提示
+    var onAdSkipped: ((Int) -> Void)?
     /// 锁屏封面
     var artwork: UIImage? { didSet { lastNowPlaying = "" } }
 
@@ -176,6 +178,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             VODLog.i("去广告", "起播位置在插播广告里，从 \(Self.timeText(ads[i].end)) 开始")
             pendingStart = ads[i].end
             position = pendingStart
+            onAdSkipped?(max(1, Int((ads[i].end - start).rounded())))
         }
         reconnects = 0
         endedFired = false
@@ -189,6 +192,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         } else {
             VODLog.i("播放", "地址：\(VODLog.short(s))" + (v ? " · 已预检" : "") + (h["Referer"].map { " · Referer \($0)" } ?? ""))
         }
+        if let t = tapAt { VODLog.i("起播", "从选集到交给内核 \(Int(Date().timeIntervalSince(t) * 1000)) ms") }
         startNext()
     }
 
@@ -286,8 +290,39 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         case .ks:
             if let e = KSEngine.shared { startKS(e, raw: s) } else { fallbackToVLC(); return }
         }
+        applyAspect()
         startTimer()
         pushNowPlaying(force: true)
+    }
+
+    // MARK: 画面比例（和直播共用全局设置 store.aspect）
+
+    private static var aspectC: [String: UnsafeMutablePointer<CChar>] = [:]
+
+    /// 画框（VideoHost）已经按画面比例 / 强制比例摆好，铺满（裁边）和拉伸也由画框做；
+    /// 这里只管强制比例（16:9 / 4:3 / 21:9）：让内核把画面拉满按这个比例摆好的画框。其他模式内核按原比例显示。
+    /// 每次起播都设一遍（MPV / KSPlayer / AetherEngine 是和直播共用的单例，不能沿用直播留下的设置）
+    func applyAspect() {
+        let a = store?.aspect ?? .auto
+        let forced = a.ratio != nil
+        switch core {
+        case .vlc:
+            guard vlc.media != nil else { return }
+            if let r = a.vlc {
+                if Self.aspectC[r] == nil { Self.aspectC[r] = strdup(r) }
+                vlc.videoAspectRatio = Self.aspectC[r]
+            } else {
+                vlc.videoAspectRatio = nil
+            }
+        case .system:
+            sysView.playerLayer.videoGravity = forced ? .resize : .resizeAspect
+        case .mpv:
+            MPVEngine.existing?.setAspect(a.vlc)
+        case .ks:
+            KSEngine.existing?.setAspect(forced ? a : nil)
+        case .aether:
+            AetherKernel.existing?.setAspect(forced ? AspectMode.stretch : nil)
+        }
     }
 
     /// 选的内核在这台设备上用不了（框架没加载）：这一次改用 VLC（不算播放失败、不换线路）
@@ -370,8 +405,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if vlc.media != nil { retireVLC() }
         let m = VLCMedia(url: u)
         var opts: [String: Any] = [
-            // 网络缓冲 1.5 秒：起播快，又不至于一抖就卡
-            "network-caching": 1500,
+            // 网络缓冲 1 秒（VLC 自己的默认值）：比 1.5 秒早半秒出画面；之后的抖动靠 http-reconnect 和源站缓冲扛
+            "network-caching": 1000,
             "http-reconnect": true,
             "codec": (store?.hwDecode ?? true) ? "videotoolbox,avcodec,all" : "avcodec,all",
             "http-user-agent": "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)",
@@ -588,6 +623,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func ksEvent(_ ev: KSEvent, raw: String) {
         guard core == .ks, url == raw else { return }
         switch ev {
+        case .opened:
+            VODLog.i("起播", "KSPlayer 已打开线路 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒")
         case .buffering(let b): setBuffering(b)
         case .firstFrame(let w, let h):
             videoOK = true
@@ -614,6 +651,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func aetherEvent(_ ev: AetherEvent, raw: String) {
         guard core == .aether, url == raw else { return }
         switch ev {
+        case .opened:
+            VODLog.i("起播", "AetherEngine 已打开线路 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒")
         case .buffering(let b): setBuffering(b)
         case .firstFrame(let w, let h):
             videoOK = true
@@ -711,8 +750,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                let i = ads.indices.first(where: { !skippedAds.contains($0) && pos >= ads[$0].start - 0.3 && pos < ads[$0].end - 0.5 }) {
                 skippedAds.insert(i)
                 let a = ads[i]
-                VODLog.i("去广告", "跳过 \(Int(a.dur.rounded())) 秒插播广告（\(Self.timeText(a.start))–\(Self.timeText(a.end))）")
+                VODLog.i("去广告", "跳过 \(Int(a.dur.rounded())) 秒插播广告（\(Self.timeText(a.start))–\(Self.timeText(a.end))）· \(Self.coreName(core))")
                 seek(to: a.end + 0.05)
+                onAdSkipped?(max(1, Int((a.end - pos).rounded())))
                 return
             }
             // 内核自己停着（来电等打断、外部暂停）：不算卡顿
@@ -737,6 +777,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if !played {
             played = true
             playedAt = Date()
+            VODLog.i("起播", "\(Self.coreName(core)) 开始出进度 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒")
             logStartIfReady()
             reconnects = 0
             setPlaying(true)

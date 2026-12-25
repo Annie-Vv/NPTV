@@ -167,6 +167,9 @@ enum L10nVOD {
         if t["安装包校验失败"] == nil { t["安装包校验失败"] = ["安裝包校驗失敗", "Package checksum mismatch"] }
         if t["线路返回网页"] == nil { t["线路返回网页"] = ["線路回傳網頁", "Route returned a web page"] }
         if t["无效响应"] == nil { t["无效响应"] = ["無效回應", "Invalid response"] }
+        // 1.9.0
+        if t["已跳过广告 %@ 秒"] == nil { t["已跳过广告 %@ 秒"] = ["已跳過廣告 %@ 秒", "Skipped a %@ s ad", "広告を %@ 秒スキップしました", "광고 %@초를 건너뛰었습니다", "Publicité de %@ s ignorée", "%@ s Werbung übersprungen", "Anuncio de %@ s omitido", "Anúncio de %@ s pulado", "Реклама (%@ с) пропущена", "Pubblicità di %@ s saltata", "تم تخطي إعلان مدته %@ ث", "ข้ามโฆษณา %@ วินาทีแล้ว", "Đã bỏ qua quảng cáo %@ giây", "Iklan %@ detik dilewati"] }
+        if t["直播和影视共用这个设置。"] == nil { t["直播和影视共用这个设置。"] = ["直播和影視共用這個設定。", "Live TV and VOD share this setting.", "ライブとビデオで共通の設定です。", "라이브와 VOD에 공통으로 적용됩니다.", "Ce réglage s’applique au direct et à la VOD.", "Gilt für Live-TV und Videos gleichermaßen.", "Este ajuste se aplica a TV en directo y a vídeos.", "Esta opção vale para TV ao vivo e vídeos.", "Настройка общая для ТВ и видео.", "Vale sia per la TV in diretta sia per i video.", "يُطبَّق هذا الإعداد على البث المباشر والفيديو.", "ใช้การตั้งค่านี้ร่วมกันทั้งทีวีสดและวิดีโอ", "Cài đặt này dùng chung cho truyền hình trực tiếp và video.", "Pengaturan ini berlaku untuk TV langsung dan video."] }
         if t["无法写入文件"] == nil { t["无法写入文件"] = ["無法寫入檔案", "Couldn't write file"] }
     }
 }

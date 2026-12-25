@@ -4,7 +4,7 @@ import Foundation
 // 播放器始终直接播远程地址，这里只取几 KB 的播放列表文字：
 // - 主列表：选好画质最高（或不超过分辨率上限）的子列表，播放器直接播子列表，省掉一次主列表往返；
 //   主列表带独立音轨（EXT-X-MEDIA AUDIO）时仍播主列表，免得没声音；
-// - 子列表：算出插播广告的时间段（DISCONTINUITY 隔开、来自不同主机 / 不同目录、总长 < 90 秒），播放时跳过；
+// - 子列表：算出插播广告的时间段（TVBox / FongMi 式 rules 规则 + 通用判断，见 VODAdRules），播放时跳过；
 // - 主列表 / 子列表返回 403、网页、JSON、TLS 错误 → 判定“不可用”，交给自动换线路；超时等无法确认 → 照常播原地址。
 // 结果缓存 10 分钟（打开详情页、换线路、看到 80% 时预先解析，点播放时直接用）。
 
@@ -133,6 +133,25 @@ final class VODHLS: @unchecked Sendable {
         return r
     }
 
+    /// 详情页 / 预热已经在取这个播放列表：最多等 timeout 秒拿它的结果（等不到返回 nil，那次预解析照常继续，不会被取消）。
+    /// 起播时用：剩下几百毫秒就能拿到选好画质的子列表和广告时间段，比让内核自己再取一遍主列表更快
+    func awaitInflight(_ src: String, headers: [String: String], timeout: Double) async -> VODHLSResult? {
+        if let r = cached(src, headers: headers) { return r }
+        let k = key(src, headers)
+        guard let t = withLock({ inflight[k] }) else { return nil }
+        let gate = VODOnce()
+        return await withCheckedContinuation { (c: CheckedContinuation<VODHLSResult?, Never>) in
+            Task {
+                let r = await t.value
+                if gate.fire() { c.resume(returning: r) }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(timeout, 0) * 1_000_000_000))
+                if gate.fire() { c.resume(returning: nil) }
+            }
+        }
+    }
+
     /// 地址不可用了：清掉缓存
     func forget(_ src: String, headers: [String: String]) {
         let k = key(src, headers)
@@ -223,11 +242,11 @@ final class VODHLS: @unchecked Sendable {
         }
         // 媒体列表：直接播（跟随跳转后的地址，省一次跳转）
         guard text.contains("#EXT-X-STREAM-INF") else {
-            let pm = Self.parseMedia(text, base: base)
-            let ads = pm.endlist ? Self.adRanges(pm.segs, discs: pm.discs) : []
+            let pm = Self.parseSegments(text, base: base)
+            let ads = Self.findAds(text, pm, src: src, list: base, label: label)
             let total = Int(Date().timeIntervalSince(t0) * 1000)
             VODLog.i("预解析", "\(label) 子列表 \(ms1) ms · \(pm.segs.count) 片 · 共 \(Self.clock(pm.total))" + Self.adText(ads))
-            return .ok(VODHLSPlan(playURL: base.absoluteString, ads: ads, segs: pm.segs, ms: total))
+            return .ok(VODHLSPlan(playURL: base.absoluteString, ads: ads, segs: pm.segs.map { VODHLSSeg(url: $0.url, dur: $0.dur) }, ms: total))
         }
         // 主列表：选画质
         let m = Self.parseMaster(text, base: base)
@@ -251,12 +270,12 @@ final class VODHLS: @unchecked Sendable {
                 // 多层主列表：直接播选中的那一层
                 return .ok(VODHLSPlan(playURL: b2.absoluteString, ads: [], segs: [], ms: ms1 + ms2))
             }
-            let pm = Self.parseMedia(t2, base: b2)
-            let ads = pm.endlist ? Self.adRanges(pm.segs, discs: pm.discs) : []
+            let pm = Self.parseSegments(t2, base: b2)
+            let ads = Self.findAds(t2, pm, src: src, list: b2, label: label)
             let total = Int(Date().timeIntervalSince(t0) * 1000)
             VODLog.i("预解析", "\(label) 主列表 \(ms1) ms · 选 \(desc)（共 \(m.variants.count) 档）· 子列表 \(ms2) ms · \(pm.segs.count) 片 · 共 \(Self.clock(pm.total))"
                      + (separateAudio ? " · 独立音轨，播主列表" : "") + Self.adText(ads))
-            return .ok(VODHLSPlan(playURL: separateAudio ? src : b2.absoluteString, ads: ads, segs: pm.segs, ms: total))
+            return .ok(VODHLSPlan(playURL: separateAudio ? src : b2.absoluteString, ads: ads, segs: pm.segs.map { VODHLSSeg(url: $0.url, dur: $0.dur) }, ms: total))
         }
     }
 
@@ -342,20 +361,29 @@ final class VODHLS: @unchecked Sendable {
         return sorted.last
     }
 
-    static func parseMedia(_ t: String, base: URL) -> (segs: [VODHLSSeg], discs: [Bool], total: Double, endlist: Bool) {
-        var segs: [VODHLSSeg] = []
-        var discs: [Bool] = []
+    /// 子列表解析（片段地址、时长、DISCONTINUITY，以及每个片段地址在原文里的位置，给广告规则的正则用）
+    static func parseSegments(_ t: String, base: URL) -> (segs: [VODPlaylistSeg], total: Double, endlist: Bool) {
+        var segs: [VODPlaylistSeg] = []
         var dur = 0.0
+        var durText = ""
         var disc = false
         var endlist = false
         var total = 0.0
-        for raw in t.components(separatedBy: .newlines) {
-            let l = raw.trimmingCharacters(in: .whitespaces)
+        let ns = t as NSString
+        let len = ns.length
+        var loc = 0
+        while loc < len {
+            let nl = ns.range(of: "\n", options: [], range: NSRange(location: loc, length: len - loc))
+            let lineEnd = nl.location == NSNotFound ? len : nl.location
+            let lineRange = NSRange(location: loc, length: lineEnd - loc)
+            loc = lineEnd + 1
+            let l = ns.substring(with: lineRange).trimmingCharacters(in: .whitespacesAndNewlines)
             if l.isEmpty { continue }
             if l.hasPrefix("#") {
                 if l.hasPrefix("#EXTINF:") {
                     let v = l.dropFirst(8).split(separator: ",", maxSplits: 1, omittingEmptySubsequences: false).first.map { String($0) } ?? ""
-                    dur = Double(v.trimmingCharacters(in: .whitespaces)) ?? 0
+                    durText = v.trimmingCharacters(in: .whitespaces)
+                    dur = Double(durText) ?? 0
                 } else if l.hasPrefix("#EXT-X-DISCONTINUITY-SEQUENCE") {
                     // 忽略
                 } else if l.hasPrefix("#EXT-X-DISCONTINUITY") {
@@ -365,57 +393,36 @@ final class VODHLS: @unchecked Sendable {
                 }
                 continue
             }
-            guard let u = resolveURL(l, base: base) else { dur = 0; disc = false; continue }
-            segs.append(VODHLSSeg(url: u, dur: dur))
-            discs.append(disc)
+            guard let u = resolveURL(l, base: base) else { dur = 0; durText = ""; disc = false; continue }
+            segs.append(VODPlaylistSeg(url: u, dur: dur, durText: durText, disc: disc, uri: lineRange))
             total += dur
             dur = 0
+            durText = ""
             disc = false
         }
-        return (segs, discs, total, endlist)
+        return (segs, total, endlist)
     }
 
-    private static func host(_ u: URL) -> String { (u.host ?? "").lowercased() }
-    private static func dir(_ u: URL) -> String { host(u) + u.deletingLastPathComponent().path }
+    static func parseMedia(_ t: String, base: URL) -> (segs: [VODHLSSeg], discs: [Bool], total: Double, endlist: Bool) {
+        let p = parseSegments(t, base: base)
+        return (p.segs.map { VODHLSSeg(url: $0.url, dur: $0.dur) }, p.segs.map { $0.disc }, p.total, p.endlist)
+    }
 
-    /// 插播广告时间段：DISCONTINUITY 隔开的一段，全部来自“非主要主机”或“非主要目录”，且总长 < 90 秒、不到全片 20%
-    static func adRanges(_ segs: [VODHLSSeg], discs: [Bool]) -> [VODAdRange] {
-        guard segs.count > 4, discs.count == segs.count else { return [] }
-        var runs: [Range<Int>] = []
-        var s0 = 0
-        for i in segs.indices where i > 0 && discs[i] {
-            runs.append(s0..<i)
-            s0 = i
+    /// 插播广告：规则（TVBox / FongMi 的 rules）+ 通用判断，见 VODAdRules。每次预解析都把分段和判断结果写进日志
+    private static func findAds(_ text: String, _ p: (segs: [VODPlaylistSeg], total: Double, endlist: Bool),
+                            src: String, list: URL, label: String) -> [VODAdRange] {
+        guard p.endlist else {
+            VODLog.i("去广告", "\(label) 不是完整的点播列表（没有 ENDLIST），不识别广告")
+            return []
         }
-        runs.append(s0..<segs.count)
-        guard runs.count > 1 else { return [] }
-        let total = segs.reduce(0.0) { $0 + $1.dur }
-        guard total > 0 else { return [] }
-        var hostDur: [String: Double] = [:]
-        var dirDur: [String: Double] = [:]
-        for g in segs {
-            hostDur[host(g.url), default: 0] += g.dur
-            dirDur[dir(g.url), default: 0] += g.dur
-        }
-        guard let mh = hostDur.max(by: { $0.value < $1.value }), let md = dirDur.max(by: { $0.value < $1.value }) else { return [] }
-        let hostRule = mh.value >= total * 0.8
-        let dirRule = md.value >= total * 0.8
-        guard hostRule || dirRule else { return [] }
-        // 每一段的开始时间
-        var starts: [Double] = []
-        var x = 0.0
-        for g in segs { starts.append(x); x += g.dur }
-        var out: [VODAdRange] = []
-        for r in runs {
-            let d = segs[r].reduce(0.0) { $0 + $1.dur }
-            guard d > 0, d < 90, d < total * 0.2 else { continue }
-            let foreignHost = hostRule && segs[r].allSatisfy { host($0.url) != mh.key }
-            let foreignDir = dirRule && segs[r].allSatisfy { dir($0.url) != md.key }
-            guard foreignHost || foreignDir else { continue }
-            let a = starts[r.lowerBound]
-            out.append(VODAdRange(start: a, end: a + d))
-        }
-        return out
+        var hosts = [URL(string: src)?.host ?? "", list.host ?? ""]
+        if let f = p.segs.first?.url.host { hosts.append(f) }
+        let t0 = Date()
+        let r = VODAdRules.detect(text, segs: p.segs, hosts: Array(Set(hosts)))
+        let ms = Int(Date().timeIntervalSince(t0) * 1000)
+        for l in r.lines { VODLog.i("去广告", "\(label) " + l) }
+        if ms > 50 { VODLog.i("去广告", "\(label) 识别用时 \(ms) ms") }
+        return r.ads
     }
 
     /// 时长文字（日志用）
@@ -423,6 +430,19 @@ final class VODHLS: @unchecked Sendable {
         guard t.isFinite, t >= 0 else { return "--:--" }
         let x = Int(t)
         return x >= 3600 ? String(format: "%d:%02d:%02d", x / 3600, (x % 3600) / 60, x % 60) : String(format: "%02d:%02d", x / 60, x % 60)
+    }
+}
+
+/// 只放行第一次（两个任务抢着返回结果时用）
+final class VODOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+    func fire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }
 

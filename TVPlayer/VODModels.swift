@@ -656,6 +656,8 @@ struct TVBoxImport {
     /// type 4 远程爬虫站点数量（已导入）
     var remote = 0
     var skippedParses = 0
+    /// 配置里的去广告规则（rules 字段里带 hosts + regex 的），导入时存到本机，识别插播广告时优先用
+    var adRules: [VODAdRule] = []
     var isRepoList: Bool { !repos.isEmpty && sources.isEmpty }
 }
 
@@ -825,6 +827,7 @@ enum TVBoxConfig {
             let name = VODText.str(l["name"])
             r.lives.append(TVBoxImport.Live(name: name.isEmpty ? (URL(string: full)?.host ?? "Live") : name, url: full))
         }
+        if let rules = root["rules"] as? [[String: Any]] { r.adRules = VODAdRules.fromConfig(rules) }
         if r.sources.isEmpty && r.repos.isEmpty && r.skippedSites == 0 && r.parses.isEmpty && r.lives.isEmpty && root["sites"] == nil {
             throw Failure.notConfig
         }

@@ -547,6 +547,8 @@ struct VODImportView: View {
     }
 
     private func apply(_ r: TVBoxImport) {
+        // 配置里的去广告规则（和 TVBox / FongMi 一样按主机名 + 正则识别插播广告）
+        VODAdRules.store(r.adRules)
         var s = vod.apply(r, includeParses: importParses)
         if !importParses { s.parses = 0 }
         if importLives {

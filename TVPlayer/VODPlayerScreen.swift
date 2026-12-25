@@ -64,6 +64,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         p.onNext = { [weak self] in self?.next() }
         p.onPrevious = { [weak self] in self?.previous() }
         p.onAllEnginesFailed = { [weak self] why in self?.enginesFailed(why) ?? false }
+        p.onAdSkipped = { [weak self] secs in self?.showNotice(LF("已跳过广告 %@ 秒", String(secs))) }
         let pic = item.pic
         Task { [weak p] in
             let img = await PosterCache.shared.image(pic)
@@ -122,7 +123,18 @@ final class VODPlayback: ObservableObject, Identifiable {
                 if VODHLS.isHLS(m.url) {
                     // m3u8：播放器直接播远程地址（不经过本地代理）。
                     // 预解析好了（打开详情页时已取过播放列表）：直接播选好画质的子列表，按广告时间段跳过插播广告
-                    if let c = VODHLS.shared.cached(m.url, headers: m.headers) {
+                    var pre = VODHLS.shared.cached(m.url, headers: m.headers)
+                    if pre == nil {
+                        // 详情页 / 预热正在取这个播放列表（通常只差几百毫秒）：最多等 0.8 秒，拿到就直接播选好画质的子列表、
+                        // 起播前就知道广告时间段；等不到就照常马上起播，不多耽误
+                        let w0 = Date()
+                        if let r = await VODHLS.shared.awaitInflight(m.url, headers: m.headers, timeout: 0.8) {
+                            guard !Task.isCancelled, !self.closed, self.episode == e, self.line == curLine else { return }
+                            pre = r
+                            VODLog.i("起播", "等到正在进行的预解析 \(Int(Date().timeIntervalSince(w0) * 1000)) ms，直接用它的结果")
+                        }
+                    }
+                    if let c = pre {
                         self.resolving = false
                         self.playHLS(c, m, episode: e, line: curLine, start: start, title: title, sub: sub, ep: ep, flag: flag)
                         return
@@ -374,6 +386,9 @@ final class VODPlayback: ObservableObject, Identifiable {
         return true
     }
 
+    /// 播放页的短提示（画面比例切换等）
+    func flash(_ t: String) { showNotice(t) }
+
     private func showNotice(_ t: String) {
         noticeTask?.cancel()
         notice = t
@@ -425,6 +440,8 @@ final class VODPlayback: ObservableObject, Identifiable {
 struct VODVideoSurface: UIViewRepresentable {
     let player: VODPlayer
     var mode: FitMode
+    /// 画框比例：强制比例或画面本身的比例（以前固定 16:9，2:1 的画面被放进 16:9 画框再缩一圈，四边都有黑边）
+    var aspect: CGFloat = 16.0 / 9.0
     func makeUIView(context: Context) -> VideoHost {
         let host = VideoHost()
         host.backgroundColor = .black
@@ -432,11 +449,13 @@ struct VODVideoSurface: UIViewRepresentable {
         host.isUserInteractionEnabled = false
         attach(host)
         host.mode = mode
+        host.aspect = aspect
         return host
     }
     func updateUIView(_ uiView: VideoHost, context: Context) {
         if uiView.video?.superview !== uiView { attach(uiView) }
         uiView.mode = mode
+        if abs(uiView.aspect - aspect) > 0.001 { uiView.aspect = aspect; uiView.setNeedsLayout() }
     }
     private func attach(_ host: VideoHost) {
         let v = player.videoView
@@ -462,7 +481,6 @@ struct VODPlayerScreen: View {
     @State private var scrub: Double = 0
     @State private var scrubbing = false
     @State private var showEpisodes = false
-    @State private var fit: FitMode = .fit
     @State private var started = false
     @State private var showLog = false
 
@@ -472,7 +490,7 @@ struct VODPlayerScreen: View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
-                VODVideoSurface(player: player, mode: fit)
+                VODVideoSurface(player: player, mode: surfaceMode, aspect: surfaceAspect)
                     .ignoresSafeArea()
                     .frame(width: geo.size.width, height: land ? geo.size.height : min(geo.size.width * 9 / 16, geo.size.height))
                     .frame(maxHeight: .infinity)
@@ -513,11 +531,31 @@ struct VODPlayerScreen: View {
             session.start()
             bump()
         }
+        .onChange(of: store.aspect) { _ in player.applyAspect() }
         .onDisappear {
             hideTask?.cancel()
             session.close()
             Orientation.unlock()
         }
+    }
+
+    // MARK: 画面比例（和直播 PlayerScreen 完全同一套规则）
+
+    /// 全局比例选了铺满 / 拉伸时竖屏横屏都用它；原始比例时横屏用“横屏（原始比例时）”设置，竖屏完整显示；强制比例按比例完整显示
+    private var surfaceMode: FitMode {
+        switch store.aspect {
+        case .fill: return .fill
+        case .stretch: return .stretch
+        case .auto: return land ? store.fitMode : .fit
+        default: return .fit
+        }
+    }
+    /// 画框比例：强制比例优先，其次画面本身的比例，还不知道时 16:9
+    private var surfaceAspect: CGFloat {
+        if let r = store.aspect.ratio { return r }
+        let s = player.videoSize
+        if s.width > 0, s.height > 0 { return s.width / s.height }
+        return 16.0 / 9.0
     }
 
     // MARK: 控制层
@@ -547,8 +585,14 @@ struct VODPlayerScreen: View {
             }
             Spacer()
             engineMenu
-            Button { fit = fit.next; bump() } label: {
-                Text(fit.title).font(.caption.weight(.semibold)).foregroundColor(.white)
+            // 画面比例：和直播同一个全局设置（设置 › 画面比例与分辨率），切一次直播、影视都生效
+            Button {
+                let all = AspectMode.allCases
+                store.aspect = all[((all.firstIndex(of: store.aspect) ?? 0) + 1) % all.count]
+                session.flash(L("画面：") + store.aspect.title)
+                bump()
+            } label: {
+                Text(store.aspect.title).font(.caption.weight(.semibold)).foregroundColor(.white)
                     .padding(.horizontal, 10).padding(.vertical, 6)
                     .background(Capsule().fill(Color.white.opacity(0.18)))
             }
