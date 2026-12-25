@@ -1,13 +1,13 @@
 {
-  "version": "1.9.3",
-  "build": 36,
-  "minBuild": 36,
+  "version": "1.9.4",
+  "build": 37,
+  "minBuild": 37,
   "force": true,
-  "notes": "• 直播和影视默认完整显示原画面，不再裁切字幕和画面边缘\n• 画面按原比例放到最大，只留最小黑边",
+  "notes": "• 修复影视内核 / 倍速 / 线路菜单打开时闪烁\n• 从后台回来或被来电、消息打断后自动继续播放，播放键实时同步",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-39/NPTV-unsigned.ipa",
-  "size": 47726583,
-  "sha256": "3febd7db732caa67575893851f5f38234c82255dfbd2955f19b425b688de2b65",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-40/NPTV-unsigned.ipa",
+  "size": 47731739,
+  "sha256": "3c468335c942dcb518bc597d8caecdaf3eb3c3ae5bec26730376421e633f04e5",
   "mirrors": [],
   "date": "2026-12-25"
 }
