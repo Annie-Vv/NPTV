@@ -1,13 +1,13 @@
 {
-  "version": "1.9.0",
-  "build": 33,
-  "minBuild": 33,
+  "version": "1.9.2",
+  "build": 35,
+  "minBuild": 35,
   "force": true,
-  "notes": "• 影视起播更快\n• 影视画面按真实比例显示，与直播共用画面比例设置\n• 自动跳过插播广告改用片源专属规则，真正生效",
+  "notes": "• 影视画面铺满整块屏幕，横屏不再有黑边\n• 起播去掉多余等待，系统内核缓冲够就开播\n• 自动跳过插播广告：识别夹在正片中间的短广告",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-36/NPTV-unsigned.ipa",
-  "size": 47725142,
-  "sha256": "dc69499b07792d5cebd7ea9bb8447fad9b1a8b19c64fae8001e5cb5fef9294d8",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-38/NPTV-unsigned.ipa",
+  "size": 47726503,
+  "sha256": "88b535e2ad7c5c389b026d5492889224e276909ffe80e395d951849a102247ca",
   "mirrors": [],
   "date": "2026-12-25"
 }
