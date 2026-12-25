@@ -52,7 +52,7 @@ enum FitMode: String, CaseIterable, Identifiable {
     }
     static func load(_ s: String?) -> FitMode {
         if s == "铺满" { return .fill }
-        return FitMode(rawValue: s ?? "") ?? .fill
+        return FitMode(rawValue: s ?? "") ?? .fit
     }
 }
 

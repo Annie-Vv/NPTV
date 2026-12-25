@@ -23,7 +23,7 @@ final class Store: ObservableObject {
     @Published var midAction: SwipeAction = .zap { didSet { save() } }
     @Published var rightAction: SwipeAction = .volume { didSet { save() } }
     @Published var reverseZap = false { didSet { save() } }
-    @Published var fitMode: FitMode = .fill { didSet { save() } }
+    @Published var fitMode: FitMode = .fit { didSet { save() } }
     @Published var previews = true { didSet { save(); Thumbs.shared.enabled = previews } }
     @Published var previewsWifiOnly = true { didSet { save(); Thumbs.shared.wifiOnly = previewsWifiOnly } }
     @Published var appearance: Appearance = .system { didSet { save() } }
@@ -73,8 +73,9 @@ final class Store: ObservableObject {
         rightAction = SwipeAction(rawValue: ud.string(forKey: "gR") ?? "") ?? .volume
         reverseZap = ud.bool(forKey: "gRev")
         fitMode = FitMode.load(ud.string(forKey: "fit"))
-        // 1.9.2：用户要求横屏画面全局铺满。升级时一次性把“横屏（原始比例时）”改成填充，之后仍可在设置里改回
-        if !ud.bool(forKey: "fitFill192") { ud.set(true, forKey: "fitFill192"); ud.set(FitMode.fill.rawValue, forKey: "fit"); fitMode = .fill }
+        // 1.9.3：用户要求全局适配屏幕但绝不裁掉原画面（填充会切掉上下的字幕）。升级时一次性改成“适应”：
+        // 画面按原比例放到最大、完整显示，只在比例和屏幕不同的方向留最小的黑边。之后仍可在设置里手动改
+        if !ud.bool(forKey: "fitFit193") { ud.set(true, forKey: "fitFit193"); ud.set(true, forKey: "fitFill192"); ud.set(FitMode.fit.rawValue, forKey: "fit"); fitMode = .fit }
         previews = ud.object(forKey: "pv") as? Bool ?? true
         previewsWifiOnly = ud.object(forKey: "pvWifi") as? Bool ?? true
         appearance = Appearance(rawValue: ud.string(forKey: "look") ?? "") ?? .system

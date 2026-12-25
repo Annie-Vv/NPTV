@@ -670,7 +670,7 @@ struct PictureSettingsView: View {
                     ForEach(FitMode.allCases) { Text($0.title).tag($0) }
                 } label: { Text(L("横屏（原始比例时）")) }
             } footer: {
-                Text(L("画面比例选“原始比例”时，横屏全屏用这个方式显示。"))
+                Text(L("画面比例选“原始比例”时，横屏全屏用这个方式显示。适应：完整显示原画面，不裁切（推荐）；填充：铺满屏幕，会裁掉画面边缘（字幕可能被切）。"))
             }
         }
         .modifier(GlassForm())
