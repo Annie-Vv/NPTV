@@ -58,6 +58,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var holder = UIView()
     private var sys: AVPlayer?
     private var sysObs: [NSKeyValueObservation] = []
+    /// 系统内核：起播时 AVPlayer 的“防卡顿等待”已经提前结束过一次（每次起播最多一次）
+    private var sysHoldCut = false
     private var sysNotes: [NSObjectProtocol] = []
 
     private var url: String?
@@ -499,6 +501,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         p.automaticallyWaitsToMinimizeStalling = true
         if #available(iOS 16.0, *) { p.defaultRate = Float(rate) }
         sys = p
+        sysHoldCut = false
         sysView.playerLayer.player = p
         let start = pendingStart
         sysObs = [
@@ -513,6 +516,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     self.videoOK = true
                     self.setVideoSize(sz)
                 }
+            },
+            item.observe(\.loadedTimeRanges, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor in self?.sysCutStartHold(raw: raw) }
             },
             p.observe(\.timeControlStatus, options: [.new]) { [weak self] pl, _ in
                 let st = pl.timeControlStatus
@@ -545,6 +551,27 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         ]
         p.play()
         if rate != 1 { p.rate = Float(rate) }
+    }
+
+    /// 起播时 AVPlayer 已经缓冲了画面，却还在“防卡顿等待”（toMinimizeStalls）里按住不放：缓冲够 2 秒就用
+    /// playImmediately 开播（ExoPlayer 默认 bufferForPlaybackMs = 2500 ms 的同类做法；AetherEngine 直播 AE#440 也是这么做）。
+    /// 只在起播时做一次；播放中途的卡顿仍交给系统自己的防卡顿策略
+    private func sysCutStartHold(raw: String) {
+        guard core == .system, url == raw, !played, !sysHoldCut, !userPaused, let p = sys, let it = p.currentItem,
+              it.status == .readyToPlay, p.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+              p.reasonForWaitingToPlay == .toMinimizeStalls else { return }
+        let now = it.currentTime().seconds
+        guard now.isFinite else { return }
+        var ahead = 0.0
+        for v in it.loadedTimeRanges {
+            let r = v.timeRangeValue
+            let lo = r.start.seconds, hi = (r.start + r.duration).seconds
+            if lo.isFinite, hi.isFinite, lo <= now + 0.5, hi > now { ahead = max(ahead, hi - now) }
+        }
+        guard ahead >= 2 else { return }
+        sysHoldCut = true
+        VODLog.i("起播", "系统内核已缓冲 \(String(format: "%.1f", ahead)) 秒，不再等系统的防卡顿估算，直接开播")
+        p.playImmediately(atRate: Float(rate))
     }
 
     private func sysStatus(_ st: AVPlayerItem.Status, raw: String, start: Double) {

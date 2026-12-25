@@ -271,6 +271,12 @@ enum VODAdRules {
                 if hostRule, let h = mh?.key, segs[b].allSatisfy({ host($0.url) != h }) { why = "不同主机" }
                 else if dirRule, let dk = md?.key, segs[b].allSatisfy({ dir($0.url) != dk }) { why = "不同目录" }
                 else if d > 60 { continue }
+                else if d <= 45, b.count <= 12, let k = blocks.firstIndex(of: b), k > 0, k < blocks.count - 1,
+                        span(blocks[k - 1]) >= 120, span(blocks[k + 1]) >= 120 {
+                    // 夹在两段长正片中间的短段（非凡 / 量子等资源站插播广告的结构；各家文件名都是随机哈希、
+                    // 时长也常换，按结构认最稳）。片头（第一段）和片尾（最后一段）不算，避免跳掉片头片尾
+                    why = "夹在正片中间的短段"
+                }
                 else if shapeRule, let sk = ms?.key, segs[b].allSatisfy({ shape(stem($0.url)) != sk }) { why = "文件名格式和正片不同" }
                 else if b.lowerBound > 0, b.upperBound < segs.count {
                     let before = splitNumber(stem(segs[b.lowerBound - 1].url))

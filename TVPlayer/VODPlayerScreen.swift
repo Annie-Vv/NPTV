@@ -123,17 +123,9 @@ final class VODPlayback: ObservableObject, Identifiable {
                 if VODHLS.isHLS(m.url) {
                     // m3u8：播放器直接播远程地址（不经过本地代理）。
                     // 预解析好了（打开详情页时已取过播放列表）：直接播选好画质的子列表，按广告时间段跳过插播广告
-                    var pre = VODHLS.shared.cached(m.url, headers: m.headers)
-                    if pre == nil {
-                        // 详情页 / 预热正在取这个播放列表（通常只差几百毫秒）：最多等 0.8 秒，拿到就直接播选好画质的子列表、
-                        // 起播前就知道广告时间段；等不到就照常马上起播，不多耽误
-                        let w0 = Date()
-                        if let r = await VODHLS.shared.awaitInflight(m.url, headers: m.headers, timeout: 0.8) {
-                            guard !Task.isCancelled, !self.closed, self.episode == e, self.line == curLine else { return }
-                            pre = r
-                            VODLog.i("起播", "等到正在进行的预解析 \(Int(Date().timeIntervalSince(w0) * 1000)) ms，直接用它的结果")
-                        }
-                    }
+                    // 1.9.1：不再等正在进行的预解析（1.9.0 最多等 0.8 秒，实测白白多花 0.8 秒）。已缓存就直接用；
+                    // 没缓存就马上用原地址起播，广告时间段稍后到也照样能跳（跳广告靠 seek）
+                    let pre = VODHLS.shared.cached(m.url, headers: m.headers)
                     if let c = pre {
                         self.resolving = false
                         self.playHLS(c, m, episode: e, line: curLine, start: start, title: title, sub: sub, ep: ep, flag: flag)

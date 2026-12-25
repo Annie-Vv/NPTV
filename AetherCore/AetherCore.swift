@@ -256,10 +256,9 @@ public final class AetherCore: NSObject, NPTVAetherCoreAPI {
         if vod {
             // 点播：isLive = false，seek / 总长 / 倍速都可用
             o.isLive = false
-            // 地址本身就是 .m3u8：直接交给原生 AVPlayer 路线（nativeRemoteHLS）。不设的话引擎要先用 FFmpeg 探测一遍、
-            // 再查一遍是不是 HEVC-TS，最后还是改走这条路线（AE#154），白白多花起播时间；续播位置在这条路线上照样生效（AE#246），
-            // 播不了的编码引擎自己会退回读取路线（nativeRemoteHLSIngestFallback 默认开）
-            o.nativeRemoteHLS = hls
+            // 1.9.1：回到 1.8.9 的设置（nativeRemoteHLS = false）。1.9.0 直接走原生 AVPlayer 路线后，实测《广州风云》
+            // 从交给内核到出画面 11.5 秒（1.8.9 同类片源 5.5 秒）；远程 HLS 点播引擎自己仍会改走 AVPlayer 路线（AE#154）
+            o.nativeRemoteHLS = false
             if !hls {
                 // MP4 / MKV 等走引擎的本机读取路线：缓冲够 1.5 秒、而且下载比播放快就开播，不等 AVPlayer 自己的保守估计（7.83+）
                 o.vodStartsPromptly = true
