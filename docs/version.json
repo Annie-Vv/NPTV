@@ -1,13 +1,13 @@
 {
-  "version": "1.8.5",
-  "build": 28,
-  "minBuild": 28,
+  "version": "1.8.6",
+  "build": 29,
+  "minBuild": 29,
   "force": true,
-  "notes": "• 更新改为 App 内直接下载：自动测速选最快线路，断线自动换线续传，下完弹出分享选 LCSign → 更新工作区\n• 新增 AetherEngine 影视内核\n• 影视直连播放、自动跳广告、运行日志",
+  "notes": "• 资源站失效的集立即提示，不再白等解析接口\n• 新增「换源搜索同名」，失效线路/集数会标出\n• 进详情页先解析上次看的那一集，起播更快\n• 起播时间按真正出画面计算",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-30/NPTV-unsigned.ipa",
-  "size": 47562401,
-  "sha256": "23ff2b00e30a1fb43f1612b863bfd33a7099be80b38d44e98bfacb3ced9f824f",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-32/NPTV-unsigned.ipa",
+  "size": 47593351,
+  "sha256": "823c28327b25bb4a3dd19aafecd2456ee09894aac820f033d06f9045169a0e71",
   "mirrors": [],
   "date": "2026-12-25"
 }
