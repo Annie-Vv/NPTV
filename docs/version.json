@@ -1,13 +1,13 @@
 {
-  "version": "1.8.7",
-  "build": 30,
-  "minBuild": 30,
+  "version": "1.8.8",
+  "build": 31,
+  "minBuild": 31,
   "force": true,
-  "notes": "• 影视出错处理改为 TVBox 方式：只用所选内核播放，出错自动换下一条线路\n• 解析接口只用于官方视频网站线路，资源站不再白等\n• 所有线路失败时提供「重试」和「换源搜索同名」",
+  "notes": "• 全新液态玻璃界面（iOS 26 系统原生，旧系统仿制效果）\n• 设置、配置、影视源页面重新设计\n• 网络中断提示更准确",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-33/NPTV-unsigned.ipa",
-  "size": 47595303,
-  "sha256": "41d2b8d3cc52fe31446f35348ffa3df33d2053c92d936e9540a83a9346f2ab39",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-34/NPTV-unsigned.ipa",
+  "size": 47688574,
+  "sha256": "ef721ee4a41a50bdd287a4bee4a19d74cfff2b05bb16eb26c6689fc58ec72eb2",
   "mirrors": [],
   "date": "2026-12-25"
 }
