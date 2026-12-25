@@ -84,27 +84,14 @@ private struct PanelFallback: View {
     }
 }
 
-/// Row background for grouped settings / config lists: translucent glass so
-/// the app background shows through (native glass on iOS 26).
+/// Row background for grouped settings / config lists.
+/// Like iOS 26 system Settings (and Apple's HIG: Liquid Glass belongs to the
+/// navigation/control layer, not content rows), rows use the standard grouped
+/// cell colour. 1.8.8 put per-row glass here and on device it rendered as
+/// light-grey slabs with white seams and unreadable text.
 struct GlassRowBackground: View {
-    @Environment(\.colorScheme) private var scheme
-
     var body: some View {
-#if compiler(>=6.2)
-        if #available(iOS 26.0, *) {
-            Rectangle().fill(Color.white.opacity(scheme == .dark ? 0.02 : 0.25))
-                .glassEffect(.regular, in: Rectangle())
-        } else {
-            fallback
-        }
-#else
-        fallback
-#endif
-    }
-
-    private var fallback: some View {
-        Rectangle().fill(.ultraThinMaterial)
-            .overlay(Rectangle().fill(Color.white.opacity(scheme == .dark ? 0.04 : 0.35)))
+        Color(UIColor.secondarySystemGroupedBackground)
     }
 }
 
