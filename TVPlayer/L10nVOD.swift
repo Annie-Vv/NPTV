@@ -10,6 +10,10 @@ enum L10nVOD {
         if t["错误"] == nil { t["错误"] = ["錯誤", "Error"] }
         if t["警告"] == nil { t["警告"] = ["警告", "Warning"] }
         if t["关闭"] == nil { t["关闭"] = ["關閉", "Close"] }
+        if t["播放失败"] == nil { t["播放失败"] = ["播放失敗", "Playback failed"] }
+        if t["播放中断"] == nil { t["播放中断"] = ["播放中斷", "Playback interrupted"] }
+        if t["播放反复卡顿，源站可能暂时连不上"] == nil { t["播放反复卡顿，源站可能暂时连不上"] = ["播放反覆卡頓，源站可能暫時連不上", "Playback keeps stalling; the source server may be unreachable right now"] }
+        if t["页面里没找到能播放的视频地址"] == nil { t["页面里没找到能播放的视频地址"] = ["頁面裡沒找到能播放的影片位址", "No playable video address found on the page"] }
         if t["换源搜索同名"] == nil { t["换源搜索同名"] = ["換源搜尋同名", "Search other sources"] }
         if t["源站文件已失效（%@）"] == nil { t["源站文件已失效（%@）"] = ["源站檔案已失效（%@）", "File removed at the source (%@)"] }
         if t["这一集在源站已失效（所有线路 404），请换其他源搜索"] == nil { t["这一集在源站已失效（所有线路 404），请换其他源搜索"] = ["這一集在源站已失效（所有線路 404），請換其他源搜尋", "This episode has been removed at the source (404 on every line). Try searching other sources."] }

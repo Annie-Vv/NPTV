@@ -264,6 +264,8 @@ final class MPVEngine {
         set("demuxer-readahead-secs", vod ? "20" : "5")
         set("demuxer-max-bytes", vod ? "50MiB" : "32MiB")
         set("demuxer-max-back-bytes", vod ? "16MiB" : "4MiB")
+        // 点播：FFmpeg 自动重连（和 TVBox 系 IJK / FFmpeg 播放器一样），断流最多等 5 秒再重连；直播保持 2 秒
+        set("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=" + (vod ? "5" : "2"))
         setMuted(m)
         set("volume", "100")
         set("hwdec", hwDecode ? "videotoolbox" : "no")

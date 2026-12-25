@@ -102,6 +102,17 @@ enum OfficialSite {
         "cctv.com", "cntv.cn", "ixigua.com", "wasu.cn", "fun.tv", "acfun.cn", "douyin.com", "kankan.com"
     ]
 
+    /// TVBox 默认的 VIP 线路 flag（config 里的 "flags"）：这些线路的剧集地址是官方站网页，要交给解析接口
+    private static let vipFlags: Set<String> = [
+        "youku", "qq", "iqiyi", "qiyi", "letv", "le", "sohu", "tudou", "pptv", "mgtv", "wasu", "bilibili",
+        "renrenmi", "xigua", "m1905", "migu", "miguvideo", "imgo", "cntv", "funshion", "acfun"
+    ]
+
+    /// 线路 flag 是不是 VIP 线路（和 TVBox 一样按 flag 全名匹配，不分大小写）
+    static func isVIPFlag(_ flag: String) -> Bool {
+        vipFlags.contains(flag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
     static func matches(_ url: String) -> Bool {
         guard let h = URL(string: url)?.host?.lowercased() else { return false }
         return domains.contains { h == $0 || h.hasSuffix("." + $0) }

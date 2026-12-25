@@ -8,9 +8,9 @@ import MobileVLCKit
 
 /// 点播播放器：和直播共用内核（VLC / 系统 AVPlayer / MPV / KSPlayer / AetherEngine），但没有直播那一套换线、换台、节目单。
 /// - 内核顺序：设置里选的内核优先；“自动”时 HTTP 的 m3u8 / mp4 用系统内核（跳转顺滑、倍速保持音调、AirPlay 投画面），其他用 VLC。
-///   打不开 / 没起播（预检通过 7 秒、未预检 10 秒、非 HTTP 12 秒）/ 没画面：同一个地址换下一个内核再试（从同一位置继续）；
-///   所有内核都失败时交给 onAllEnginesFailed（VODPlayback 自动换线路）。
-/// - 播放中断（网络）：原内核从当前位置重连，最多 3 次，再不行换内核。
+///   和 TVBox / 影视仓一样每次只用一个内核：不自动轮换内核（菜单里可以手动换）。网络抖动靠内核自己的重连
+///   （VLC http-reconnect、MPV / KSPlayer 的 FFmpeg reconnect）。打不开 / 15 秒没起播：交给 onAllEnginesFailed（VODPlayback 换下一条线路）。
+/// - 播放中断 / 卡顿：同一线路原位置重试 1 次，还不行换下一条线路。
 /// - 主线程安全：VLC 播放器 stop / 释放都交给 VLCReaper 在后台做；新播放器在旧的彻底停掉前保持静音（最多 2 秒），不串音。
 /// - MPV / KSPlayer / AetherEngine 是全 App 共用的单例：点播开始时先停掉直播，点播期间 VODPlayer.ownsEngines = true，直播那边不会去动它们。
 @MainActor
@@ -61,7 +61,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var url: String?
     /// 播放请求头（Referer / User-Agent，来自预检或远程爬虫）
     private var headers: [String: String] = [:]
-    /// 地址已通过预检：起播超时缩短到 7 秒
+    /// 地址已通过预检（日志用）
     private var verified = false
     /// 播的是预解析选好画质的子列表时，原始地址（所有内核都失败时改播原地址再试一遍）
     private var fallback: VODPlayable?
@@ -214,7 +214,13 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         case .aether: first = http && AetherKernel.vodAvailable ? .aether : .vlc
         case .ks: first = KSEngine.available ? .ks : .vlc
         }
-        var c: [Core] = [first]
+        return [first]
+    }
+
+    /// 菜单里可以手动选的全部内核：首选 → VLC → 系统（HTTP）→ MPV → KSPlayer → AetherEngine
+    private func allCores(_ s: String) -> [Core] {
+        let http = StreamProto.isHTTP(s)
+        var c: [Core] = makeChain(s)
         var rest: [Core] = [.vlc]
         if http { rest.append(.system) }
         if MPVEngine.available { rest.append(.mpv) }
@@ -236,19 +242,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func startNext(reason: String? = nil) {
         guard let s = url else { return }
         guard let c = chain.first(where: { !tried.contains($0) }) else {
-            if let fb = fallback, reason == nil {
-                // 预解析选好画质的子列表所有内核都没播起来：改用原始地址再试一遍
-                fallback = nil
-                VODLog.w("播放", "选好画质的地址没能起播，改用原始地址")
-                url = fb.url
-                headers = fb.headers
-                verified = fb.verified
-                tried = []
-                chain = makeChain(fb.url)
-                startNext()
-                return
-            }
-            let why = reason ?? L("所有播放内核都无法播放这一集")
+            let why = reason ?? L("播放失败")
             if let h = onAllEnginesFailed, h(why) {
                 // 外面自动换线路：先停掉内核，不显示错误面板
                 VODLog.w("播放", "\(why)，自动换线路")
@@ -283,17 +277,23 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         case .vlc: startVLC(u)
         case .system: startSystem(u, raw: s)
         case .mpv:
-            if let e = MPVEngine.shared { startMPV(e, raw: s) } else { startNext(); return }
+            if let e = MPVEngine.shared { startMPV(e, raw: s) } else { fallbackToVLC(); return }
         case .aether:
             if let e = AetherKernel.shared, AetherKernel.vodAvailable { startAether(e, raw: s) } else {
-                VODLog.w("播放", "AetherEngine 不可用（需要 iOS \(AetherKernel.minOSText)+，或框架加载失败），换下一个内核")
-                startNext(); return
+                VODLog.w("播放", "AetherEngine 不可用（需要 iOS \(AetherKernel.minOSText)+，或框架加载失败），改用 VLC")
+                fallbackToVLC(); return
             }
         case .ks:
-            if let e = KSEngine.shared { startKS(e, raw: s) } else { startNext(); return }
+            if let e = KSEngine.shared { startKS(e, raw: s) } else { fallbackToVLC(); return }
         }
         startTimer()
         pushNowPlaying(force: true)
+    }
+
+    /// 选的内核在这台设备上用不了（框架没加载）：这一次改用 VLC（不算播放失败、不换线路）
+    private func fallbackToVLC() {
+        if !chain.contains(.vlc) { chain.append(.vlc) }
+        startNext()
     }
 
     private func setCore(_ c: Core) {
@@ -694,8 +694,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let since = Date().timeIntervalSince(startedAt)
         let idle = Date().timeIntervalSince(lastProgress)
         if !played {
-            // 没起播：换内核（同一个地址、同一位置）。预检通过的 HTTP 地址 7 秒，没预检的 10 秒，非 HTTP 12 秒
-            let limit: Double = !StreamProto.isHTTP(url ?? "") ? 12 : (verified ? 7 : 10)
+            // 没起播：15 秒（和 ExoPlayer / IJK 加载重试的总时长相当，内核自己的重连在这期间进行）后换下一条线路
+            let limit: Double = 15
             if since > limit { engineFailed("\(Int(limit)) 秒没起播"); return }
         } else {
             // 有声音没画面：换内核（后台不判断；纯音频文件不会走到这里，因为别的内核也没画面时最后会停在最后一个内核）
@@ -718,8 +718,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             // 内核自己停着（来电等打断、外部暂停）：不算卡顿
             if engineHeld {
                 lastProgress = Date()
-            } else if idle > 8 {
-                stalled("缓冲超过 8 秒")
+            } else if idle > 15 {
+                stalled("缓冲超过 15 秒")
                 return
             }
             setBuffering(idle > 1.5)
@@ -748,26 +748,27 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
-    /// 起播失败：同一地址换下一个内核
+    /// 起播失败 / 播放出错：不换内核（和 TVBox 一样），交给换线路
     private func engineFailed(_ why: String = "") {
         guard active else { return }
         let next = chain.first(where: { !tried.contains($0) })
-        VODLog.w("播放", "\(Self.coreName(core)) 失败" + (why.isEmpty ? "" : "（\(why)）") + (next.map { "，换 \(Self.coreName($0))" } ?? ""))
+        VODLog.w("播放", "\(Self.coreName(core)) 失败" + (why.isEmpty ? "" : "（\(why)）") + (next.map { "，换 \(Self.coreName($0))" } ?? "，换下一条线路"))
         if played { pendingStart = position }
         startNext()
     }
 
-    /// 播放中断：原内核从当前位置重连，3 次后换内核
+    /// 播放中断（内核自己的重连也没救回来）：同一线路原位置重试 1 次，还不行换下一条线路
     private func interrupted(_ why: String = "") {
         guard active, let s = url else { return }
         pendingStart = position
-        VODLog.w("播放", "播放中断" + (why.isEmpty ? "" : "（\(why)）") + " · 位置 \(Self.timeText(position))" + (reconnects < 3 ? " · 第 \(reconnects + 1) 次重连" : " · 重连 3 次都失败，换内核"))
-        if reconnects < 3 {
+        VODLog.w("播放", "播放中断" + (why.isEmpty ? "" : "（\(why)）") + " · 位置 \(Self.timeText(position))" + (reconnects < 1 ? " · 原位置重试 1 次" : " · 已重试过，换下一条线路"))
+        if reconnects < 1 {
             reconnects += 1
             start(core, s)
         } else {
             reconnects = 0
-            startNext()
+            tried = chain
+            startNext(reason: L("播放中断") + (why.isEmpty ? "" : "（\(why)）"))
         }
     }
 
@@ -782,31 +783,27 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
-    /// 卡顿（缓冲超过 8 秒）：同一地址原位置重连，2 次后换线路（没有别的线路就换内核）
+    /// 卡顿（缓冲超过 15 秒，内核自己的重连没救回来）：同一线路原位置重试 1 次，再卡就换线路（没有别的线路就显示错误）
     private func stalled(_ why: String) {
         guard active, let s = url else { return }
         if Date().timeIntervalSince(lastStallAt) > 120 { stalls = 0 }
         lastStallAt = Date()
         stalls += 1
         pendingStart = position
-        if stalls <= 2 {
-            VODLog.w("播放", "卡顿（\(why)）· 位置 \(Self.timeText(position)) · 第 \(stalls) 次原位置重连")
+        if stalls <= 1 {
+            VODLog.w("播放", "卡顿（\(why)）· 位置 \(Self.timeText(position)) · 原位置重试 1 次")
             start(core, s)
             return
         }
         stalls = 0
         if let h = onAllEnginesFailed, h("反复卡顿") {
-            VODLog.w("播放", "卡顿（\(why)）· 位置 \(Self.timeText(position)) · 本线路已重连 2 次，换线路")
+            VODLog.w("播放", "卡顿（\(why)）· 位置 \(Self.timeText(position)) · 本线路已重试过，换线路")
             teardown()
             timer?.invalidate()
             return
         }
-        VODLog.w("播放", "卡顿（\(why)）· 位置 \(Self.timeText(position)) · 已重连 2 次，没有别的线路，换内核")
-        if chain.contains(where: { !tried.contains($0) }) {
-            startNext()
-        } else {
-            start(core, s)
-        }
+        VODLog.w("播放", "卡顿（\(why)）· 位置 \(Self.timeText(position)) · 已重试过，没有别的线路")
+        fail(L("播放反复卡顿，源站可能暂时连不上"))
     }
 
     /// 没预解析过时起播后才拿到广告时间段：补上（地址没变才用）
@@ -949,7 +946,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func skip(_ d: Double) { seek(to: position + d) }
 
     /// 可换用的内核（当前地址）
-    var engines: [Core] { url.map { makeChain($0) } ?? [] }
+    var engines: [Core] { url.map { allCores($0) } ?? [] }
 
     /// 手动换内核：从当前位置用指定内核重新播放
     func use(_ c: Core) {
@@ -959,7 +956,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         reconnects = 0
         errorText = nil
         tried = [c]
-        chain = makeChain(s)
+        chain = [c]
         start(c, s)
     }
 

@@ -343,6 +343,9 @@ enum VODService {
         let official = OfficialSite.matches(url)
         // 远程爬虫明确要求解析（parse = 1）
         let t4Parse = source?.isT4 == true
+        // 和 TVBox 一样：只有 VIP 线路（flag 在 qq / iqiyi / mgtv / youku … 列表里）、官方站网页、远程爬虫 parse=1 才用解析接口；
+        // 采集站自己 CDN 的分享页（share/… / index.html）不管探测是 404、超时还是连接中断，都不交给解析接口
+        let mayParse = official || t4Parse || OfficialSite.isVIPFlag(flag)
         if !official {
             VODLog.i("地址", "不是直链，先探测：\(VODLog.short(url))")
             if let u = URL(string: url), url.lowercased().hasPrefix("http") {
@@ -352,6 +355,10 @@ enum VODService {
                         return .media(r)
                     }
                     VODLog.w("地址", "探测：返回的不是视频，页面里也没找到能用的视频地址")
+                    if !mayParse {
+                        VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
+                        return .failed(L("页面里没找到能播放的视频地址"))
+                    }
                 } catch {
                     VODLog.w("地址", "探测失败：\(describe(error))")
                     // 采集站的分享页本身 404 / 410：源站文件已删除，解析接口也救不回来（它们是给官方视频站用的），这条线路直接判失效
@@ -361,12 +368,21 @@ enum VODService {
                         VODLog.w("地址", "分享页在源站已失效（\(why)），不再尝试解析接口")
                         return .failed(LF("源站文件已失效（%@）", why))
                     }
+                    if !mayParse {
+                        // 采集站分享页打不开（超时 / 连接中断 / TLS / 5xx）：这条线路失败，交给换线路，不试解析接口
+                        VODLog.w("地址", "采集站分享页打不开，不交给解析接口（只有 VIP 线路才用解析）")
+                        return .failed(describe(error) == "timeout" ? L("超时") : describe(error))
+                    }
                 }
             } else {
                 VODLog.w("地址", "地址不是 http(s)，无法探测")
             }
         } else {
             VODLog.i("地址", "官方视频站网页，交给解析接口：\(VODLog.short(url))")
+        }
+        if !mayParse {
+            VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
+            return .failed(L("此集需要解析，无法直接播放"))
         }
         let enabled = parses.filter { $0.enabled }
         if enabled.isEmpty {

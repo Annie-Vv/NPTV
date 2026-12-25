@@ -219,7 +219,8 @@ public final class KSCore: NSObject {
         o.userAgent = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
         // 网络：读超时 8 秒报错（交给 NPTV 换线），断流自动重连，重连最多等 2 秒
         o.formatContextOptions["rw_timeout"] = 8_000_000
-        o.formatContextOptions["reconnect_delay_max"] = 2
+        // 点播重连最多等 5 秒（TVBox 系 IJK / FFmpeg 播放器常用设置），直播 2 秒
+        o.formatContextOptions["reconnect_delay_max"] = vod ? 5 : 2
         o.formatContextOptions["reconnect"] = 1
         o.formatContextOptions["reconnect_streamed"] = 1
         o.formatContextOptions["fflags"] = "+discardcorrupt"

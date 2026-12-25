@@ -357,7 +357,16 @@ final class VODPlayback: ObservableObject, Identifiable {
                 return true
             }
         }
-        guard nextFallback(excluding: failedLines.union([line])) != nil else { return false }
+        guard nextFallback(excluding: failedLines.union([line])) != nil else {
+            // 所有线路都试过了（和 TVBox / 影视仓一样）：显示错误，带「重试」「换源搜索同名」，不再自动循环重试
+            let t = item.name, sub = subtitle
+            Task { [weak self] in
+                guard let self = self, !self.closed else { return }
+                VODLog.e("换线", "\(self.item.name) · \(self.current?.name ?? "")：所有线路都无法播放（\(why)）")
+                self.player?.showError(self.allFailedText(why), title: t, subtitle: sub)
+            }
+            return true
+        }
         // 不在播放器的回调里直接重新起播：回调返回后再换线
         Task { [weak self] in
             _ = self?.switchLine(why)
@@ -657,12 +666,11 @@ struct VODPlayerScreen: View {
                     Button { session.next() } label: { pill(L("下一集"), "forward.end") }
                 }
             }
-            if session.allDead {
-                Button {
-                    session.requestSearch()
-                    close()
-                } label: { pill(L("换源搜索同名"), "magnifyingglass") }
-            }
+            // 换源（和 TVBox / 影视仓一样，出错时总能换源搜索同名）
+            Button {
+                session.requestSearch()
+                close()
+            } label: { pill(L("换源搜索同名"), "magnifyingglass") }
             Button { showLog = true } label: { pill(L("查看日志"), "doc.text.magnifyingglass") }
         }
         .padding(20)
