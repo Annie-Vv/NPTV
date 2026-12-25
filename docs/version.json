@@ -1,13 +1,13 @@
 {
-  "version": "1.8.9",
-  "build": 32,
-  "minBuild": 32,
+  "version": "1.9.0",
+  "build": 33,
+  "minBuild": 33,
   "force": true,
-  "notes": "• 修复设置、配置、影视源页面列表行显示成浅灰色、文字看不清的问题\n• 液态玻璃界面（iOS 26 系统原生）",
+  "notes": "• 影视起播更快\n• 影视画面按真实比例显示，与直播共用画面比例设置\n• 自动跳过插播广告改用片源专属规则，真正生效",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-35/NPTV-unsigned.ipa",
-  "size": 47686056,
-  "sha256": "650dddd5b1999d02c1e77c95196a56a495a9fa061d8e1dc50b84c323fe763f85",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-36/NPTV-unsigned.ipa",
+  "size": 47725142,
+  "sha256": "dc69499b07792d5cebd7ea9bb8447fad9b1a8b19c64fae8001e5cb5fef9294d8",
   "mirrors": [],
   "date": "2026-12-25"
 }
