@@ -581,6 +581,18 @@ struct VODPlayerScreen: View {
                 if !sub.isEmpty { Text(sub).font(.caption).foregroundColor(.white.opacity(0.75)).lineLimit(1) }
             }
             Spacer()
+            // 画中画（和直播一样）：系统内核 / VLC 直接进小窗；MPV / KSPlayer / AetherEngine 没有画中画，会换成 VLC 从当前位置继续
+            if player.pipSupported {
+                Button {
+                    if let m = player.togglePiP() { session.flash(m) }
+                    bump()
+                } label: {
+                    Image(systemName: player.pipActive ? "pip.exit" : "pip.enter")
+                        .font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .background(Capsule().fill(Color.white.opacity(0.18)))
+                }
+            }
             engineMenu
             // 画面比例：和直播同一个全局设置（设置 › 画面比例与分辨率），切一次直播、影视都生效
             Button {
@@ -844,8 +856,10 @@ struct VODPlayerScreen: View {
 }
 
 
-/// 不闪的菜单：播放进度每 0.5 秒刷新一次整个播放页，普通 Menu 跟着重建，打开时会一闪一闪。
-/// 这里只有 key（当前选中项 + 选项列表）变了才重建菜单（.equatable()），进度刷新不影响它
+/// 不闪的菜单（1.9.5 改成 UIKit）：SwiftUI 的 Menu 在播放页每 0.5 秒刷新进度时会被重建，打开着的菜单一闪一闪
+///（1.9.4 用 .equatable() 挡也挡不干净）。现在菜单交给 UIKit：一个透明的 UIButton（showsMenuAsPrimaryAction，iOS 14+）
+/// 盖在 SwiftUI 画的按钮外观上，button.menu 只在 key（选中项 + 选项列表）变了才重新赋值，
+/// SwiftUI 怎么刷新都碰不到已经弹出来的菜单。
 struct StableMenu<MenuLabel: View>: View, Equatable {
     let key: String
     let items: [(String, Bool, () -> Void)]
@@ -862,13 +876,60 @@ struct StableMenu<MenuLabel: View>: View, Equatable {
     static func == (a: StableMenu, b: StableMenu) -> Bool { a.key == b.key }
 
     var body: some View {
-        Menu {
-            ForEach(items.indices, id: \.self) { i in
-                Button(action: items[i].2) {
-                    if items[i].1 { Label(items[i].0, systemImage: "checkmark") } else { Text(items[i].0) }
-                }
+        label
+            .overlay(UIKitMenuButton(key: key, items: items, onOpen: onOpen))
+    }
+}
+
+/// 透明的 UIKit 菜单按钮：点一下弹出 UIMenu
+struct UIKitMenuButton: UIViewRepresentable {
+    let key: String
+    let items: [(String, Bool, () -> Void)]
+    let onOpen: () -> Void
+
+    final class Coordinator {
+        var items: [(String, Bool, () -> Void)] = []
+        var onOpen: () -> Void = {}
+        var key: String?
+    }
+
+    /// 菜单弹出时通知外面（控制层暂停自动隐藏）
+    final class MenuButton: UIButton {
+        var onOpen: (() -> Void)?
+        override func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                             willDisplayMenuFor configuration: UIContextMenuConfiguration,
+                                             animator: UIContextMenuInteractionAnimating?) {
+            super.contextMenuInteraction(interaction, willDisplayMenuFor: configuration, animator: animator)
+            onOpen?()
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> MenuButton {
+        let b = MenuButton(type: .custom)
+        b.backgroundColor = .clear
+        b.showsMenuAsPrimaryAction = true
+        let c = context.coordinator
+        b.onOpen = { [weak c] in c?.onOpen() }
+        return b
+    }
+
+    func updateUIView(_ b: MenuButton, context: Context) {
+        let c = context.coordinator
+        // 动作用最新的闭包（按序号取），菜单本身只在 key 变了才换
+        c.items = items
+        c.onOpen = onOpen
+        let enabled = context.environment.isEnabled
+        if b.isEnabled != enabled { b.isEnabled = enabled }
+        guard c.key != key else { return }
+        c.key = key
+        let actions: [UIMenuElement] = items.indices.map { i in
+            UIAction(title: items[i].0, state: items[i].1 ? .on : .off) { [weak c] _ in
+                guard let c = c, c.items.indices.contains(i) else { return }
+                c.items[i].2()
             }
-            .onAppear { onOpen() }
-        } label: { label }
+        }
+        b.menu = UIMenu(title: "", children: actions)
     }
 }

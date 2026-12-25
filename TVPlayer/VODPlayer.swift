@@ -30,6 +30,18 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published private(set) var videoSize: CGSize = .zero
     @Published private(set) var title = ""
     @Published private(set) var subtitle = ""
+    /// 画中画小窗开着
+    @Published private(set) var pipActive = false
+    /// 画中画：系统内核用 AVPlayerLayer；VLC 把解码后的画面交给 AVSampleBufferDisplayLayer（和直播同一套 PiPHub）
+    let pip = PiPHub(vod: true)
+    /// 播放页点了画中画按钮后，VLC 这次播放一直交出画面（关掉小窗也保持，下次起播重置）
+    private var pipTapWanted = false
+    /// VLC 正在用“交出画面”模式（vmem 回调 → pipView）
+    private var vlcTap = false
+    private var tap: AnyObject?
+    private let pipView = EnhancedVideoView(frame: .zero)
+    /// 等小窗可以开（画面出来后）再开，0.3 秒一次
+    private var pendingPiP = 0
     /// 正在拖进度条：不要用播放器的时间覆盖界面
     var scrubbing = false
 
@@ -99,6 +111,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 进后台 / 被打断（来消息、来电、别的 App 放声音）前是不是在播：回来后没被用户暂停就接着播
     private var wasPlayingBeforeHold = false
     private var interruptObs: NSObjectProtocol?
+    /// 交出画面模式的显示器（后台没开小窗时先不送画面，回前台接上）
+    private var tapRenderer: AnyObject?
     private var timer: Timer?
     private var lastSave = Date()
     private var lastNowPlaying = ""
@@ -114,7 +128,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         super.init()
         videoView.backgroundColor = .black
         videoView.isUserInteractionEnabled = false
-        for v in [vlcView, sysView] as [UIView] {
+        for v in [vlcView, pipView, sysView] as [UIView] {
             v.frame = videoView.bounds
             v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             v.isUserInteractionEnabled = false
@@ -122,6 +136,15 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         vlcView.backgroundColor = .black
         sysView.isHidden = true
+        pipView.isHidden = true
+        pipView.displayLayer.videoGravity = .resizeAspect
+        pip.onActive = { [weak self] on in self?.pipChanged(on) }
+        pip.onRestore = { VODLog.i("画中画", "从小窗还原到播放页") }
+        pip.onSetPlaying = { [weak self] play in
+            guard let self = self, self.active else { return }
+            if play { self.resume() } else { self.pause() }
+        }
+        pip.onSkip = { [weak self] d in self?.skip(d) }
         // 电影常是 2.35:1 等比例：系统内核按原比例放进 16:9 画框，不拉伸
         sysView.playerLayer.videoGravity = .resizeAspect
         holder = makeHolder()
@@ -140,14 +163,18 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     // MARK: 发布（只在变化时赋值）
 
-    private func setPlaying(_ v: Bool) { if isPlaying != v { isPlaying = v } }
+    private func setPlaying(_ v: Bool) {
+        if isPlaying != v { isPlaying = v }
+        pip.setPaused(!v)
+    }
     private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
     private func setVideoSize(_ v: CGSize) {
         if videoSize != v { noteSize(v); videoSize = v }
     }
     private func setPosition(_ p: Double) {
         guard !scrubbing, p.isFinite else { return }
-        if abs(position - p) >= 0.25 { position = p }
+        // 只在显示的秒数变了（或跳了 1 秒以上）才发布：播放页每秒最多重画一次，不再每 0.5 秒
+        if Int(position) != Int(p) || abs(position - p) >= 1 { position = p }
     }
     private func setDuration(_ d: Double) {
         guard d.isFinite, d >= 0 else { return }
@@ -189,8 +216,15 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         endedFired = false
         userPaused = false
         resumeOnForeground = false
+        // 小窗里播下一集 / 换线路：继续交出画面，小窗不断
+        if !pipActive { pipTapWanted = false }
         tried = []
         chain = makeChain(s)
+        // 小窗里换集 / 换线路：MPV / KSPlayer / AetherEngine 没有画中画，这一集用 VLC（和直播画中画时一样）
+        if pipActive, let f = chain.first, f == .mpv || f == .ks || f == .aether {
+            VODLog.i("画中画", "小窗中：\(Self.coreName(f)) 没有画中画，这一集用 VLC")
+            chain = [.vlc]
+        }
         VODLog.i("播放", "开始：\(t) \(sub)" + (start > 1 ? " · 从 \(Self.timeText(start)) 续播" : "") + " · 内核顺序 " + chain.map { Self.coreName($0) }.joined(separator: " → "))
         if let fb = fb {
             VODLog.i("播放", "地址：\(VODLog.short(s))（预解析选好的画质；原地址 \(VODLog.short(fb.url))）" + (a.isEmpty ? "" : " · 插播广告 \(a.count) 段"))
@@ -296,6 +330,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if let e = KSEngine.shared { startKS(e, raw: s) } else { fallbackToVLC(); return }
         }
         applyAspect()
+        refreshPiP()
         startTimer()
         pushNowPlaying(force: true)
     }
@@ -312,7 +347,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let forced = a.ratio != nil
         switch core {
         case .vlc:
-            guard vlc.media != nil else { return }
+            // 交出画面模式（画中画）：画面在 pipView 里，强制比例由显示层拉伸
+            pipView.displayLayer.videoGravity = forced ? .resize : .resizeAspect
+            guard vlc.media != nil, !vlcTap else { return }
             if let r = a.vlc {
                 if Self.aspectC[r] == nil { Self.aspectC[r] = strdup(r) }
                 vlc.videoAspectRatio = Self.aspectC[r]
@@ -339,6 +376,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func setCore(_ c: Core) {
         if core != c { core = c }
         vlcView.isHidden = c != .vlc
+        pipView.isHidden = true
         sysView.isHidden = c != .system
         if let mv = MPVEngine.existing?.view { mv.isHidden = c != .mpv }
         if let kv = KSEngine.existing?.view { kv.isHidden = c != .ks }
@@ -392,13 +430,19 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func retireVLC() {
         let old = vlc, oldHolder = holder
         oldHolder.isHidden = true
+        // 交出画面模式的帧回调对象要活到旧播放器彻底停掉（回调里用的是它的指针）
+        var keep: [AnyObject] = []
+        if let t = tap { keep.append(t) }
+        if #available(iOS 17.0, *), let t = tap as? VLCFrameTap { t.onFrame = nil }
+        tap = nil
+        vlcTap = false
         vlc = VLCMediaPlayer()
         holder = makeHolder()
         vlc.drawable = holder
         vlc.delegate = self
         retiring += 1
         retireStarted = Date()
-        VLCReaper.retire(old) { [weak self] in
+        VLCReaper.retire(old, keep: keep) { [weak self] in
             oldHolder.removeFromSuperview()
             guard let self = self else { return }
             self.retiring = max(0, self.retiring - 1)
@@ -432,6 +476,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         vlc.audio?.isMuted = !audioGateOpen
         vlc.audio?.volume = 100
         vlc.media = m
+        attachTapIfNeeded()
+        vlcView.isHidden = vlcTap
+        pipView.isHidden = !vlcTap
         vlc.play()
     }
 
@@ -461,6 +508,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard core == .vlc, active else { return }
         let s = vlc.videoSize
         if s.height > 0 { videoOK = true; setVideoSize(s) }
+        else if vlcTap, #available(iOS 17.0, *), let pb = (tap as? VLCFrameTap)?.latest {
+            // 交出画面模式：VLC 可能不报尺寸，用交出来的画面算
+            let w = CVPixelBufferGetWidth(pb), h = CVPixelBufferGetHeight(pb)
+            if h > 0 { videoOK = true; setVideoSize(CGSize(width: w, height: h)) }
+        }
     }
 
     private func noteSize(_ s: CGSize) {
@@ -760,6 +812,22 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
         // 有的内核只报“出画面”不报尺寸：每次 tick 都补一下“起播成功”的记录（已记过就什么都不做）
         logStartIfReady()
+        if pipActive {
+            pip.setProgress(position: pos > 0 ? pos : position, duration: dur > 0 ? dur : duration, paused: !isPlaying)
+            // 系统内核的小窗自己控制 AVPlayer：小窗里点了播放 / 暂停，按用户操作同步
+            if core == .system, played {
+                if userPaused, enginePlaying {
+                    userPaused = false
+                    lastProgress = Date()
+                    setPlaying(true)
+                } else if !userPaused, engineHeld {
+                    userPaused = true
+                    wasPlayingBeforeHold = false
+                    setPlaying(false)
+                    if duration > 0 { onProgress?(position, duration) }
+                }
+            }
+        }
         if userPaused { pushNowPlaying(); return }
         let since = Date().timeIntervalSince(startedAt)
         let idle = Date().timeIntervalSince(lastProgress)
@@ -1077,6 +1145,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func stop() {
         timer?.invalidate()
         timer = nil
+        // 关掉点播：小窗一起关，也不再允许回桌面自动开小窗
+        pendingPiP = 0
+        pipTapWanted = false
+        if pipActive || pip.isActive { pip.stop() }
+        pip.use(system: false, playerLayer: sysView.playerLayer, sampleLayer: pipView.displayLayer, sampleReady: false, auto: false)
         teardown()
         url = nil
         setPlaying(false)
@@ -1097,16 +1170,34 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard active, !inBackground else { return }
         inBackground = true
         wasPlayingBeforeHold = isPlaying && !userPaused
+        // 画中画中：什么都不动，继续播（和直播一样）
+        if pipActive || pip.isActive { return }
+        // 开了“回到桌面自动画中画”且当前内核有画中画：系统会在进后台之后才报告小窗开始，先等一下再决定
+        let autoPiP = (store?.autoPiP ?? false) && PiPHub.supported && (core == .system || (core == .vlc && vlcTap))
         if !(store?.backgroundPlay ?? true) {
-            if isPlaying { pause(); resumeOnForeground = true }
+            if autoPiP {
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    guard let self = self, self.inBackground, !self.pipActive, !self.pip.isActive else { return }
+                    if self.isPlaying { self.pause(); self.resumeOnForeground = true }
+                }
+            } else if isPlaying { pause(); resumeOnForeground = true }
             return
         }
-        // 系统内核：画面层断开，声音才会在后台继续
+        // 系统内核：画面层断开，声音才会在后台继续（等自动画中画先开起来）
         if core == .system {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self = self, self.inBackground, self.core == .system else { return }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self = self, self.inBackground, !self.pipActive, !self.pip.isActive, self.core == .system else { return }
                 self.sysView.playerLayer.player = nil
+            }
+        }
+        // VLC 交出画面模式但没开小窗：后台不再往显示层送画面（省电），声音照常
+        if core == .vlc && vlcTap {
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard let self = self, self.inBackground, !self.pipActive, !self.pip.isActive, self.vlcTap else { return }
+                if #available(iOS 17.0, *), let t = self.tap as? VLCFrameTap { t.onFrame = nil }
             }
         }
         if core == .mpv { MPVEngine.existing?.setVideoEnabled(false) }
@@ -1119,6 +1210,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         inBackground = false
         lastProgress = Date()   // 后台挂起的那段不算卡顿
         if let p = sys, sysView.playerLayer.player !== p { sysView.playerLayer.player = p }
+        if vlcTap, #available(iOS 17.0, *), let t = tap as? VLCFrameTap, t.onFrame == nil, let r = tapRenderer as? FrameRenderer {
+            t.onFrame = { pb in r.show(pb) }
+        }
         if core == .mpv { MPVEngine.existing?.setVideoEnabled(true) }
         if core == .ks { KSEngine.existing?.setVideoEnabled(true) }
         if core == .aether { AetherKernel.existing?.setVideoEnabled(true) }
@@ -1165,6 +1259,103 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                     }
                 }
             }
+        }
+    }
+
+    // MARK: 画中画（和直播同一套：系统内核 AVPlayerLayer，VLC 交出画面到 AVSampleBufferDisplayLayer，需要 iOS 17）
+
+    var pipSupported: Bool { PiPHub.supported }
+
+    /// 开了“回到桌面自动画中画”：VLC 一直交出画面，回桌面时小窗能直接开（和直播的自动画中画一样）
+    private var autoTap: Bool {
+        guard store?.autoPiP == true, PiPHub.supported, Enhance.tapAvailable else { return false }
+        guard #available(iOS 17.0, *) else { return false }
+        return true
+    }
+
+    /// VLC 起播前（play() 之前）：需要画中画时让 VLC 把画面交出来
+    private func attachTapIfNeeded() {
+        guard pipTapWanted || autoTap, PiPHub.supported, Enhance.tapAvailable else { return }
+        guard #available(iOS 17.0, *) else { return }
+        pipView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        let t = VLCFrameTap()
+        let r = FrameRenderer(renderer: pipView.displayLayer.sampleBufferRenderer)
+        t.onFrame = { pb in r.show(pb) }
+        if t.attach(to: vlc) {
+            tap = t
+            tapRenderer = r
+            vlcTap = true
+            VODLog.i("画中画", "VLC 交出画面（画中画用）" + (pipTapWanted ? "" : " · 回到桌面自动画中画已开"))
+        } else {
+            pipTapWanted = false
+            VODLog.w("画中画", "VLC 交出画面失败，这条线路暂时不能画中画")
+        }
+    }
+
+    /// 告诉 PiPHub 现在用哪种小窗、回桌面能不能自动开
+    private func refreshPiP() {
+        let sysCore = core == .system
+        let buf = core == .vlc && vlcTap
+        pip.use(system: sysCore, playerLayer: sysView.playerLayer, sampleLayer: pipView.displayLayer,
+                sampleReady: buf, auto: (store?.autoPiP ?? false) && (sysCore || buf))
+    }
+
+    /// 播放页的画中画按钮。返回要提示给用户的文字（nil = 不用提示）
+    @discardableResult
+    func togglePiP() -> String? {
+        if pipActive || pip.isActive { pip.stop(); return nil }
+        guard let s = url else { return nil }
+        guard PiPHub.supported else { return L("这台设备不支持画中画") }
+        if core == .system || (core == .vlc && vlcTap) {
+            if core == .vlc { pipTapWanted = true }   // 关掉小窗后也保持交出画面，再点马上能开
+            pip.start()
+            if !pip.possible { pendingPiP = 10; tryPendingPiP() }
+            return nil
+        }
+        // VLC 普通画面 / MPV / KSPlayer / AetherEngine：换成 VLC 交出画面模式，从当前位置继续，画面出来后自动进小窗
+        // （和直播一样：画中画要 VLC 交出画面；iOS 17 以下没有这条路时，HTTP 地址改用系统内核）
+        let from = core
+        let canTap: Bool
+        if #available(iOS 17.0, *) { canTap = Enhance.tapAvailable } else { canTap = false }
+        let target: Core
+        if canTap { target = .vlc }
+        else if StreamProto.isHTTP(s) { target = .system }
+        else { return L("这条线路暂时不支持画中画") }
+        if target == .vlc { pipTapWanted = true }
+        if played || position > 0 { pendingStart = position }
+        VODLog.i("画中画", from == target ? "\(Self.coreName(from)) 切到交出画面模式，从 \(Self.timeText(pendingStart)) 继续"
+                                          : "\(Self.coreName(from)) 没有画中画，改用 \(Self.coreName(target)) 从 \(Self.timeText(pendingStart)) 继续（菜单里可以换回）")
+        reconnects = 0
+        errorText = nil
+        tried = [target]
+        chain = [target]
+        start(target, s)
+        if target == .vlc && !vlcTap { pipTapWanted = false; return L("这条线路暂时不支持画中画") }
+        pendingPiP = 25
+        tryPendingPiP()
+        return from == target || from == .vlc ? L("正在准备画中画…") : LF("%@ 没有画中画，已换成 %@", Self.coreName(from), Self.coreName(target))
+    }
+
+    private func tryPendingPiP() {
+        guard pendingPiP > 0, !pipActive, active else { pendingPiP = 0; return }
+        if pip.possible {
+            pendingPiP = 0
+            pip.start()
+            return
+        }
+        pendingPiP -= 1
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            self?.tryPendingPiP()
+        }
+    }
+
+    private func pipChanged(_ on: Bool) {
+        if pipActive != on { pipActive = on }
+        VODLog.i("画中画", on ? "小窗已打开（\(Self.coreName(core))）" : "小窗已关闭")
+        if on {
+            pip.setPaused(!isPlaying)
+            pip.setProgress(position: position, duration: duration, paused: !isPlaying)
         }
     }
 

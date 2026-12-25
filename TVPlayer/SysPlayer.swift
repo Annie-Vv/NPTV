@@ -110,8 +110,35 @@ final class PiPState: @unchecked Sendable {
     }
 }
 
-/// 画中画里的暂停状态：系统在任意线程来问，所以放在全局
-private let pipPausedState = PiPState()
+/// 点播画中画的进度条：系统在任意线程来问（位置、总长、更新时的主机时间）
+final class PiPClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pos: Double = 0
+    private var dur: Double = 0
+    private var at: Double = 0
+    private var paused = false
+    func set(position: Double, duration: Double, paused p: Bool) {
+        lock.lock()
+        pos = position; dur = duration; paused = p
+        at = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        lock.unlock()
+    }
+    /// 现在应该在第几秒（暂停时不走）
+    var expected: Double {
+        lock.lock(); defer { lock.unlock() }
+        return paused ? pos : pos + (CMClockGetTime(CMClockGetHostTimeClock()).seconds - at)
+    }
+    var duration: Double { lock.lock(); defer { lock.unlock() }; return dur }
+    /// 显示层用主机时钟：进度条 = [现在 - 当前位置, 现在 - 当前位置 + 总长]
+    var range: CMTimeRange {
+        lock.lock(); defer { lock.unlock() }
+        guard dur > 0 else { return CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity) }
+        let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        let cur = paused ? pos : pos + (now - at)
+        return CMTimeRange(start: CMTime(seconds: now - cur, preferredTimescale: 600),
+                           duration: CMTime(seconds: dur, preferredTimescale: 600))
+    }
+}
 
 /// 两套画中画：系统内核用 AVPlayerLayer；VLC 内核把解码后的画面送进 AVSampleBufferDisplayLayer 再画中画
 @MainActor
@@ -119,6 +146,21 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
     var onActive: ((Bool) -> Void)?
     var onRestore: (() -> Void)?
     var onSetPlaying: ((Bool) -> Void)?
+    /// 点播：小窗里点了快进 / 快退（秒）
+    var onSkip: ((Double) -> Void)?
+
+    /// 画中画里的暂停状态（系统在任意线程来问，每个小窗各一份：直播和点播互不影响）
+    private let pausedState = PiPState()
+    /// 点播：有进度条和快进快退；直播：没有进度条
+    private let clock = PiPClock()
+    private let vod: Bool
+    /// 全 App 同一时间只开一个小窗：开新的先关掉别的（直播 / 点播）
+    private static weak var current: PiPHub?
+
+    init(vod: Bool = false) {
+        self.vod = vod
+        super.init()
+    }
 
     private var layerPiP: AVPictureInPictureController?
     private var bufferPiP: AVPictureInPictureController?
@@ -169,14 +211,25 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
     }
 
     func setPaused(_ p: Bool) {
-        if pipPausedState.paused != p {
-            pipPausedState.paused = p
+        if pausedState.paused != p {
+            pausedState.paused = p
             bufferPiP?.invalidatePlaybackState()
         }
     }
 
+    /// 点播：更新小窗进度条（只在跳转、总长变化、暂停切换时让系统重新读，平时它自己按时钟走）
+    func setProgress(position: Double, duration: Double, paused: Bool) {
+        guard vod else { return }
+        let drift = abs(clock.expected - position)
+        let changed = abs(clock.duration - duration) >= 1 || drift > 1.5 || paused != pausedState.paused
+        clock.set(position: position, duration: duration, paused: paused)
+        if changed { bufferPiP?.invalidatePlaybackState() }
+    }
+
     func start() {
         let c = useSystem ? layerPiP : (bufferReady ? bufferPiP : nil)
+        if let other = Self.current, other !== self { other.stop() }
+        Self.current = self
         if let c = c, !c.isPictureInPictureActive { c.startPictureInPicture() }
     }
 
@@ -188,7 +241,12 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
     // MARK: AVPictureInPictureControllerDelegate
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in self.onActive?(true) }
+        Task { @MainActor in
+            // 自动画中画（回到桌面）不经过 start()：这里也保证只有一个小窗
+            if let other = Self.current, other !== self { other.stop() }
+            Self.current = self
+            self.onActive?(true)
+        }
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
@@ -211,17 +269,17 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
     // MARK: AVPictureInPictureSampleBufferPlaybackDelegate（VLC 画面的画中画）
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController, setPlaying playing: Bool) {
-        pipPausedState.paused = !playing
+        pausedState.paused = !playing
         Task { @MainActor in self.onSetPlaying?(playing) }
     }
 
     nonisolated func pictureInPictureControllerTimeRangeForPlayback(_ pictureInPictureController: AVPictureInPictureController) -> CMTimeRange {
-        // 直播：没有进度条
-        CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
+        // 直播：没有进度条；点播：按当前位置和总长
+        vod ? clock.range : CMTimeRange(start: .negativeInfinity, duration: .positiveInfinity)
     }
 
     nonisolated func pictureInPictureControllerIsPlaybackPaused(_ pictureInPictureController: AVPictureInPictureController) -> Bool {
-        pipPausedState.paused
+        pausedState.paused
     }
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
@@ -230,7 +288,11 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                                 skipByInterval skipInterval: CMTime,
                                                 completion completionHandler: @escaping () -> Void) {
-        completionHandler()
+        let secs = skipInterval.seconds
+        Task { @MainActor in
+            if self.vod, secs.isFinite { self.onSkip?(secs) }
+            completionHandler()
+        }
     }
 }
 
