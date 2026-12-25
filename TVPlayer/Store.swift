@@ -73,6 +73,8 @@ final class Store: ObservableObject {
         rightAction = SwipeAction(rawValue: ud.string(forKey: "gR") ?? "") ?? .volume
         reverseZap = ud.bool(forKey: "gRev")
         fitMode = FitMode.load(ud.string(forKey: "fit"))
+        // 1.9.2：用户要求横屏画面全局铺满。升级时一次性把“横屏（原始比例时）”改成填充，之后仍可在设置里改回
+        if !ud.bool(forKey: "fitFill192") { ud.set(true, forKey: "fitFill192"); ud.set(FitMode.fill.rawValue, forKey: "fit"); fitMode = .fill }
         previews = ud.object(forKey: "pv") as? Bool ?? true
         previewsWifiOnly = ud.object(forKey: "pvWifi") as? Bool ?? true
         appearance = Appearance(rawValue: ud.string(forKey: "look") ?? "") ?? .system

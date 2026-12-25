@@ -482,10 +482,15 @@ struct VODPlayerScreen: View {
         GeometryReader { geo in
             ZStack {
                 Color.black.ignoresSafeArea()
-                VODVideoSurface(player: player, mode: surfaceMode, aspect: surfaceAspect)
-                    .ignoresSafeArea()
-                    .frame(width: geo.size.width, height: land ? geo.size.height : min(geo.size.width * 9 / 16, geo.size.height))
-                    .frame(maxHeight: .infinity)
+                // 1.9.2：视频画框用整块屏幕（不避让灵动岛 / 底部横条）。以前画框按安全区大小，
+                // 横屏左右各少一条安全区宽度，铺满也留黑边。竖屏画框高度跟着画面比例走，不再固定 16:9
+                GeometryReader { full in
+                    let fw = full.size.width, fh = full.size.height
+                    VODVideoSurface(player: player, mode: surfaceMode, aspect: surfaceAspect)
+                        .frame(width: fw, height: land ? fh : min(fw / max(surfaceAspect, 1.0), fh))
+                        .frame(width: fw, height: fh)
+                }
+                .ignoresSafeArea()
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
                     .onTapGesture { toggleControls() }
