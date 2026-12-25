@@ -391,7 +391,7 @@ struct VODHomeView: View {
 
     private func headerIcon(_ name: String) -> some View {
         Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(.primary)
-            .frame(width: 36, height: 36).liquidGlass(shape: .circle, opacity: 0.45)
+            .frame(width: 36, height: 36).glassControl(.circle, opacity: 0.45)
     }
 
     private var emptyState: some View {
@@ -457,7 +457,7 @@ struct VODHomeView: View {
             Spacer()
             Button { model.reload(s) } label: {
                 Image(systemName: "arrow.clockwise").font(.subheadline.weight(.semibold)).foregroundColor(.primary)
-                    .frame(width: 34, height: 34).liquidGlass(shape: .circle, opacity: 0.45)
+                    .frame(width: 34, height: 34).glassControl(.circle, opacity: 0.45)
             }
             .disabled(model.loading)
         }

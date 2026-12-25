@@ -227,7 +227,8 @@ final class Store: ObservableObject {
         guard let d = data, let t = String(data: d, encoding: .utf8) else {
             let why: String
             switch err {
-            case .notConnectedToInternet, .networkConnectionLost: why = L("手机没有网络")
+            case .notConnectedToInternet: why = L("手机没有网络")
+            case .networkConnectionLost: why = L("网络连接中断")
             case .timedOut: why = L("连接超时")
             case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .secureConnectionFailed: why = L("订阅服务器连不上")
             default: why = L("网络不稳定")

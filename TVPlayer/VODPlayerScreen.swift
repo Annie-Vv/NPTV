@@ -492,7 +492,8 @@ struct VODPlayerScreen: View {
                     VStack {
                         Text(n).font(.footnote.weight(.semibold)).foregroundColor(.white)
                             .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(Capsule().fill(Color.black.opacity(0.7)))
+                            .background(Capsule().fill(Color.black.opacity(0.35)))
+                            .liquidGlass(shape: .capsule, opacity: 0.5)
                             .padding(.top, land ? 16 : 60)
                         Spacer()
                     }
@@ -675,7 +676,8 @@ struct VODPlayerScreen: View {
         }
         .padding(20)
         .sheet(isPresented: $showLog) { VODLogSheet() }
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color.black.opacity(0.6)))
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.black.opacity(0.35)))
+        .liquidGlass(shape: .roundedRect(cornerRadius: 22), opacity: 0.5)
     }
 
     private var lineCount: Int { session.lines.count }
@@ -749,7 +751,7 @@ struct VODPlayerScreen: View {
             .padding(16)
             .frame(width: w)
             .frame(maxHeight: land ? .infinity : geo.size.height * 0.55)
-            .background(Rectangle().fill(.ultraThinMaterial).environment(\.colorScheme, .dark).ignoresSafeArea())
+            .glassPanel()
             .transition(.move(edge: land ? .trailing : .bottom))
         }
     }
@@ -765,14 +767,14 @@ struct VODPlayerScreen: View {
     private func circleButton(_ name: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: name).font(.system(size: 16, weight: .bold)).foregroundColor(.white)
-                .frame(width: 36, height: 36).background(Circle().fill(Color.white.opacity(0.18)))
+                .frame(width: 36, height: 36).glassControl(.circle, opacity: 0.4)
         }
     }
 
     private func pill(_ t: String, _ icon: String) -> some View {
         Label(t, systemImage: icon).font(.caption.weight(.semibold)).foregroundColor(.white)
             .padding(.horizontal, 11).padding(.vertical, 7)
-            .background(Capsule().fill(Color.white.opacity(0.18)))
+            .glassControl(.capsule, opacity: 0.4)
     }
 
     private func toggleControls() {

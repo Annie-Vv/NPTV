@@ -1,43 +1,161 @@
 import SwiftUI
 
-// Local replacement for the metneo/LiquidGlass package (its Swift 6.3 tools
-// version breaks Xcode 26.3 builders). iOS 26+: native Liquid Glass;
-// older iOS: frosted material with a light rim.
-enum GlassShape {
-    case capsule
-    case circle
-    case roundedRect(cornerRadius: CGFloat)
-}
+// NPTV glass helpers built on the vendored metneo/LiquidGlass library
+// (TVPlayer/ThirdParty/LiquidGlass, MIT). The library provides
+// `liquidGlass(shape:opacity:)`, `liquidGlassVersion(_:)`, `glassStyleButton(...)`
+// and `GlassToggleStyle`: native Liquid Glass on iOS 26+, its own frosted-glass
+// renderer (highlight, edge light, shadow) on iOS 15–25.
+//
+// Everything that needs an iOS 26 symbol is gated twice: `#if compiler(>=6.2)`
+// (SDK 26 / Xcode 26) and `#available(iOS 26.0, *)` at run time.
 
-enum GlassVersion { case v27 }
+/// Groups neighbouring glass elements so iOS 26 renders them as one glass
+/// layer (GlassEffectContainer). Plain content below 26.
+struct GlassGroup<Content: View>: View {
+    let spacing: CGFloat
+    let content: Content
 
-struct GlassModifier: ViewModifier {
-    let shape: GlassShape
-    let opacity: Double
-
-    func body(content: Content) -> some View {
-        switch shape {
-        case .capsule: apply(content, Capsule())
-        case .circle: apply(content, Circle())
-        case .roundedRect(let r): apply(content, RoundedRectangle(cornerRadius: r, style: .continuous))
-        }
+    init(spacing: CGFloat = 12, @ViewBuilder content: () -> Content) {
+        self.spacing = spacing
+        self.content = content()
     }
 
-    @ViewBuilder
-    private func apply<S: Shape>(_ content: Content, _ s: S) -> some View {
+    var body: some View {
+#if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            content.glassEffect(.regular, in: s)
+            GlassEffectContainer(spacing: spacing) { content }
         } else {
             content
-                .background(s.fill(.ultraThinMaterial))
-                .overlay(s.stroke(Color.white.opacity(0.18 + opacity * 0.2), lineWidth: 0.8))
         }
+#else
+        content
+#endif
     }
 }
 
 extension View {
-    func liquidGlass(shape: GlassShape, opacity: Double = 0.5) -> some View {
-        modifier(GlassModifier(shape: shape, opacity: opacity))
+    /// Tappable glass (player buttons, chips): iOS 26 interactive Liquid Glass
+    /// that reacts to touch; library fallback below 26.
+    @ViewBuilder
+    func glassControl(_ shape: BackgroundShape = .circle, opacity: CGFloat = 0.5) -> some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.glassEffect(.regular.interactive(), in: shape)
+        } else {
+            self.liquidGlass(shape: shape, opacity: opacity)
+        }
+#else
+        self.liquidGlass(shape: shape, opacity: opacity)
+#endif
     }
-    func liquidGlassVersion(_ v: GlassVersion) -> some View { self }
+
+    /// Large glass card (settings header, subscription status).
+    func glassCard(cornerRadius: CGFloat = 24, opacity: CGFloat = 0.55) -> some View {
+        self.liquidGlass(shape: .roundedRect(cornerRadius: cornerRadius), opacity: opacity)
+    }
+
+    /// Dark glass panel laid over video (landscape channel panel, episode panel).
+    /// A light dark tint keeps text readable over bright video.
+    @ViewBuilder
+    func glassPanel() -> some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.background(
+                Rectangle().fill(Color.black.opacity(0.2))
+                    .glassEffect(.regular.tint(Color.black.opacity(0.45)), in: Rectangle())
+                    .environment(\.colorScheme, .dark)
+                    .ignoresSafeArea()
+            )
+        } else {
+            self.background(PanelFallback())
+        }
+#else
+        self.background(PanelFallback())
+#endif
+    }
+}
+
+private struct PanelFallback: View {
+    var body: some View {
+        Rectangle().fill(.ultraThinMaterial)
+            .overlay(Rectangle().fill(Color.black.opacity(0.4)))
+            .environment(\.colorScheme, .dark)
+            .ignoresSafeArea()
+    }
+}
+
+/// Row background for grouped settings / config lists: translucent glass so
+/// the app background shows through (native glass on iOS 26).
+struct GlassRowBackground: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            Rectangle().fill(Color.white.opacity(scheme == .dark ? 0.02 : 0.25))
+                .glassEffect(.regular, in: Rectangle())
+        } else {
+            fallback
+        }
+#else
+        fallback
+#endif
+    }
+
+    private var fallback: some View {
+        Rectangle().fill(.ultraThinMaterial)
+            .overlay(Rectangle().fill(Color.white.opacity(scheme == .dark ? 0.04 : 0.35)))
+    }
+}
+
+/// `Section` whose rows sit on glass. Same trailing-closure syntax as `Section`.
+struct GlassSection<Content: View, Header: View, Footer: View>: View {
+    let content: Content
+    let header: Header
+    let footer: Footer
+
+    init(@ViewBuilder content: () -> Content,
+         @ViewBuilder header: () -> Header,
+         @ViewBuilder footer: () -> Footer) {
+        self.content = content()
+        self.header = header()
+        self.footer = footer()
+    }
+
+    var body: some View {
+        Section {
+            content.listRowBackground(GlassRowBackground())
+        } header: {
+            header
+        } footer: {
+            footer
+        }
+    }
+}
+
+extension GlassSection where Footer == EmptyView {
+    init(@ViewBuilder content: () -> Content, @ViewBuilder header: () -> Header) {
+        self.init(content: content, header: header, footer: { EmptyView() })
+    }
+}
+
+extension GlassSection where Header == EmptyView, Footer == EmptyView {
+    init(@ViewBuilder content: () -> Content) {
+        self.init(content: content, header: { EmptyView() }, footer: { EmptyView() })
+    }
+}
+
+extension GlassSection where Header == EmptyView {
+    init(@ViewBuilder content: () -> Content, @ViewBuilder footer: () -> Footer) {
+        self.init(content: content, header: { EmptyView() }, footer: footer)
+    }
+}
+
+/// Transparent grouped list over the shared app background.
+struct GlassForm: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .modifier(ClearList())
+            .background(AppBackground())
+    }
 }

@@ -18,7 +18,7 @@ struct VODSourcesView: View {
         ZStack {
             AppBackground()
             List {
-                Section {
+                GlassSection {
                     if vod.sources.isEmpty {
                         Text(L("还没有影视源。点右上角“+”添加苹果CMS接口，或导入 TVBox 配置。"))
                             .font(.footnote).foregroundColor(.secondary)
@@ -52,13 +52,13 @@ struct VODSourcesView: View {
                     healthSection
                 }
 
-                Section {
-                    Button { showImport = true } label: { Label(L("导入 TVBox 配置"), systemImage: "square.and.arrow.down") }
+                GlassSection {
+                    Button { showImport = true } label: { SettingRow(L("导入 TVBox 配置"), "square.and.arrow.down.fill", .indigo) }
                 } footer: {
                     Text(L("导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"))
                 }
 
-                Section {
+                GlassSection {
                     ForEach(vod.parses) { p in
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
@@ -74,16 +74,16 @@ struct VODSourcesView: View {
                     }
                     .onDelete { vod.parses.remove(atOffsets: $0) }
                     .onMove { vod.parses.move(fromOffsets: $0, toOffset: $1) }
-                    Button { showParseAdd = true } label: { Label(L("添加解析接口"), systemImage: "plus") }
+                    Button { showParseAdd = true } label: { SettingRow(L("添加解析接口"), "plus", .green) }
                 } header: {
                     Text(L("解析接口"))
                 } footer: {
                     Text(L("剧集地址不是直接的视频地址（网页播放页）时，按顺序把“解析接口 + 剧集地址”请求一遍，取返回里的视频地址。直链总是优先直接播放。"))
                 }
 
-                Section {
-                    Toggle(L("自动播放下一集"), isOn: $vod.autoNext)
-                    Toggle(L("自动跳过插播广告"), isOn: $vod.skipAds)
+                GlassSection {
+                    Toggle(isOn: $vod.autoNext) { SettingRow(L("自动播放下一集"), "forward.end.fill", .orange) }
+                    Toggle(isOn: $vod.skipAds) { SettingRow(L("自动跳过插播广告"), "scissors", .pink) }
                     Button(role: .destructive) { confirmHistory = true } label: { Text(L("清空播放记录")) }
                         .disabled(vod.history.isEmpty)
                     Button {
@@ -93,11 +93,8 @@ struct VODSourcesView: View {
                             posterSize = 0
                         }
                     } label: {
-                        HStack {
-                            Text(L("清除海报缓存"))
-                            Spacer()
-                            Text(posterSize < 0 ? "…" : CacheSize.text(posterSize)).foregroundColor(.secondary)
-                        }
+                        SettingRow(L("清除海报缓存"), "photo.fill.on.rectangle.fill", .gray,
+                                   value: posterSize < 0 ? "…" : CacheSize.text(posterSize))
                     }
                 } header: { Text(L("点播")) }
             }
@@ -144,7 +141,7 @@ struct VODSourcesView: View {
         let timeout = count { $0.message == "timeout" }
         let http = count { $0.message.hasPrefix("HTTP") }
         let other = dead.count - html - tls - timeout - http
-        return Section {
+        return GlassSection {
             HStack(spacing: 14) {
                 stat(L("可用"), ok.count, .green)
                 stat(L("不支持搜索"), noSearch, .orange)
@@ -229,14 +226,14 @@ struct VODSourceEditView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section {
+                GlassSection {
                     TextField(L("名称（可留空）"), text: $name)
                     TextField("https://…/api.php/provide/vod/", text: $api)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                 } header: { Text(L("接口")) } footer: {
                     if dupe { Text(L("这个地址已经添加过了")).foregroundColor(.orange) }
                 }
-                Section {
+                GlassSection {
                     Picker(L("格式"), selection: $format) {
                         Text(L("自动识别")).tag(VODSource.Format.auto)
                         Text("JSON").tag(VODSource.Format.json)
@@ -244,7 +241,7 @@ struct VODSourceEditView: View {
                     }
                     Toggle(L("参与全局搜索"), isOn: $searchable)
                 }
-                Section {
+                GlassSection {
                     Button {
                         Task { await test() }
                     } label: {
@@ -261,6 +258,7 @@ struct VODSourceEditView: View {
                     .disabled(!valid || testing)
                 }
             }
+            .modifier(GlassForm())
             .navigationTitle(source == nil ? L("添加影视源") : L("编辑影视源"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -324,7 +322,7 @@ struct VODParseEditView: View {
     var body: some View {
         NavigationView {
             Form {
-                Section {
+                GlassSection {
                     TextField(L("名称（可留空）"), text: $name)
                     TextField("https://…/?url=", text: $url)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -332,6 +330,7 @@ struct VODParseEditView: View {
                     Text(L("播放时请求“解析接口地址 + 剧集地址”，支持返回 JSON（url 字段）、m3u8 或含视频地址的网页。"))
                 }
             }
+            .modifier(GlassForm())
             .navigationTitle(L("添加解析接口"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -374,6 +373,7 @@ struct VODImportView: View {
                     inputSection
                 }
             }
+            .modifier(GlassForm())
             .navigationTitle(L("导入 TVBox 配置"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -392,7 +392,7 @@ struct VODImportView: View {
 
     private var inputSection: some View {
         Group {
-            Section {
+            GlassSection {
                 Picker("", selection: $mode) {
                     Text(L("配置地址")).tag(0)
                     Text(L("粘贴内容")).tag(1)
@@ -410,7 +410,7 @@ struct VODImportView: View {
             } footer: {
                 Text(L("支持 JSON（可带注释）、Base64、图片包装的配置，以及多仓库列表。"))
             }
-            Section {
+            GlassSection {
                 Button {
                     Task { await load() }
                 } label: {
@@ -432,7 +432,7 @@ struct VODImportView: View {
     }
 
     private func repoSection(_ r: TVBoxImport) -> some View {
-        Section {
+        GlassSection {
             ForEach(r.repos, id: \.self) { repo in
                 Button {
                     url = repo.url
@@ -450,7 +450,7 @@ struct VODImportView: View {
     }
 
     @ViewBuilder private func previewSection(_ r: TVBoxImport) -> some View {
-        Section {
+        GlassSection {
             Text(LF("%@ 个可用影视源，已跳过 %@ 个安卓插件源", "\(r.sources.count)", "\(r.skippedSites)"))
                 .font(.subheadline.weight(.semibold))
             if r.salvaged > 0 || r.remote > 0 {
@@ -465,7 +465,7 @@ struct VODImportView: View {
             }
         }
         if !r.sources.isEmpty {
-            Section {
+            GlassSection {
                 ForEach(r.sources) { s in
                     VStack(alignment: .leading, spacing: 2) {
                         HStack {
@@ -481,7 +481,7 @@ struct VODImportView: View {
             } header: { Text(L("影视源")) }
         }
         if !r.parses.isEmpty || r.skippedParses > 0 {
-            Section {
+            GlassSection {
                 if !r.parses.isEmpty {
                     Toggle(LF("导入 %@ 个解析接口", "\(r.parses.count)"), isOn: $importParses)
                 }
@@ -491,20 +491,20 @@ struct VODImportView: View {
             } header: { Text(L("解析接口")) }
         }
         if !r.lives.isEmpty {
-            Section {
+            GlassSection {
                 Toggle(LF("把 %@ 个直播源加到订阅", "\(r.lives.count)"), isOn: $importLives)
                 ForEach(r.lives, id: \.self) { l in
                     Text(l.url).font(.caption2).foregroundColor(.secondary).lineLimit(1)
                 }
             } header: { Text(L("直播")) }
         }
-        Section {
+        GlassSection {
             Button(L("重新选择")) { parsed = nil; error = nil }
         }
     }
 
     private func doneSection(_ s: VODStore.ImportSummary) -> some View {
-        Section {
+        GlassSection {
             Label(LF("新增 %@ 个影视源", "\(s.added)"), systemImage: "checkmark.circle.fill").foregroundColor(.green)
             if s.duplicate > 0 { Text(LF("%@ 个已存在，未重复添加", "\(s.duplicate)")) }
             if s.parses > 0 { Text(LF("新增 %@ 个解析接口", "\(s.parses)")) }

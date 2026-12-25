@@ -427,28 +427,30 @@ struct PlayerBody: View {
             .padding(.horizontal, 8)
             .background(LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
             Spacer()
+            GlassGroup(spacing: 12) {
             HStack(spacing: 18) {
                 Button { player.togglePause(); scheduleHide() } label: {
                     Image(systemName: player.isPlaying ? "pause.fill" : "play.fill").font(.body.weight(.semibold))
-                        .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                        .frame(width: 40, height: 40).glassControl(.circle, opacity: 0.45)
                 }
                 FormatBadges(player: player)
                 Spacer()
                 if player.pipSupported {
                     Button { pipTapped() } label: {
                         Image(systemName: player.pipActive ? "pip.exit" : "pip.enter").font(.body.weight(.semibold))
-                            .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                            .frame(width: 40, height: 40).glassControl(.circle, opacity: 0.45)
                     }
                 }
                 Button { openPanel(.cast) } label: {
                     Image(systemName: castIcon).font(.body.weight(.semibold))
                         .foregroundColor(casting ? Self.castTint : .white)
-                        .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                        .frame(width: 40, height: 40).glassControl(.circle, opacity: 0.45)
                 }
                 Button { Orientation.set(landscape: true); scheduleHide() } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right").font(.body.weight(.semibold))
-                        .frame(width: 40, height: 40).liquidGlass(shape: .circle, opacity: 0.45)
+                        .frame(width: 40, height: 40).glassControl(.circle, opacity: 0.45)
                 }
+            }
             }
             .padding(.horizontal, 12).padding(.bottom, 10)
         }
@@ -892,7 +894,7 @@ struct PlayerBody: View {
                 landSchedule
             }
             .padding(.leading, max(Self.inset.left, 0))
-            .background(Color.black.opacity(0.8).ignoresSafeArea())
+            .glassPanel()
             Spacer(minLength: 0)
         }
         .environment(\.colorScheme, .dark)

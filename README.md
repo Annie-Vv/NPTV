@@ -29,5 +29,6 @@ NPTV 以 [GNU 通用公共许可证 v3.0（GPL-3.0）](LICENSE.md) 开源，Copy
 - [MPVKit](https://github.com/mpvkit/MPVKit)（libmpv + FFmpeg，LGPL-3.0）— MPV 播放内核
 - [KSPlayer](https://github.com/kingslay/KSPlayer) 2.3.4（kingslay，GPL-3.0）— KSPlayer 播放内核，源码位于 `KSCore/KSPlayer`（仅保留播放核心，按 GPL-3.0 随 NPTV 开源，改动处标注 `NPTV:`）
 - [AetherEngine](https://github.com/superuser404notfound/AetherEngine) 7.85.0（Vincent Herbst，LGPL-3.0 + App Store 例外，未修改）— AetherEngine 播放内核，iOS 17.4+ 可用；其 FFmpeg 来自 [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild)（FFmpeg n9.1，LGPL-2.1+，以 `AetherLib*.framework` 动态库嵌入，可替换为同版本的自编译版本）
+- [LiquidGlass](https://github.com/metneo/LiquidGlass)（metneo，MIT，commit e04d6b8）— 液态玻璃界面效果：iOS 26 使用系统原生 Liquid Glass，iOS 15–25 使用其仿制效果；源码位于 `TVPlayer/ThirdParty/LiquidGlass`（只保留 SwiftUI 部分，改动处标注 `NPTV edit`，许可证见 `LiquidGlass-LICENSE.txt`）
 
 NPTV 只是播放器，本身不提供任何频道或节目内容；订阅源由用户自行添加，请遵守当地法律法规。

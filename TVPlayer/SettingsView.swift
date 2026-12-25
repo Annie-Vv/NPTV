@@ -19,7 +19,7 @@ struct SettingsView: View {
                         .listRowBackground(Color.clear)
                 }
 
-                Section {
+                GlassSection {
                     NavigationLink { PlaybackSettingsView().environmentObject(store) } label: {
                         SettingRow(L("播放内核与解码"), "cpu", .red, value: store.kernel.title)
                     }
@@ -43,7 +43,7 @@ struct SettingsView: View {
                     Text(L("后台播放：回到桌面或锁屏继续播声音，锁屏和控制中心可暂停、换台。自动画中画：播放中回到桌面时自动变成小窗，需要一直把画面交给小窗准备，会稍微多耗一点电（4K 台不支持）。"))
                 }
 
-                Section {
+                GlassSection {
                     NavigationLink { GroupSettingsView().environmentObject(store) } label: {
                         SettingRow(L("我的分组"), "folder.fill", .yellow, value: store.myGroups.isEmpty ? L("未创建") : "\(store.myGroups.count)")
                     }
@@ -51,7 +51,7 @@ struct SettingsView: View {
                     Text(L("在首页长按频道选“加入分组”，或在这里新建。自建分组显示在首页和播放页频道列表的分组标签里。"))
                 }
 
-                Section {
+                GlassSection {
                     Picker(selection: $store.appearance) {
                         ForEach(Appearance.allCases) { Text($0.title).tag($0) }
                     } label: {
@@ -67,7 +67,7 @@ struct SettingsView: View {
                     Text(L("实时活动需要 iOS 16.2 以上，并在系统设置里允许 NPTV 的“实时活动”。播放页始终是深色。"))
                 }
 
-                Section {
+                GlassSection {
                     Toggle(isOn: $store.previews) {
                         SettingRow(L("频道预览图"), "photo.on.rectangle.angled", .cyan)
                     }
@@ -79,7 +79,7 @@ struct SettingsView: View {
                     Text(L("屏幕上看得到的台每 5 分钟截一次图，其他台 30 分钟一次，每张约 2–4 MB 流量。卡片右上角是线路延迟，走 IPv6 的线路会标 IPv6。"))
                 }
 
-                Section {
+                GlassSection {
                     NavigationLink { StorageSettingsView() } label: {
                         SettingRow(L("存储与缓存"), "internaldrive.fill", .gray)
                     }
@@ -91,7 +91,7 @@ struct SettingsView: View {
                     }
                 } header: { Text(L("存储")) }
 
-                Section {
+                GlassSection {
                     LabeledRow(L("频道数"), "\(store.channels.count)")
                     LabeledRow(L("有节目单的频道"), "\(store.channels.filter { !store.programmes(for: $0).isEmpty }.count)")
                     LabeledRow(L("上次刷新"), store.lastRefresh.map { Fmt.hm.string(from: $0) } ?? "—")
@@ -121,18 +121,28 @@ struct SettingRow: View {
     }
 
     var body: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 13) {
             Image(systemName: icon)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(.white)
-                .frame(width: 29, height: 29)
-                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(color))
-            Text(title).foregroundColor(.primary)
-            if let v = value {
-                Spacer(minLength: 8)
-                Text(v).foregroundColor(.secondary).lineLimit(1)
+                .frame(width: 32, height: 32)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(LinearGradient(colors: [color.opacity(0.85), color],
+                                             startPoint: .top, endPoint: .bottom))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(Color.white.opacity(0.25), lineWidth: 0.6))
+                )
+                .shadow(color: color.opacity(0.35), radius: 4, x: 0, y: 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title).foregroundColor(.primary).lineLimit(1)
+                if let v = value, !v.isEmpty {
+                    Text(v).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                }
             }
+            Spacer(minLength: 0)
         }
+        .padding(.vertical, 3)
     }
 }
 
@@ -144,7 +154,8 @@ struct SettingsHeader: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 14) {
-                AppIconImage().frame(width: 58, height: 58)
+                AppIconImage().frame(width: 64, height: 64)
+                    .shadow(color: Color.black.opacity(0.18), radius: 8, x: 0, y: 4)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("NPTV")
                         .font(.system(size: 26, weight: .heavy, design: .rounded))
@@ -157,8 +168,9 @@ struct SettingsHeader: View {
             // 本机能力
             FlowChips(items: chips)
         }
-        .padding(16)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+        .padding(18)
+        .glassCard(cornerRadius: 26)
+        .padding(.vertical, 4)
         .onAppear { v6 = Capability.hasGlobalIPv6() }
     }
 
@@ -204,8 +216,9 @@ struct FlowChips: View {
             Text(t).font(.system(size: 11, weight: .semibold)).lineLimit(1)
         }
         .foregroundColor(ok ? Color(red: 0.95, green: 0.3, blue: 0.4) : .secondary)
-        .padding(.horizontal, 8).padding(.vertical, 4)
-        .background(Capsule().fill(ok ? Color.red.opacity(0.12) : Color.secondary.opacity(0.12)))
+        .padding(.horizontal, 9).padding(.vertical, 5)
+        .background(Capsule().fill(ok ? Color.red.opacity(0.10) : Color.secondary.opacity(0.08)))
+        .liquidGlass(shape: .capsule, opacity: 0.35)
     }
 }
 
@@ -246,7 +259,7 @@ struct PlaybackSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
+            GlassSection {
                 ForEach(PlayKernel.allCases) { k in
                     Button { store.kernel = k } label: {
                         HStack(alignment: .top, spacing: 12) {
@@ -268,7 +281,7 @@ struct PlaybackSettingsView: View {
                 Text(kernelFooter)
             }
 
-            Section {
+            GlassSection {
                 Toggle(isOn: $store.hwDecode) {
                     SettingRow(L("硬件解码"), "cpu.fill", .red)
                 }
@@ -276,7 +289,7 @@ struct PlaybackSettingsView: View {
                 Text(L("H.264 / H.265（HEVC）用手机的视频解码芯片解码，省电、不发热，4K 也流畅。系统内核始终硬解；关闭后 VLC 改用软件解码，只在个别线路花屏时再试。"))
             }
 
-            Section {
+            GlassSection {
                 CapRow(L("流媒体协议"), "HLS · HTTP(S) · RTMP · RTSP · UDP/RTP · MMS · SRT", true)
                 CapRow(L("H.264 硬件解码"), Capability.h264Hardware ? L("支持") : L("不支持"), Capability.h264Hardware)
                 CapRow(L("H.265 硬件解码"), Capability.hevcHardware ? L("支持") : L("不支持"), Capability.hevcHardware)
@@ -325,7 +338,7 @@ struct LanguageSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
+            GlassSection {
                 ForEach(AppLanguage.allCases) { lang in
                     Button {
                         store.language = lang.rawValue
@@ -362,7 +375,7 @@ struct StorageSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
+            GlassSection {
                 row(L("预览图缓存"), "photo.on.rectangle", thumbs) {
                     Thumbs.shared.clearAll()
                     finished(L("预览图缓存"))
@@ -382,7 +395,7 @@ struct StorageSettingsView: View {
             } header: { Text(L("缓存")) } footer: {
                 Text(L("清理后预览图和台标会重新下载；频道列表和节目单下次刷新时重新下载，当前已加载的频道不受影响。订阅和设置不会被删除。"))
             }
-            Section {
+            GlassSection {
                 HStack {
                     Text(L("合计")).font(.body.weight(.semibold))
                     Spacer()
@@ -463,7 +476,7 @@ struct GestureSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
+            GlassSection {
                 HStack(spacing: 0) {
                     zone(L("左侧区域"), store.leftAction)
                     Divider().background(Color.white.opacity(0.6))
@@ -478,7 +491,7 @@ struct GestureSettingsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 16))
                 .listRowInsets(EdgeInsets())
             }
-            Section {
+            GlassSection {
                 picker(L("左侧区域"), "arrow.left.to.line", $store.leftAction)
                 picker(L("中间区域"), "arrow.up.and.down.and.arrow.left.and.right", $store.midAction)
                 picker(L("右侧区域"), "arrow.right.to.line", $store.rightAction)
@@ -529,14 +542,14 @@ struct EnhanceSettingsView: View {
 
     var body: some View {
         Form {
-            Section {
+            GlassSection {
                 Toggle(isOn: $store.enhanceOn) {
                     Label(L("启用画面增强"), systemImage: "wand.and.stars")
                 }
             } footer: {
                 Text(L("关闭后，播放页不再显示画面增强菜单，正在使用的画面增强也会立即停止。"))
             }
-            Section {
+            GlassSection {
                 Toggle(isOn: $store.enhanceKeep) {
                     Label(L("功能保持"), systemImage: "pin")
                 }
@@ -544,7 +557,7 @@ struct EnhanceSettingsView: View {
             } footer: {
                 Text(L("打开后，换台后继续使用当前频道选择的画面增强状态。关闭后，退出播放或换台都需要重新开启。"))
             }
-            Section {
+            GlassSection {
                 row(L("画质增强"), L("将较低分辨率的画面放大到更高分辨率后再显示（Apple 机器学习实时超分）。"),
                     icon: "sparkles.tv", ok: srOK, note: srNote)
                 row(L("帧率增强"), L("为 25 / 29.97 / 30 FPS 视频提供低延迟补帧，画面更流畅（Apple 机器学习实时补帧）。"),
@@ -625,7 +638,7 @@ struct PictureSettingsView: View {
     @EnvironmentObject var store: Store
     var body: some View {
         List {
-            Section {
+            GlassSection {
                 ForEach(AspectMode.allCases) { m in
                     Button { store.aspect = m } label: {
                         HStack(spacing: 12) {
@@ -639,7 +652,7 @@ struct PictureSettingsView: View {
             } header: { Text(L("画面比例")) } footer: {
                 Text(L("竖屏和横屏都用这个比例。原始比例：按画面本来的比例完整显示；16:9 / 4:3 / 21:9：强制按这个比例显示；铺满屏幕：放大填满、裁掉多出的边；拉伸铺满：拉伸到填满、不裁边。横屏播放时点画面按钮也能快速切换。"))
             }
-            Section {
+            GlassSection {
                 ForEach(MaxRes.allCases) { r in
                     Button { store.maxRes = r } label: {
                         HStack {
@@ -652,7 +665,7 @@ struct PictureSettingsView: View {
             } header: { Text(L("分辨率上限")) } footer: {
                 Text(L("对有多档清晰度的线路生效（自动选不超过这个分辨率的最高一档），调低可以省流量、弱网更不卡。只有一档清晰度的线路不受影响。从下一次起播开始生效。"))
             }
-            Section {
+            GlassSection {
                 Picker(selection: $store.fitMode) {
                     ForEach(FitMode.allCases) { Text($0.title).tag($0) }
                 } label: { Text(L("横屏（原始比例时）")) }
@@ -660,6 +673,7 @@ struct PictureSettingsView: View {
                 Text(L("画面比例选“原始比例”时，横屏全屏用这个方式显示。"))
             }
         }
+        .modifier(GlassForm())
         .navigationTitle(L("画面比例与分辨率"))
         .navigationBarTitleDisplayMode(.inline)
     }
@@ -671,7 +685,7 @@ struct GroupSettingsView: View {
     @EnvironmentObject var store: Store
     var body: some View {
         List {
-            Section {
+            GlassSection {
                 ForEach(store.myGroups, id: \.self) { g in
                     NavigationLink { GroupEditView(group: g).environmentObject(store) } label: {
                         HStack(spacing: 12) {
@@ -693,6 +707,7 @@ struct GroupSettingsView: View {
                 Text(L("左滑删除分组，右上角“编辑”可以调整顺序。删除分组不会影响订阅里的频道。"))
             }
         }
+        .modifier(GlassForm())
         .navigationTitle(L("我的分组"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { if !store.myGroups.isEmpty { EditButton() } }
@@ -705,7 +720,7 @@ struct GroupEditView: View {
     @State private var search = ""
     var body: some View {
         List {
-            Section {
+            GlassSection {
                 Button {
                     NewGroupPrompt.ask(title: L("重命名分组"), initial: group) { n in
                         let t = n.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -714,7 +729,7 @@ struct GroupEditView: View {
                     }
                 } label: { Label(L("重命名"), systemImage: "pencil") }
             }
-            Section {
+            GlassSection {
                 ForEach(store.channels.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { c in
                     Button { store.toggle(c, inGroup: group) } label: {
                         HStack(spacing: 10) {
@@ -729,6 +744,7 @@ struct GroupEditView: View {
             } header: { Text(LF("已选 %@ 个频道", "\(store.channels(inMyGroup: group).count)")) }
         }
         .searchable(text: $search)
+        .modifier(GlassForm())
         .navigationTitle(group)
         .navigationBarTitleDisplayMode(.inline)
     }

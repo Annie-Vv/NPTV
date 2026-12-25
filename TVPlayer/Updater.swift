@@ -506,7 +506,7 @@ struct UpdatePopup: View {
         }
         .padding(22)
         .frame(maxWidth: 360)
-        .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color(UIColor.systemBackground).opacity(0.72)))
+        .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color(UIColor.systemBackground).opacity(0.4)))
         .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
         .padding(.horizontal, 26)
     }
@@ -534,7 +534,7 @@ struct ForceUpdateView: View {
                 if !manifest.notes.isEmpty {
                     NotesView(text: manifest.notes, maxHeight: 260)
                         .padding(16)
-                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(UIColor.systemBackground).opacity(0.5)))
+                        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(UIColor.systemBackground).opacity(0.25)))
                         .liquidGlass(shape: .roundedRect(cornerRadius: 18), opacity: 0.55)
                 }
                 Spacer(minLength: 20)

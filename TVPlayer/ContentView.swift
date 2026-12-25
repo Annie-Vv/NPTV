@@ -353,7 +353,7 @@ struct ConfigView: View {
                     }
                 }
 
-                Section {
+                GlassSection {
                     ForEach(store.subscriptions) { s in
                         Button {
                             Task { await store.select(s) }
@@ -362,9 +362,12 @@ struct ConfigView: View {
                                 Image(systemName: s.id == store.currentSubID ? "dot.radiowaves.left.and.right" : "list.bullet.rectangle")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
-                                    .frame(width: 32, height: 32)
-                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                        .fill(s.id == store.currentSubID ? Color.red : Color.gray))
+                                    .frame(width: 34, height: 34)
+                                    .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .fill(LinearGradient(colors: s.id == store.currentSubID
+                                                             ? [Color(red: 1, green: 0.35, blue: 0.4), Color.red]
+                                                             : [Color.gray.opacity(0.8), Color.gray],
+                                                             startPoint: .top, endPoint: .bottom)))
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(s.name).foregroundColor(.primary).font(.body.weight(.medium)).lineLimit(1)
                                     Text(URL(string: s.url)?.host ?? s.url).font(.caption).foregroundColor(.secondary).lineLimit(1)
@@ -394,7 +397,7 @@ struct ConfigView: View {
                     if !store.subscriptions.isEmpty { Text(L("点一下切换，左滑删除。")) }
                 }
 
-                Section {
+                GlassSection {
                     HStack(spacing: 10) {
                         Image(systemName: "tag").foregroundColor(.secondary).frame(width: 20)
                         TextField(L("名称（可不填）"), text: $newName)
@@ -414,13 +417,13 @@ struct ConfigView: View {
                         store.addSubscription(name: newName, url: newURL)
                         newName = ""; newURL = ""
                     } label: {
-                        Text(L("添加"))
+                        Label(L("添加"), systemImage: "plus.circle.fill")
                             .font(.body.weight(.semibold))
                             .foregroundColor(.white)
-                            .frame(maxWidth: .infinity).padding(.vertical, 10)
-                            .background(RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(urlOK ? Color.red : Color.gray.opacity(0.4)))
+                            .frame(maxWidth: .infinity).padding(.vertical, 6)
                     }
+                    .glassStyleButton(shape: .roundedRect(cornerRadius: 14), prominent: true,
+                                      tint: urlOK ? .red : .gray)
                     .disabled(!urlOK)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
@@ -452,9 +455,8 @@ struct ConfigView: View {
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(Capsule().fill(Color.red))
                 }
-                .buttonStyle(.borderless)
+                .glassStyleButton(shape: .capsule, prominent: true, tint: .red)
                 .disabled(store.loading)
             }
             HStack(spacing: 0) {
@@ -472,8 +474,9 @@ struct ConfigView: View {
                 .font(.footnote).foregroundColor(.orange)
             }
         }
-        .padding(16)
-        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+        .padding(18)
+        .glassCard(cornerRadius: 26)
+        .padding(.vertical, 4)
     }
 
     private func stat(_ v: String, _ t: String) -> some View {
