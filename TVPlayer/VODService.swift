@@ -339,46 +339,108 @@ enum VODService {
             VODLog.i("地址", "直链，直接起播：\(VODLog.short(url))")
             return .media(VODPlayable(url: url, headers: VODPreflight.headers(referer: nil, extra: extra), verified: false))
         }
-        VODLog.i("地址", "不是直链，先探测：\(VODLog.short(url))")
-        if let u = URL(string: url), url.lowercased().hasPrefix("http") {
-            do {
-                if let r = try await probe(u, extra: extra, timeout: timeout) {
-                    VODLog.i("地址", "探测得到视频地址：\(VODLog.short(r.url))")
-                    return .media(r)
+        // 官方视频站的网页（爱奇艺、腾讯、优酷……）：网页里不会有能直接播的地址，直接交给解析接口（省掉一次探测）
+        let official = OfficialSite.matches(url)
+        // 远程爬虫明确要求解析（parse = 1）
+        let t4Parse = source?.isT4 == true
+        if !official {
+            VODLog.i("地址", "不是直链，先探测：\(VODLog.short(url))")
+            if let u = URL(string: url), url.lowercased().hasPrefix("http") {
+                do {
+                    if let r = try await probe(u, extra: extra, timeout: min(timeout, 6)) {
+                        VODLog.i("地址", "探测得到视频地址：\(VODLog.short(r.url))")
+                        return .media(r)
+                    }
+                    VODLog.w("地址", "探测：返回的不是视频，页面里也没找到能用的视频地址")
+                } catch {
+                    VODLog.w("地址", "探测失败：\(describe(error))")
+                    // 采集站的分享页本身 404 / 410：源站文件已删除，解析接口也救不回来（它们是给官方视频站用的），这条线路直接判失效
+                    if VODDead.isGone(error), !t4Parse {
+                        let why = describe(error)
+                        VODDead.shared.mark(raw, source: source, flag: flag, why: why)
+                        VODLog.w("地址", "分享页在源站已失效（\(why)），不再尝试解析接口")
+                        return .failed(LF("源站文件已失效（%@）", why))
+                    }
                 }
-                VODLog.w("地址", "探测：返回的不是视频，页面里也没找到能用的视频地址")
-            } catch {
-                VODLog.w("地址", "探测失败：\(describe(error))")
+            } else {
+                VODLog.w("地址", "地址不是 http(s)，无法探测")
             }
         } else {
-            VODLog.w("地址", "地址不是 http(s)，无法探测")
+            VODLog.i("地址", "官方视频站网页，交给解析接口：\(VODLog.short(url))")
         }
         let enabled = parses.filter { $0.enabled }
-        if enabled.isEmpty { VODLog.w("地址", "没有可用的解析接口") }
-        for p in enabled {
-            let full = p.url + url
-            guard let pu = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full) else {
-                VODLog.w("地址", "解析接口地址无效：\(VODLog.short(full))")
-                continue
-            }
-            do {
-                if let r = try await viaParse(pu, timeout: timeout) {
-                    let h = VODPreflight.headers(referer: nil, extra: extra)
-                    let v = await VODPreflight.check(r, headers: h)
-                    if v.isBad {
-                        VODLog.w("地址", "解析接口给的地址不可用（\(v.reason)）：\(VODLog.short(p.url))")
-                        continue
-                    }
-                    VODLog.i("地址", "解析接口成功：\(VODLog.short(r))")
-                    return .media(VODPlayable(url: r, headers: h, verified: v.isOK))
-                }
-                VODLog.w("地址", "解析接口没返回视频地址：\(VODLog.short(p.url))")
-            } catch {
-                VODLog.w("地址", "解析接口失败（\(describe(error))）：\(VODLog.short(p.url))")
-            }
+        if enabled.isEmpty {
+            VODLog.w("地址", "没有可用的解析接口")
+            VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
+            return .failed(L("此集需要解析，无法直接播放"))
         }
+        if let r = await viaParses(url, parses: enabled, extra: extra) { return .media(r) }
         VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
-        return .failed(enabled.isEmpty ? L("此集需要解析，无法直接播放") : L("此集需要解析，已尝试的解析接口都没能取到播放地址"))
+        return .failed(L("此集需要解析，已尝试的解析接口都没能取到播放地址"))
+    }
+
+    /// 解析接口：全部同时请求，谁先给出能用的地址用谁。每个接口 3.5 秒，总共最多等 4 秒；
+    /// 最近失败过（5xx / 网页 / 空 / 超时）的接口 10 分钟内跳过
+    private static func viaParses(_ url: String, parses: [VODParse], extra: [String: String]) async -> VODPlayable? {
+        let sp = VODParseHealth.shared.split(parses)
+        if !sp.newlySkipped.isEmpty {
+            VODLog.w("地址", "跳过最近失败的解析接口（10 分钟内不再请求）：" + sp.newlySkipped.map { $0.name }.joined(separator: "、"))
+        }
+        let usable = sp.usable
+        guard !usable.isEmpty else {
+            VODLog.w("地址", "解析接口最近都失败过，暂时跳过")
+            return nil
+        }
+        let h = VODPreflight.headers(referer: nil, extra: extra)
+        let t0 = Date()
+        let found: VODPlayable? = await withTaskGroup(of: VODPlayable?.self) { g in
+            for p in usable {
+                g.addTask {
+                    let full = p.url + url
+                    guard let pu = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full) else {
+                        VODLog.w("地址", "解析接口地址无效：\(VODLog.short(full))")
+                        return nil
+                    }
+                    do {
+                        guard let r = try await VODService.viaParse(pu, timeout: 3.5) else {
+                            if Task.isCancelled { return nil }
+                            VODParseHealth.shared.markBad(p.url)
+                            VODLog.w("地址", "解析接口没返回视频地址：\(VODLog.short(p.url))")
+                            return nil
+                        }
+                        let v = await VODPreflight.check(r, headers: h, timeout: 2)
+                        if Task.isCancelled { return nil }
+                        if v.isBad {
+                            VODLog.w("地址", "解析接口给的地址不可用（\(v.reason)）：\(VODLog.short(p.url))")
+                            return nil
+                        }
+                        VODParseHealth.shared.markGood(p.url)
+                        VODLog.i("地址", "解析接口成功：\(p.name) · \(VODLog.short(r))")
+                        return VODPlayable(url: r, headers: h, verified: v.isOK)
+                    } catch {
+                        if Task.isCancelled { return nil }
+                        VODParseHealth.shared.markBad(p.url)
+                        VODLog.w("地址", "解析接口失败（\(VODService.describe(error))）：\(VODLog.short(p.url))")
+                        return nil
+                    }
+                }
+            }
+            // 总时限：4 秒
+            g.addTask {
+                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                return nil
+            }
+            var pending = usable.count + 1
+            while let r = await g.next() {
+                pending -= 1
+                if let r = r { g.cancelAll(); return r }
+                // 只剩计时器（所有接口都已经失败）或计时器到了：结束
+                if pending <= 1 || Date().timeIntervalSince(t0) >= 3.95 { g.cancelAll(); return nil }
+            }
+            return nil
+        }
+        if found == nil { VODLog.w("地址", "解析接口 \(usable.count) 个都没取到地址 · \(VODLog.ms(t0)) ms") }
+        return found
     }
 
     /// 请求一下地址，看是不是媒体；是网页就找出页面里所有媒体地址，并发预检，取第一个能用的
@@ -453,6 +515,11 @@ enum VODService {
 
     /// resolve 的缓存版：打开详情时预热解析过的，点击时直接用
     static func resolveCached(_ raw: String, parses: [VODParse], source: VODSource?, flag: String) async -> Resolved {
+        // 这一集在这条线路上已知失效（源站 404 / 410，30 分钟内）：不再请求
+        if let why = VODDead.shared.reason(raw, source: source, flag: flag) {
+            VODLog.w("地址", "线路 \(flag) 这一集已知失效（\(why)），跳过")
+            return .failed(LF("源站文件已失效（%@）", why))
+        }
         let k = memoKey(raw, source: source, flag: flag)
         if let p = memo.hit(k) {
             VODLog.i("地址", "使用预先解析好的地址：\(VODLog.short(p.url))")

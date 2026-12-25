@@ -32,6 +32,10 @@ final class VODPlayback: ObservableObject, Identifiable {
     private var raceTask: Task<Void, Never>?
     /// 已经为哪一集预热过下一集
     private var warmedNextFor = -1
+    /// 这一集在所有线路上都已知失效（源站 404）：错误面板显示「换源搜索同名」
+    @Published var allDead = false
+    /// 「换源搜索同名」：关闭播放页后由详情页打开搜索（参数是片名）
+    var onSearch: ((String) -> Void)?
 
     init(item: VODItem, lines: [VODLine], line: Int, episode: Int, vod: VODStore, player: VODPlayer) {
         self.item = item
@@ -100,6 +104,14 @@ final class VODPlayback: ObservableObject, Identifiable {
         resolving = true
         p.tapAt = Date()
         p.preparing(title: title, subtitle: sub)
+        allDead = false
+        // 这一集在所有线路上都已知失效（30 分钟内查到过源站 404）：立刻提示，不再请求、不再重试
+        if allLinesDead(name: ep.name, index: e) {
+            resolving = false
+            VODLog.e("换线", "\(item.name) · \(ep.name)：所有线路都已知失效（源站 404），不再请求")
+            p.showError(allFailedText("HTTP 404"), title: title, subtitle: sub)
+            return
+        }
         // 先记一条历史（还没开始播也能在“继续观看”里找到）
         v.saveProgress(item: item, line: line, lineName: lineName, episode: e, episodeName: ep.name, position: start, duration: 0)
         task = Task { [weak self] in
@@ -126,6 +138,7 @@ final class VODPlayback: ObservableObject, Identifiable {
                         self.race(episode: e, line: curLine, own: plan.segment(at: start), headers: m.headers, start: start)
                     case .bad(let why):
                         VODService.forgetResolved(ep.url, source: src, flag: flag)
+                        if VODDead.isGone(why) { VODDead.shared.mark(ep.url, source: src, flag: flag, why: Self.goneCode(why)) }
                         if !p.started {
                             p.abandon(why)
                         }
@@ -156,6 +169,7 @@ final class VODPlayback: ObservableObject, Identifiable {
             race(episode: e, line: l, own: plan.segment(at: start), headers: m.headers, start: start)
         case .bad(let why):
             VODService.forgetResolved(ep.url, source: vod?.source(item.sourceID), flag: flag)
+            if VODDead.isGone(why) { VODDead.shared.mark(ep.url, source: vod?.source(item.sourceID), flag: flag, why: Self.goneCode(why)) }
             if !switchLine(why) { p.showError(allFailedText(why), title: title, subtitle: sub) }
         case .passthrough:
             p.play(m.url, title: title, subtitle: sub, start: start, headers: m.headers, verified: m.verified)
@@ -250,7 +264,46 @@ final class VODPlayback: ObservableObject, Identifiable {
 
     /// 所有线路都失败时的提示
     private func allFailedText(_ why: String) -> String {
-        lines.count > 1 ? LF("所有线路都无法播放这一集（%@）", why) : why
+        if let ep = current, allLinesDead(name: ep.name, index: episode) {
+            allDead = true
+            return L("这一集在源站已失效（所有线路 404），请换其他源搜索")
+        }
+        return lines.count > 1 ? LF("所有线路都无法播放这一集（%@）", why) : why
+    }
+
+    /// 「换源搜索同名」：交给详情页（关闭播放页后打开搜索）
+    func requestSearch() {
+        onSearch?(item.name)
+    }
+
+    /// 失败原因里的 404 / 410 → 记录用的简短原因
+    static func goneCode(_ why: String) -> String {
+        why.contains("HTTP 410") ? "HTTP 410" : "HTTP 404"
+    }
+
+    /// 线路 l 上和这一集对应的集序号（按集名匹配，其次按序号）
+    private func matchEpisode(line l: Int, name: String?, index: Int) -> Int? {
+        guard lines.indices.contains(l) else { return nil }
+        let eps = lines[l].episodes
+        if let n = name, let i = eps.firstIndex(where: { $0.name == n }) { return i }
+        return eps.indices.contains(index) ? index : nil
+    }
+
+    /// 线路 l 的第 i 集已知失效（源站 404 / 410，30 分钟内）
+    private func isDead(line l: Int, episode i: Int) -> Bool {
+        guard let v = vod, lines.indices.contains(l), lines[l].episodes.indices.contains(i) else { return false }
+        return VODDead.shared.isDead(lines[l].episodes[i].url, source: v.source(item.sourceID), flag: lines[l].name)
+    }
+
+    /// 这一集在所有有它的线路上都已知失效
+    private func allLinesDead(name: String?, index: Int) -> Bool {
+        var any = false
+        for l in lines.indices {
+            guard let i = matchEpisode(line: l, name: name, index: index) else { continue }
+            any = true
+            if !isDead(line: l, episode: i) { return false }
+        }
+        return any
     }
 
     /// 同一集在其他线路上的位置（按集名匹配，其次按序号）。返回 nil = 没有可换的线路
@@ -259,9 +312,9 @@ final class VODPlayback: ObservableObject, Identifiable {
         let idx = episode
         let order = Array(lines.indices.dropFirst(line + 1)) + Array(lines.indices.prefix(line))
         for l in order where !bad.contains(l) {
-            let eps = lines[l].episodes
-            if let n = name, let i = eps.firstIndex(where: { $0.name == n }) { return (l, i) }
-            if eps.indices.contains(idx) { return (l, idx) }
+            // 已知失效的线路（这一集源站 404）不再去试
+            guard let i = matchEpisode(line: l, name: name, index: idx), !isDead(line: l, episode: i) else { continue }
+            return (l, i)
         }
         return nil
     }
@@ -270,7 +323,10 @@ final class VODPlayback: ObservableObject, Identifiable {
     private func switchLine(_ why: String) -> Bool {
         guard !closed else { return true }
         failedLines.insert(line)
-        if let ep = current { VODService.forgetResolved(ep.url, source: vod?.source(item.sourceID), flag: lineName) }
+        if let ep = current {
+            VODService.forgetResolved(ep.url, source: vod?.source(item.sourceID), flag: lineName)
+            if VODDead.isGone(why) { VODDead.shared.mark(ep.url, source: vod?.source(item.sourceID), flag: lineName, why: Self.goneCode(why)) }
+        }
         guard let next = nextFallback(excluding: failedLines) else {
             VODLog.e("换线", "\(item.name) · \(current?.name ?? "")：所有线路都无法播放")
             return false
@@ -288,6 +344,19 @@ final class VODPlayback: ObservableObject, Identifiable {
 
     /// 播放器所有内核都失败：有别的线路就接手（返回 true，播放器不显示错误面板）
     private func enginesFailed(_ why: String) -> Bool {
+        if VODDead.isGone(why), let ep = current {
+            VODDead.shared.mark(ep.url, source: vod?.source(item.sourceID), flag: lineName, why: Self.goneCode(why))
+            // 所有线路都已知失效：显示“换源搜索”的提示（不用播放器默认的错误面板）
+            if nextFallback(excluding: failedLines.union([line])) == nil, allLinesDead(name: ep.name, index: episode) {
+                let t = item.name, sub = subtitle
+                Task { [weak self] in
+                    guard let self = self, !self.closed else { return }
+                    VODLog.e("换线", "\(self.item.name) · \(ep.name)：所有线路都已知失效（源站 404）")
+                    self.player?.showError(self.allFailedText(why), title: t, subtitle: sub)
+                }
+                return true
+            }
+        }
         guard nextFallback(excluding: failedLines.union([line])) != nil else { return false }
         // 不在播放器的回调里直接重新起播：回调返回后再换线
         Task { [weak self] in
@@ -587,6 +656,12 @@ struct VODPlayerScreen: View {
                 if session.hasNext {
                     Button { session.next() } label: { pill(L("下一集"), "forward.end") }
                 }
+            }
+            if session.allDead {
+                Button {
+                    session.requestSearch()
+                    close()
+                } label: { pill(L("换源搜索同名"), "magnifyingglass") }
             }
             Button { showLog = true } label: { pill(L("查看日志"), "doc.text.magnifyingglass") }
         }

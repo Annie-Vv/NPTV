@@ -381,7 +381,7 @@ struct VODHomeView: View {
             .sheet(isPresented: $showImport) { VODImportView().environmentObject(vod).environmentObject(store) }
             .sheet(isPresented: $showAdd) { VODSourceEditView(source: nil).environmentObject(vod) }
         }
-        .navigationViewStyle(.stack)
+        .navigationViewStyle(StackNavigationViewStyle())
         .onAppear { model.setSource(vod.currentSource, store: vod) }
         .onChange(of: vod.currentSource?.id) { _ in model.setSource(vod.currentSource, store: vod) }
         .onChange(of: vod.currentSource?.api) { _ in
@@ -588,6 +588,11 @@ struct VODDetailView: View {
     @State private var expanded = false
     @State private var reversed = false
     @State private var session: VODPlayback?
+    /// 播放页点了「换源搜索同名」：关闭播放页后打开搜索
+    @State private var pendingSearch: String?
+    @State private var searchQuery: VODSearchQuery?
+    /// 失效剧集记录变化时刷新“失效”标记
+    @ObservedObject private var dead = VODDead.shared
 
     init(item: VODItem) { _item = State(initialValue: item) }
 
@@ -622,6 +627,20 @@ struct VODDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 30)
             }
+            .sheet(item: $searchQuery) { q in
+                NavigationView {
+                    VODSearchView(initialQuery: q.text)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button(L("关闭")) { searchQuery = nil }
+                            }
+                        }
+                }
+                .navigationViewStyle(StackNavigationViewStyle())
+                .environmentObject(vod)
+                .environmentObject(player)
+                .environmentObject(store)
+            }
         }
         .navigationTitle(item.name)
         .navigationBarTitleDisplayMode(.inline)
@@ -638,7 +657,13 @@ struct VODDetailView: View {
             warmCurrent()
         }
         .onChange(of: line) { _ in warmCurrent() }
-        .fullScreenCover(item: $session, onDismiss: { session = nil }) { s in
+        .fullScreenCover(item: $session, onDismiss: {
+            session = nil
+            if let q = pendingSearch {
+                pendingSearch = nil
+                searchQuery = VODSearchQuery(text: q)
+            }
+        }) { s in
             VODPlayerScreen(session: s)
                 .environmentObject(vod)
                 .environmentObject(player)
@@ -761,7 +786,11 @@ struct VODDetailView: View {
                             HStack(spacing: 4) {
                                 Text(lines[i].name).lineLimit(1)
                                 Text("\(lines[i].episodes.count)").font(.caption2.monospacedDigit()).opacity(0.7)
-                                if !lines[i].direct && vod.source(item.sourceID)?.isT4 != true {
+                                if lineDead(i) {
+                                    Text(L("失效")).font(.system(size: 9, weight: .bold))
+                                        .padding(.horizontal, 4).padding(.vertical, 1)
+                                        .background(Capsule().fill(Color.gray.opacity(on ? 0.5 : 0.3)))
+                                } else if !lines[i].direct && vod.source(item.sourceID)?.isT4 != true {
                                     Text(L("需解析")).font(.system(size: 9, weight: .bold))
                                         .padding(.horizontal, 4).padding(.vertical, 1)
                                         .background(Capsule().fill(Color.orange.opacity(on ? 0.4 : 0.2)))
@@ -789,32 +818,65 @@ struct VODDetailView: View {
         return LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
             ForEach(order, id: \.self) { i in
                 let on = watched == i
+                let gone = episodeDead(line: line, episode: i)
                 Button { play(line: line, episode: i) } label: {
                     Text(eps[i].name).font(.caption.weight(on ? .bold : .medium)).lineLimit(1).minimumScaleFactor(0.7)
+                        .strikethrough(gone)
                         .foregroundColor(on ? .white : .primary)
+                        .opacity(gone ? 0.4 : 1)
                         .frame(maxWidth: .infinity).padding(.vertical, 10).padding(.horizontal, 4)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
                             .fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.primary.opacity(0.07)))
                 }
-                .buttonStyle(PressStyle())
+                // 按下（还没松手）就预解析这一集：松手时地址多半已经准备好
+                .buttonStyle(WarmPressStyle { warm(line: line, episode: i) })
             }
         }
     }
 
+    /// 线路 l 上最可能要播的一集：上次看的那集（同一线路按序号，换了线路按集名），否则第 1 集
+    private func targetEpisode(_ l: Int) -> Int {
+        guard lines.indices.contains(l) else { return 0 }
+        let eps = lines[l].episodes
+        if let r = record {
+            if r.lineName == lines[l].name, eps.indices.contains(r.episode) { return r.episode }
+            if let i = eps.firstIndex(where: { $0.name == r.episodeName }) { return i }
+            if eps.indices.contains(r.episode) { return r.episode }
+        }
+        return 0
+    }
+
     /// 预热当前线路要播的那一集（上次看的那集，否则第 1 集）：点播放时秒开
     private func warmCurrent() {
-        guard lines.indices.contains(line) else { return }
-        let ln = lines[line]
-        let e = record.flatMap { ln.episodes.indices.contains($0.episode) ? $0.episode : nil } ?? 0
-        guard ln.episodes.indices.contains(e) else { return }
+        warm(line: line, episode: targetEpisode(line))
+    }
+
+    /// 预解析一集（只取 m3u8 文本，10 分钟缓存，同一集同时只解析一次）
+    private func warm(line l: Int, episode e: Int) {
+        guard lines.indices.contains(l), lines[l].episodes.indices.contains(e) else { return }
+        let ln = lines[l]
         VODPreload.warmInBackground(ln.episodes[e].url, parses: vod.parses.filter { $0.enabled }, source: vod.source(item.sourceID),
                                     flag: ln.name, start: vod.resumePosition(item: item, episode: e, lineName: ln.name))
+    }
+
+    /// 线路 l 的第 e 集已知失效（源站 404 / 410）
+    private func episodeDead(line l: Int, episode e: Int) -> Bool {
+        _ = dead.rev
+        guard lines.indices.contains(l), lines[l].episodes.indices.contains(e) else { return false }
+        return VODDead.shared.isDead(lines[l].episodes[e].url, source: vod.source(item.sourceID), flag: lines[l].name)
+    }
+
+    /// 线路 l 上要播的那一集已知失效：线路标签显示“失效”
+    private func lineDead(_ l: Int) -> Bool {
+        episodeDead(line: l, episode: targetEpisode(l))
     }
 
     private func play(line l: Int, episode e: Int) {
         guard lines.indices.contains(l), lines[l].episodes.indices.contains(e) else { return }
         player.store = store
-        session = VODPlayback(item: item, lines: lines, line: l, episode: e, vod: vod, player: player)
+        let s = VODPlayback(item: item, lines: lines, line: l, episode: e, vod: vod, player: player)
+        s.onSearch = { q in pendingSearch = q }
+        session = s
     }
 }
 
@@ -876,11 +938,21 @@ final class VODSearchModel: ObservableObject {
     }
 }
 
+/// 详情页打开搜索用（sheet 需要 Identifiable）
+struct VODSearchQuery: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
 struct VODSearchView: View {
     @EnvironmentObject var vod: VODStore
     @StateObject private var model = VODSearchModel()
     @State private var q = ""
     @FocusState private var focused: Bool
+    /// 打开时就搜索这个词（「换源搜索同名」）
+    private let initialQuery: String
+
+    init(initialQuery: String = "") { self.initialQuery = initialQuery }
 
     private var sources: [VODSource] { vod.enabledSources.filter { $0.searchable } }
 
@@ -916,7 +988,13 @@ struct VODSearchView: View {
         }
         .navigationTitle(L("搜索影视"))
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { focused = q.isEmpty }
+        .onAppear {
+            if q.isEmpty, !initialQuery.isEmpty {
+                q = initialQuery
+                model.search(initialQuery, sources: sources)
+            }
+            focused = q.isEmpty
+        }
         .onDisappear { model.cancel() }
     }
 
@@ -1053,4 +1131,18 @@ struct VODLibraryView: View {
         return f
     }()
     static func date(_ d: Date) -> String { fmt.string(from: d) }
+}
+
+/// 和 PressStyle 一样的按下效果，另外在手指按下时回调一次（用来提前预解析）
+struct WarmPressStyle: ButtonStyle {
+    let onPress: () -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.95 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.65), value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { pressed in
+                if pressed { onPress() }
+            }
+    }
 }

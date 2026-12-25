@@ -435,10 +435,19 @@ enum VODPreload {
         let r = await VODService.resolveCached(raw, parses: parses, source: source, flag: flag)
         guard case .media(let m) = r else { return nil }
         guard VODHLS.isHLS(m.url) else { return (media: m, plan: nil) }
-        if case .ok(let plan) = await VODHLS.shared.resolve(m.url, headers: m.headers, label: flag) {
+        switch await VODHLS.shared.resolve(m.url, headers: m.headers, label: flag) {
+        case .ok(let plan):
             return (media: m, plan: plan)
+        case .bad(let why):
+            // 播放列表在源站 404 / 410：记下这一集在这条线路上失效（换线路时跳过，详情页标“失效”）
+            if VODDead.isGone(why) {
+                VODDead.shared.mark(raw, source: source, flag: flag, why: why)
+                VODService.forgetResolved(raw, source: source, flag: flag)
+            }
+            return nil
+        case .passthrough:
+            return (media: m, plan: nil)
         }
-        return (media: m, plan: nil)
     }
 
     /// 后台预解析（不等结果）

@@ -81,6 +81,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var videoOK = false         // 当前内核出过画面
     private var endedFired = false
     private var startedAt = Date()
+    /// 当前内核开始出进度的时间（“有声音没画面”从这里算，不从起播算）
+    private var playedAt = Date()
+    /// 这次起播已经记过“起播成功”（以出第一帧画面为准）
+    private var startLogged = false
     private var lastProgress = Date()
     private var lastPos: Double = -1
     private var pendingStart: Double = 0
@@ -264,6 +268,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         teardown()
         played = false
         videoOK = false
+        startLogged = false
         lastPos = -1
         startedAt = Date()
         lastProgress = Date()
@@ -424,6 +429,14 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             tapAt = nil
             VODLog.i("起播", "从选集到出画面 \(String(format: "%.1f", Date().timeIntervalSince(t))) 秒（\(Self.coreName(core))" + (fallback != nil ? " · 预解析" : "") + "）")
         }
+        logStartIfReady()
+    }
+
+    /// “起播成功”以出第一帧画面为准（各内核一致）：有进度、也有画面时才记，用时从这个内核开始起播算
+    private func logStartIfReady() {
+        guard played, videoOK, !startLogged else { return }
+        startLogged = true
+        VODLog.i("播放", "起播成功：\(Self.coreName(core))，出画面用时 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒")
     }
 
     // MARK: 系统内核
@@ -675,6 +688,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if !userPaused { progressed() }
             setPosition(pos)
         }
+        // 有的内核只报“出画面”不报尺寸：每次 tick 都补一下“起播成功”的记录（已记过就什么都不做）
+        logStartIfReady()
         if userPaused { pushNowPlaying(); return }
         let since = Date().timeIntervalSince(startedAt)
         let idle = Date().timeIntervalSince(lastProgress)
@@ -684,7 +699,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             if since > limit { engineFailed("\(Int(limit)) 秒没起播"); return }
         } else {
             // 有声音没画面：换内核（后台不判断；纯音频文件不会走到这里，因为别的内核也没画面时最后会停在最后一个内核）
-            if !videoOK, !inBackground, since > 8, chain.contains(where: { !tried.contains($0) }), duration > 0 {
+            // 从开始出进度算 8 秒（续播时有的内核先出声音、跳转后几秒才出画面，不从起播算，免得误判）
+            if !videoOK, !inBackground, Date().timeIntervalSince(playedAt) > 8, since > 8,
+               chain.contains(where: { !tried.contains($0) }), duration > 0 {
                 pendingStart = position
                 engineFailed("有声音但 8 秒没有画面")
                 return
@@ -719,7 +736,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         syncAudioGate()
         if !played {
             played = true
-            VODLog.i("播放", "起播成功：\(Self.coreName(core))，用时 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒")
+            playedAt = Date()
+            logStartIfReady()
             reconnects = 0
             setPlaying(true)
             setBuffering(false)
@@ -1027,6 +1045,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if core == .ks { KSEngine.existing?.setVideoEnabled(true) }
         if core == .aether { AetherKernel.existing?.setVideoEnabled(true) }
         startedAt = Date()   // 后台没画面的那段不算“没画面”
+        playedAt = Date()
         if resumeOnForeground {
             resumeOnForeground = false
             resume()

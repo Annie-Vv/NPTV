@@ -10,6 +10,9 @@ enum L10nVOD {
         if t["错误"] == nil { t["错误"] = ["錯誤", "Error"] }
         if t["警告"] == nil { t["警告"] = ["警告", "Warning"] }
         if t["关闭"] == nil { t["关闭"] = ["關閉", "Close"] }
+        if t["换源搜索同名"] == nil { t["换源搜索同名"] = ["換源搜尋同名", "Search other sources"] }
+        if t["源站文件已失效（%@）"] == nil { t["源站文件已失效（%@）"] = ["源站檔案已失效（%@）", "File removed at the source (%@)"] }
+        if t["这一集在源站已失效（所有线路 404），请换其他源搜索"] == nil { t["这一集在源站已失效（所有线路 404），请换其他源搜索"] = ["這一集在源站已失效（所有線路 404），請換其他源搜尋", "This episode has been removed at the source (404 on every line). Try searching other sources."] }
         if t["%@ 个可用影视源，已跳过 %@ 个安卓插件源"] == nil { t["%@ 个可用影视源，已跳过 %@ 个安卓插件源"] = ["%@ 個可用影視源，已略過 %@ 個安卓外掛源", "%@ usable VOD sources, skipped %@ Android plugin sources"] }
         if t["%@ 个已存在，未重复添加"] == nil { t["%@ 个已存在，未重复添加"] = ["%@ 個已存在，未重複新增", "%@ already exist, not added again"] }
         if t["%@ 个结果"] == nil { t["%@ 个结果"] = ["%@ 個結果", "%@ results"] }
