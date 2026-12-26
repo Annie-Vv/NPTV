@@ -1,13 +1,13 @@
 {
-  "version": "2.0.0",
-  "build": 41,
-  "minBuild": 41,
+  "version": "2.0.1",
+  "build": 42,
+  "minBuild": 42,
   "force": true,
-  "notes": "• 2.0.0 (41) 正式版：移除开源许可与版权行",
+  "notes": "• 2.0.1 (42)：低版本真液态玻璃（折射效果）",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-45/NPTV-unsigned.ipa",
-  "size": 47793831,
-  "sha256": "66cb0163747bc79fa66521c76d94be8586ca4b17b6f24e3b4c30089819b69752",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-46/NPTV-unsigned.ipa",
+  "size": 47929051,
+  "sha256": "94efd0ad862fb424f31c61fcdd3fb3996d94afb96a6f8a8de0b7e70a3493bab5",
   "mirrors": [],
   "date": "2026-12-26"
 }
