@@ -1,9 +1,9 @@
 {
-  "version": "7",
-  "build": 0,
-  "minBuild": 0,
+  "version": "1.9.7",
+  "build": 40,
+  "minBuild": 40,
   "force": true,
-  "notes": "• 1.9.7 (40): 设置页重新设计，新增关于、隐私政策、用户协议与 Telegram 群聊入口",
+  "notes": "• 设置页重新设计：播放 / 外观与语言 / 内容与列表 / 存储与数据 / 关于与支持\n• 新增关于 NPTV、隐私政策、用户协议、开源许可\n• 新增 Telegram 群聊入口",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-44/NPTV-unsigned.ipa",
   "size": 47795545,
