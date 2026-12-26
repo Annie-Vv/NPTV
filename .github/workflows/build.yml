@@ -1,17 +1,48 @@
 name: build-ipa
+# 源码在私有仓库 NPTV-source 构建，IPA 与更新清单发布到公开壳仓库 Annie-Vv/NPTV。
+# 需要仓库密钥 SHELL_REPO_TOKEN：fine-grained PAT，仅 Annie-Vv/NPTV 的 Contents 读写。
 on:
   push:
     branches: [main]
-    paths-ignore: ['README.md', 'docs/**', '**/*.md']
+    paths-ignore: ['README.md', 'docs/**', '**/*.md', '.github/**']
   workflow_dispatch:
+    inputs:
+      notes:
+        description: '更新说明（留空用最新提交标题）'
+        required: false
+        type: string
+      force:
+        description: '强制更新'
+        required: false
+        type: boolean
+        default: true
+      dry_run:
+        description: '只构建和校验令牌，不发布'
+        required: false
+        type: boolean
+        default: false
 permissions:
-  contents: write
+  contents: read
+concurrency:
+  group: publish-shell
+  cancel-in-progress: false
 jobs:
   build:
     runs-on: macos-15-intel
     timeout-minutes: 60
+    env:
+      SHELL_REPO: Annie-Vv/NPTV
     steps:
       - uses: actions/checkout@v4
+      - name: Check publish token
+        env:
+          GH_TOKEN: ${{ secrets.SHELL_REPO_TOKEN }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "error: 缺少仓库密钥 SHELL_REPO_TOKEN（fine-grained PAT，仅 $SHELL_REPO 的 Contents 读写）"
+            exit 1
+          fi
+          gh repo view "$SHELL_REPO" --json nameWithOwner,visibility --jq '.nameWithOwner + " " + .visibility'
       - name: Tools
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)"
@@ -39,9 +70,71 @@ jobs:
         with:
           name: NPTV-unsigned
           path: NPTV-unsigned.ipa
-      - name: Release
+      - name: Publish to shell repo
+        if: ${{ !inputs.dry_run }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SHELL_REPO_TOKEN }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          INPUT_FORCE: ${{ inputs.force }}
         run: |
+          set -euo pipefail
           TAG="build-${{ github.run_number }}"
-          gh release create "$TAG" NPTV-unsigned.ipa --latest --title "NPTV $TAG" --notes "未签名 IPA，用 Sideloadly / AltStore / 自己的证书签名安装。iOS 15+"
+          VERSION=$(grep -m1 'MARKETING_VERSION' project.yml | sed -E 's/.*"?([0-9][0-9A-Za-z.]*)"?.*/\1/')
+          BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION' project.yml | sed -E 's/.*"?([0-9]+)"?.*/\1/')
+          SIZE=$(stat -f%z NPTV-unsigned.ipa)
+          SHA=$(shasum -a 256 NPTV-unsigned.ipa | awk '{print $1}')
+          NOTES="$INPUT_NOTES"
+          if [ -z "$NOTES" ]; then NOTES="• $(git log -1 --pretty=%s)"; fi
+          FORCE="${INPUT_FORCE:-true}"
+          echo "发布 $VERSION ($BUILD) $TAG size=$SIZE sha256=$SHA force=$FORCE"
+          # 1) 先把 IPA 发到公开壳仓库的 Release（清单永远不会指向不存在的包）
+          if gh release view "$TAG" --repo "$SHELL_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" NPTV-unsigned.ipa --repo "$SHELL_REPO" --clobber
+            gh release edit "$TAG" --repo "$SHELL_REPO" --latest
+          else
+            gh release create "$TAG" NPTV-unsigned.ipa --repo "$SHELL_REPO" --latest \
+              --title "NPTV $TAG" \
+              --notes "未签名 IPA，用 Sideloadly / AltStore / 自己的证书签名安装。iOS 15+"
+          fi
+          # 2) 再更新壳仓库的 docs/version.json
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${SHELL_REPO}.git" shell
+          cd shell
+          VERSION="$VERSION" BUILD="$BUILD" SIZE="$SIZE" SHA="$SHA" NOTES="$NOTES" FORCE="$FORCE" TAG="$TAG" python3 - <<'PY'
+          import json, os, datetime
+          path = "docs/version.json"
+          old = {}
+          if os.path.exists(path):
+              try:
+                  old = json.load(open(path))
+              except Exception:
+                  old = {}
+          build = int(os.environ["BUILD"])
+          force = os.environ["FORCE"].lower() == "true"
+          manifest = {
+              "version": os.environ["VERSION"],
+              "build": build,
+              "minBuild": build if force else int(old.get("minBuild", 0)),
+              "force": force,
+              "notes": os.environ["NOTES"],
+              "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
+              "ipa": f"https://github.com/Annie-Vv/NPTV/releases/download/{os.environ['TAG']}/NPTV-unsigned.ipa",
+              "size": int(os.environ["SIZE"]),
+              "sha256": os.environ["SHA"],
+              "mirrors": old.get("mirrors", []),
+              "date": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y-%m-%d"),
+          }
+          os.makedirs("docs", exist_ok=True)
+          with open(path, "w") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/version.json
+          if git diff --cached --quiet; then
+            echo "version.json 无变化"
+          else
+            git commit -m "Release $VERSION ($BUILD) $TAG"
+            git push
+          fi
