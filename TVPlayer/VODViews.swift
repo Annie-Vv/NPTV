@@ -401,7 +401,7 @@ struct VODHomeView: View {
                 .foregroundStyle(LinearGradient(colors: [Color(red: 1, green: 0.25, blue: 0.35), Color(red: 0.55, green: 0.35, blue: 1)],
                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
                 .frame(width: 96, height: 96)
-                .liquidGlass(shape: .circle, opacity: 0.5)
+                .glassBG(.circle)
             Text(vod.sources.isEmpty ? L("还没有影视源") : L("影视源都已停用")).font(.title3.weight(.bold))
             Text(L("添加苹果CMS（v10）JSON / XML 采集接口，或导入 TVBox 配置里的 CMS 站点。"))
                 .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
@@ -424,7 +424,7 @@ struct VODHomeView: View {
                     Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.27, blue: 0.38), Color(red: 0.85, green: 0.15, blue: 0.45)],
                                                   startPoint: .leading, endPoint: .trailing))
                 } else {
-                    Color.clear.liquidGlass(shape: .capsule, opacity: 0.5)
+                    Color.clear.glassBG(.capsule)
                 }
             })
     }
@@ -448,7 +448,7 @@ struct VODHomeView: View {
                     Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundColor(.secondary)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
-                .liquidGlass(shape: .capsule, opacity: 0.5)
+                .glassBG(.capsule)
             }
             if let p = vod.status[s.id] {
                 Text(VODErrorText.ping(p)).font(.caption2.weight(.semibold).monospacedDigit())
@@ -494,7 +494,7 @@ struct VODHomeView: View {
                                         Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.27, blue: 0.38), Color(red: 0.85, green: 0.15, blue: 0.45)],
                                                                       startPoint: .leading, endPoint: .trailing))
                                     } else {
-                                        Color.clear.liquidGlass(shape: .capsule, opacity: small ? 0.3 : 0.45)
+                                        Color.clear.glassBG(.capsule)
                                     }
                                 })
                         }
@@ -801,7 +801,7 @@ struct VODDetailView: View {
                             .padding(.horizontal, 12).padding(.vertical, 7)
                             .background(Group {
                                 if on { Capsule().fill(Color(red: 0.95, green: 0.25, blue: 0.4)) }
-                                else { Color.clear.liquidGlass(shape: .capsule, opacity: 0.4) }
+                                else { Color.clear.glassBG(.capsule) }
                             })
                         }
                         .buttonStyle(PressStyle())
@@ -971,7 +971,7 @@ struct VODSearchView: View {
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
-                .liquidGlass(shape: .capsule, opacity: 0.5)
+                .glassBG(.capsule)
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 if model.total > 0 {
                     HStack(spacing: 6) {

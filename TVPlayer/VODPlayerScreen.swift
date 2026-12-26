@@ -521,7 +521,7 @@ struct VODPlayerScreen: View {
                         Text(n).font(.footnote.weight(.semibold)).foregroundColor(.white)
                             .padding(.horizontal, 14).padding(.vertical, 8)
                             .background(Capsule().fill(Color.black.opacity(0.35)))
-                            .liquidGlass(shape: .capsule, opacity: 0.5)
+                            .glassBG(.capsule)
                             .padding(.top, land ? 16 : 60)
                         Spacer()
                     }
@@ -752,7 +752,7 @@ struct VODPlayerScreen: View {
         .padding(20)
         .sheet(isPresented: $showLog) { VODLogSheet() }
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.black.opacity(0.35)))
-        .liquidGlass(shape: .roundedRect(cornerRadius: 22), opacity: 0.5)
+        .glassBG(.roundedRect(cornerRadius: 22))
     }
 
     private var lineCount: Int { session.lines.count }
@@ -967,7 +967,7 @@ struct VODPlayerScreen: View {
         .foregroundColor(.white)
         .padding(.horizontal, 16).padding(.vertical, 10)
         .background(Capsule().fill(Color.black.opacity(0.35)))
-        .liquidGlass(shape: .capsule, opacity: 0.5)
+        .glassBG(.capsule)
         .allowsHitTesting(false)
     }
 

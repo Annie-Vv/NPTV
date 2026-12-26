@@ -1,7 +1,5 @@
 import SwiftUI
 import UIKit
-import Metal
-import LiquidGlassKit
 
 // NPTV glass helpers built on the vendored metneo/LiquidGlass library
 // (TVPlayer/ThirdParty/LiquidGlass, MIT). The library provides
@@ -45,10 +43,10 @@ extension View {
         if #available(iOS 26.0, *) {
             self.glassEffect(.regular.interactive(), in: shape)
         } else {
-            self.trueGlass(shape)
+            self.glassBG(shape)
         }
 #else
-        self.trueGlass(shape)
+        self.glassBG(shape)
 #endif
     }
 
@@ -56,9 +54,9 @@ extension View {
     @ViewBuilder
     func glassCard(cornerRadius: CGFloat = 24, opacity: CGFloat = 0.55) -> some View {
         if #available(iOS 26.0, *) {
-            self.liquidGlass(shape: .roundedRect(cornerRadius: cornerRadius), opacity: opacity)
+            self.glassBG(.roundedRect(cornerRadius: cornerRadius))
         } else {
-            self.trueGlass(.roundedRect(cornerRadius: cornerRadius))
+            self.glassBG(.roundedRect(cornerRadius: cornerRadius))
         }
     }
 
@@ -156,39 +154,21 @@ struct GlassForm: ViewModifier {
 }
 
 
-/// True refractive liquid glass on iOS < 26 (DnV1eX/LiquidGlassKit, Metal
-/// shader + CABackdropLayer background capture). Falls back to the vendored
-/// frosted-glass renderer when Metal is unavailable.
+/// Glass background: native Liquid Glass on iOS 26+, plain solid fill below
+/// (no simulated glass on older systems — it cost performance and battery).
 extension View {
     @ViewBuilder
-    func trueGlass(_ shape: BackgroundShape) -> some View {
-        if MTLCreateSystemDefaultDevice() != nil {
-            self.background(TrueGlassBackground(shape: shape))
-                .clipShape(shape)
+    func glassBG(_ shape: BackgroundShape) -> some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            self.background(Color.clear.glassEffect(.regular, in: shape))
         } else {
-            self.liquidGlass(shape: shape, opacity: 0.5)
+            self.background(shape.fill(Color(UIColor.secondarySystemBackground).opacity(0.85)))
+                .clipShape(shape)
         }
-    }
-}
-
-private struct TrueGlassBackground: UIViewRepresentable {
-    let shape: BackgroundShape
-
-    func makeUIView(context: Context) -> LiquidGlassEffectView {
-        let v = LiquidGlassEffectView(effect: LiquidGlassEffect(style: .regular, isNative: false))
-        v.isUserInteractionEnabled = false
-        v.backgroundColor = .clear
-        return v
-    }
-
-    func updateUIView(_ v: LiquidGlassEffectView, context: Context) {
-        switch shape {
-        case .circle, .capsule:
-            v.layer.cornerRadius = min(v.bounds.width, v.bounds.height) / 2
-        case .roundedRect(let r):
-            v.layer.cornerRadius = r
-        }
-        v.layer.cornerCurve = .continuous
-        v.clipsToBounds = true
+#else
+        self.background(shape.fill(Color(UIColor.secondarySystemBackground).opacity(0.85)))
+            .clipShape(shape)
+#endif
     }
 }

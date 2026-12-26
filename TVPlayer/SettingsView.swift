@@ -242,7 +242,7 @@ struct FlowChips: View {
         .foregroundColor(ok ? Color(red: 0.95, green: 0.3, blue: 0.4) : .secondary)
         .padding(.horizontal, 9).padding(.vertical, 5)
         .background(Capsule().fill(ok ? Color.red.opacity(0.10) : Color.secondary.opacity(0.08)))
-        .liquidGlass(shape: .capsule, opacity: 0.35)
+        .glassBG(.capsule)
     }
 }
 

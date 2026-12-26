@@ -232,7 +232,7 @@ struct HomeView: View {
                                      startPoint: .leading, endPoint: .trailing))
                 .shadow(color: Color(red: 0.95, green: 0.2, blue: 0.35).opacity(0.35), radius: 6, y: 2)
         } else {
-            Color.clear.trueGlass(.capsule)
+            Color.clear.glassBG(.capsule)
         }
     }
 
@@ -246,7 +246,7 @@ struct HomeView: View {
                 .disabled(store.loading)
         }
         .padding(.horizontal, 14).padding(.vertical, 9)
-        .liquidGlass(shape: .roundedRect(cornerRadius: 14), opacity: 0.55)
+        .glassBG(.roundedRect(cornerRadius: 14))
         .padding(.horizontal, 14).padding(.bottom, 6)
         .transition(.move(edge: .top).combined(with: .opacity))
     }
@@ -310,7 +310,7 @@ struct SearchView: View {
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
-                .trueGlass(.capsule)
+                .glassBG(.capsule)
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 if store.channels.isEmpty {
                     Spacer()
@@ -498,7 +498,7 @@ struct EmptySubsView: View {
                 .foregroundStyle(LinearGradient(colors: [Color(red: 1, green: 0.25, blue: 0.35), Color(red: 0.55, green: 0.35, blue: 1)],
                                                 startPoint: .topLeading, endPoint: .bottomTrailing))
                 .frame(width: 96, height: 96)
-                .liquidGlass(shape: .circle, opacity: 0.5)
+                .glassBG(.circle)
             Text(L("还没有订阅")).font(.title3.weight(.bold)).foregroundColor(.primary)
             Text(L("在「配置」里添加 m3u / txt 订阅地址"))
                 .font(.subheadline).foregroundColor(.secondary)
@@ -582,7 +582,7 @@ struct ChannelCard: View {
                         }
                         .foregroundColor(.white)
                         .padding(.horizontal, 7).padding(.vertical, 4)
-                        .liquidGlass(shape: .capsule, opacity: 0.4)
+                        .glassBG(.capsule)
                         .padding(6)
                     }
                     .overlay(alignment: .topTrailing) {
@@ -590,7 +590,7 @@ struct ChannelCard: View {
                             if !lineURL.isEmpty { LatencyBadge(url: lineURL, compact: true) }
                             if store.isFav(channel) {
                                 Image(systemName: "star.fill").font(.caption2).foregroundColor(.yellow)
-                                    .padding(5).liquidGlass(shape: .circle, opacity: 0.4)
+                                    .padding(5).glassBG(.circle)
                             }
                         }
                         .padding(6)
