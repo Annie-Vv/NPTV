@@ -1,6 +1,6 @@
 name: build-ipa
-# 源码在私有仓库 NPTV-source 构建，IPA 与更新清单发布到公开壳仓库 Annie-Vv/NPTV。
-# 需要仓库密钥 SHELL_REPO_TOKEN：fine-grained PAT，仅 Annie-Vv/NPTV 的 Contents 读写。
+# 推送 main 后自动构建未签名 IPA，发布到本仓库 Releases，并更新 docs/version.json 更新清单。
+# 公开仓库的 GitHub Actions 标准构建机免费不限量。
 on:
   push:
     branches: [main]
@@ -17,12 +17,12 @@ on:
         type: boolean
         default: true
       dry_run:
-        description: '只构建和校验令牌，不发布'
+        description: '只构建，不发布'
         required: false
         type: boolean
         default: false
 permissions:
-  contents: read
+  contents: write
 concurrency:
   group: publish-shell
   cancel-in-progress: false
@@ -31,18 +31,9 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 60
     env:
-      SHELL_REPO: Annie-Vv/NPTV
+      SHELL_REPO: ${{ github.repository }}
     steps:
       - uses: actions/checkout@v4
-      - name: Check publish token
-        env:
-          GH_TOKEN: ${{ secrets.SHELL_REPO_TOKEN }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "error: 缺少仓库密钥 SHELL_REPO_TOKEN（fine-grained PAT，仅 $SHELL_REPO 的 Contents 读写）"
-            exit 1
-          fi
-          gh repo view "$SHELL_REPO" --json nameWithOwner,visibility --jq '.nameWithOwner + " " + .visibility'
       - name: Tools
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode_26.*.app | sort -V | tail -1)"
@@ -70,10 +61,10 @@ jobs:
         with:
           name: NPTV-unsigned
           path: NPTV-unsigned.ipa
-      - name: Publish to shell repo
+      - name: Publish release and update manifest
         if: ${{ !inputs.dry_run }}
         env:
-          GH_TOKEN: ${{ secrets.SHELL_REPO_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           INPUT_NOTES: ${{ inputs.notes }}
           INPUT_FORCE: ${{ inputs.force }}
         run: |
@@ -87,7 +78,7 @@ jobs:
           if [ -z "$NOTES" ]; then NOTES="• $(git log -1 --pretty=%s)"; fi
           FORCE="${INPUT_FORCE:-true}"
           echo "发布 $VERSION ($BUILD) $TAG size=$SIZE sha256=$SHA force=$FORCE"
-          # 1) 先把 IPA 发到公开壳仓库的 Release（清单永远不会指向不存在的包）
+          # 1) 先把 IPA 发到本仓库 Release（清单永远不会指向不存在的包）
           if gh release view "$TAG" --repo "$SHELL_REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" NPTV-unsigned.ipa --repo "$SHELL_REPO" --clobber
             gh release edit "$TAG" --repo "$SHELL_REPO" --latest
@@ -96,9 +87,7 @@ jobs:
               --title "NPTV $TAG" \
               --notes "未签名 IPA，用 Sideloadly / AltStore / 自己的证书签名安装。iOS 15+"
           fi
-          # 2) 再更新壳仓库的 docs/version.json
-          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/${SHELL_REPO}.git" shell
-          cd shell
+          # 2) 再更新本仓库的 docs/version.json（docs/** 在 paths-ignore 里，不会触发新构建）
           VERSION="$VERSION" BUILD="$BUILD" SIZE="$SIZE" SHA="$SHA" NOTES="$NOTES" FORCE="$FORCE" TAG="$TAG" python3 - <<'PY'
           import json, os, datetime
           path = "docs/version.json"
@@ -136,5 +125,6 @@ jobs:
             echo "version.json 无变化"
           else
             git commit -m "Release $VERSION ($BUILD) $TAG"
-            git push
+            git pull --rebase origin main
+            git push origin HEAD:main
           fi
