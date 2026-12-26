@@ -128,3 +128,5 @@ jobs:
             git pull --rebase origin main
             git push origin HEAD:main
           fi
+          # 3) 清 jsDelivr 缓存，不然 App 读到旧清单以为已是最新版
+          curl -fsSL "https://purge.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json" || true
