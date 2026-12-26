@@ -2,6 +2,8 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var store: Store
+    @State private var confirmClearRecents = false
+    @State private var confirmResetLines = false
 
     private var version: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
@@ -43,13 +45,6 @@ struct SettingsView: View {
                     Text(L("后台播放：回到桌面或锁屏继续播声音，锁屏和控制中心可暂停、换台。自动画中画：播放中回到桌面时自动变成小窗，需要一直把画面交给小窗准备，会稍微多耗一点电（4K 台不支持）。"))
                 }
 
-                GlassSection {
-                    NavigationLink { GroupSettingsView().environmentObject(store) } label: {
-                        SettingRow(L("我的分组"), "folder.fill", .yellow, value: store.myGroups.isEmpty ? L("未创建") : "\(store.myGroups.count)")
-                    }
-                } header: { Text(L("频道分组")) } footer: {
-                    Text(L("在首页长按频道选“加入分组”，或在这里新建。自建分组显示在首页和播放页频道列表的分组标签里。"))
-                }
 
                 GlassSection {
                     Picker(selection: $store.appearance) {
@@ -63,11 +58,14 @@ struct SettingsView: View {
                     Toggle(isOn: $store.liveActivity) {
                         SettingRow(L("灵动岛与锁屏实时显示"), "capsule.inset.filled", .pink)
                     }
-                } header: { Text(L("外观与显示")) } footer: {
+                } header: { Text(L("外观与语言")) } footer: {
                     Text(L("实时活动需要 iOS 16.2 以上，并在系统设置里允许 NPTV 的“实时活动”。播放页始终是深色。"))
                 }
 
                 GlassSection {
+                    NavigationLink { GroupSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("我的分组"), "folder.fill", .yellow, value: store.myGroups.isEmpty ? L("未创建") : "\(store.myGroups.count)")
+                    }
                     Toggle(isOn: $store.previews) {
                         SettingRow(L("频道预览图"), "photo.on.rectangle.angled", .cyan)
                     }
@@ -75,35 +73,63 @@ struct SettingsView: View {
                         SettingRow(L("仅在 Wi-Fi 下更新预览图"), "wifi", .blue)
                     }
                     .disabled(!store.previews)
-                } header: { Text(L("频道列表")) } footer: {
-                    Text(L("屏幕上看得到的台每 5 分钟截一次图，其他台 30 分钟一次，每张约 2–4 MB 流量。卡片右上角是线路延迟，走 IPv6 的线路会标 IPv6。"))
+                } header: { Text(L("内容与列表")) } footer: {
+                    Text(L("在首页长按频道选“加入分组”，或在这里新建。预览图：屏幕上看得到的台每 5 分钟截一次图，其他台 30 分钟一次，每张约 2–4 MB 流量。"))
                 }
 
                 GlassSection {
                     NavigationLink { StorageSettingsView() } label: {
                         SettingRow(L("存储与缓存"), "internaldrive.fill", .gray)
                     }
-                    Button { store.recents = [] } label: {
-                        SettingRow(L("清除最近观看"), "clock.arrow.circlepath", .orange)
+                    Button { confirmClearRecents = true } label: {
+                        SettingRow(L("清除最近观看"), "clock.arrow.circlepath", .orange,
+                                   value: store.recents.isEmpty ? nil : "\(store.recents.count)")
                     }
-                    Button { store.preferredLine = [:] } label: {
+                    .disabled(store.recents.isEmpty)
+                    Button { confirmResetLines = true } label: {
                         SettingRow(L("重置线路记忆"), "arrow.triangle.branch", .orange)
                     }
-                } header: { Text(L("存储")) }
+                    .disabled(store.preferredLine.isEmpty)
+                } header: { Text(L("存储与数据")) } footer: {
+                    Text(L("订阅、收藏和设置不会被清理。线路记忆是每个频道上次能播的那条线路，重置后下次从第一条开始试。"))
+                }
 
                 GlassSection {
-                    LabeledRow(L("频道数"), "\(store.channels.count)")
-                    LabeledRow(L("有节目单的频道"), "\(store.channels.filter { !store.programmes(for: $0).isEmpty }.count)")
-                    LabeledRow(L("上次刷新"), store.lastRefresh.map { Fmt.hm.string(from: $0) } ?? "—")
-                    LabeledRow(L("版本"), version)
+                    NavigationLink { AboutView(version: version).environmentObject(store) } label: {
+                        SettingRow(L("关于 NPTV"), "info.circle.fill", .blue, value: "v\(version)")
+                    }
+                    Link(destination: URL(string: "https://t.me/MeiChuan2")!) {
+                        SettingRow(L("Telegram 群聊"), "paperplane.fill", .blue, value: "t.me/MeiChuan2")
+                    }
+                    NavigationLink { PrivacyPolicyView() } label: {
+                        SettingRow(L("隐私政策"), "hand.raised.fill", .teal)
+                    }
+                    NavigationLink { TermsView() } label: {
+                        SettingRow(L("用户协议"), "doc.text.fill", .indigo)
+                    }
+                    NavigationLink { LicensesView() } label: {
+                        SettingRow(L("开源许可"), "scale.3d", .orange)
+                    }
                     UpdateSettingsRows()
-                } header: { Text(L("关于")) } footer: {
-                    Text(L("线路出错或卡住会自动换下一条；播放时左 / 中 / 右三块可分别滑动调亮度、换台、音量，横屏左滑打开频道列表，竖屏向右滑返回。"))
+                } header: { Text(L("关于与支持")) } footer: {
+                    Text(L("NPTV 不提供任何频道或影视内容，所有内容都来自你自己添加的订阅和影视源。"))
                 }
             }
             .modifier(ClearList())
             .background(AppBackground())
             .navigationTitle(L("设置"))
+            .alert(L("清除最近观看？"), isPresented: $confirmClearRecents) {
+                Button(L("取消"), role: .cancel) {}
+                Button(L("清除"), role: .destructive) { store.recents = [] }
+            } message: {
+                Text(L("首页的最近观看记录会被清空，收藏和分组不受影响。"))
+            }
+            .alert(L("重置线路记忆？"), isPresented: $confirmResetLines) {
+                Button(L("取消"), role: .cancel) {}
+                Button(L("重置"), role: .destructive) { store.preferredLine = [:] }
+            } message: {
+                Text(L("每个频道记住的可用线路会被清空，下次播放从第一条线路开始试。"))
+            }
         }
         .navigationViewStyle(.stack)
     }
@@ -161,7 +187,8 @@ struct SettingsHeader: View {
                         .font(.system(size: 26, weight: .heavy, design: .rounded))
                         .foregroundStyle(LinearGradient(colors: [Color(red: 1, green: 0.3, blue: 0.35), Color(red: 0.62, green: 0.35, blue: 1)],
                                                         startPoint: .leading, endPoint: .trailing))
-                    Text("v\(version)").font(.subheadline).foregroundColor(.secondary)
+                    Text(L("直播 · 影视点播播放器")).font(.subheadline).foregroundColor(.secondary)
+                    Text("v\(version)").font(.footnote).foregroundColor(.secondary)
                 }
                 Spacer()
             }
