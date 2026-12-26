@@ -1,13 +1,13 @@
 {
-  "version": "2.0.1",
-  "build": 42,
-  "minBuild": 42,
+  "version": "2.0.2",
+  "build": 43,
+  "minBuild": 43,
   "force": true,
-  "notes": "• 2.0.1 (42)：低版本真液态玻璃（折射效果）",
+  "notes": "• 2.0.2 (43)：移除低版本液态玻璃，恢复流畅省电",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-46/NPTV-unsigned.ipa",
-  "size": 47929051,
-  "sha256": "94efd0ad862fb424f31c61fcdd3fb3996d94afb96a6f8a8de0b7e70a3493bab5",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-47/NPTV-unsigned.ipa",
+  "size": 47861381,
+  "sha256": "aa76b9fc4f2da96e1bad90d51fd486e2b086b922000e1097279e374186333fc5",
   "mirrors": [],
   "date": "2026-12-26"
 }
