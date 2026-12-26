@@ -1,13 +1,13 @@
 {
-  "version": "1.9.7",
-  "build": 40,
-  "minBuild": 40,
+  "version": "2.0.0",
+  "build": 41,
+  "minBuild": 41,
   "force": true,
-  "notes": "• 设置页重新设计：播放 / 外观与语言 / 内容与列表 / 存储与数据 / 关于与支持\n• 新增关于 NPTV、隐私政策、用户协议、开源许可\n• 新增 Telegram 群聊入口",
+  "notes": "• 2.0.0 (41) 正式版：移除开源许可与版权行",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-44/NPTV-unsigned.ipa",
-  "size": 47795545,
-  "sha256": "dc08e979733c9e82a67b5f09a7e2c021dee519ab93fe6b5cd17f388747efac43",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-45/NPTV-unsigned.ipa",
+  "size": 47793831,
+  "sha256": "66cb0163747bc79fa66521c76d94be8586ca4b17b6f24e3b4c30089819b69752",
   "mirrors": [],
   "date": "2026-12-26"
 }
