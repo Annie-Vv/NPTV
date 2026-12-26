@@ -1,13 +1,13 @@
 {
-  "version": "2.0.3",
-  "build": 44,
-  "minBuild": 44,
+  "version": "2.0.4",
+  "build": 45,
+  "minBuild": 45,
   "force": true,
-  "notes": "• 2.0.3 (44)：液态玻璃泡泡启动动画 + 触感反馈",
+  "notes": "• 2.0.4 (45)：启动动画一比一还原设计稿",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-48/NPTV-unsigned.ipa",
-  "size": 47886084,
-  "sha256": "2bf5fd03f49fb31b57ee1f92a81aa036d3c4860149b7a8eacd466e9197f8d930",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-49/NPTV-unsigned.ipa",
+  "size": 48254639,
+  "sha256": "7c74ea60502129432b5ec9af6581e484a7747f69b0c95ef7742f270596f3c732",
   "mirrors": [],
-  "date": "2026-12-26"
+  "date": "2026-12-27"
 }
