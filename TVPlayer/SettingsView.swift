@@ -107,9 +107,6 @@ struct SettingsView: View {
                     NavigationLink { TermsView() } label: {
                         SettingRow(L("用户协议"), "doc.text.fill", .indigo)
                     }
-                    NavigationLink { LicensesView() } label: {
-                        SettingRow(L("开源许可"), "scale.3d", .orange)
-                    }
                     UpdateSettingsRows()
                 } header: { Text(L("关于与支持")) } footer: {
                     Text(L("NPTV 不提供任何频道或影视内容，所有内容都来自你自己添加的订阅和影视源。"))
