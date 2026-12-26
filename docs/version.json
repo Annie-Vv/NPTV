@@ -1,13 +1,13 @@
 {
-  "version": "1.9.4",
-  "build": 37,
-  "minBuild": 37,
+  "version": "1.9.5",
+  "build": 38,
+  "minBuild": 38,
   "force": true,
-  "notes": "• 修复影视内核 / 倍速 / 线路菜单打开时闪烁\n• 从后台回来或被来电、消息打断后自动继续播放，播放键实时同步",
+  "notes": "• 修复影视内核 / 倍速 / 线路菜单打开时闪烁（改用系统原生菜单）\n• 影视支持画中画和后台播放，与直播一致",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-40/NPTV-unsigned.ipa",
-  "size": 47731739,
-  "sha256": "3c468335c942dcb518bc597d8caecdaf3eb3c3ae5bec26730376421e633f04e5",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-41/NPTV-unsigned.ipa",
+  "size": 47747564,
+  "sha256": "b10b8eee81afdc85822f9e5005ea8cff7cd209a5260586524b9d4418d7f16d79",
   "mirrors": [],
-  "date": "2026-12-25"
+  "date": "2026-12-26"
 }
