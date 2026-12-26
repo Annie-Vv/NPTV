@@ -1,13 +1,13 @@
 {
-  "version": "1.9.6",
-  "build": 39,
-  "minBuild": 39,
+  "version": "7",
+  "build": 0,
+  "minBuild": 0,
   "force": true,
-  "notes": "• 修复拖动进度条卡顿、往回跳\n• 影视新增手势：左侧亮度、右侧音量、左右滑动快进快退\n• 修复横屏点返回时画面错乱，横屏返回改为退出全屏",
+  "notes": "• 1.9.7 (40): 设置页重新设计，新增关于、隐私政策、用户协议与 Telegram 群聊入口",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-42/NPTV-unsigned.ipa",
-  "size": 47764210,
-  "sha256": "cd532f696683ccf958a4932a89e7256976abd613ad997061d00e38ccb70e30c5",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-44/NPTV-unsigned.ipa",
+  "size": 47795545,
+  "sha256": "dc08e979733c9e82a67b5f09a7e2c021dee519ab93fe6b5cd17f388747efac43",
   "mirrors": [],
   "date": "2026-12-26"
 }
