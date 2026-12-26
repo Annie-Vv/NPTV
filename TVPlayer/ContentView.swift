@@ -27,12 +27,14 @@ struct RootView: View {
     /// 播放页返回手势的进度（0 = 播放页盖住，1 = 滑走）
     @State private var coverDrag = CoverDrag()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var showSplash = true
 
     var body: some View {
         // 播放页往右拖时，下面的频道列表从略小、略暗慢慢恢复，像系统返回一样（只有这一层跟着手势刷新）
         CoverScale(drag: coverDrag, active: playing != nil, content: tabs)
             .background(AppBackground())
             .overlay(UpdateLayer())
+            .overlay { if showSplash { SplashView(showing: $showSplash) } }
             .id(store.language)   // 换语言：整个界面重建，所有文字立即更新
             .environment(\.layoutDirection, L10n.isRTL ? .rightToLeft : .leftToRight)
             .environment(\.locale, L10n.locale)
