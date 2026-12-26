@@ -1,13 +1,13 @@
 {
-  "version": "1.9.5",
-  "build": 38,
-  "minBuild": 38,
+  "version": "1.9.6",
+  "build": 39,
+  "minBuild": 39,
   "force": true,
-  "notes": "• 修复影视内核 / 倍速 / 线路菜单打开时闪烁（改用系统原生菜单）\n• 影视支持画中画和后台播放，与直播一致",
+  "notes": "• 修复拖动进度条卡顿、往回跳\n• 影视新增手势：左侧亮度、右侧音量、左右滑动快进快退\n• 修复横屏点返回时画面错乱，横屏返回改为退出全屏",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-41/NPTV-unsigned.ipa",
-  "size": 47747564,
-  "sha256": "b10b8eee81afdc85822f9e5005ea8cff7cd209a5260586524b9d4418d7f16d79",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-42/NPTV-unsigned.ipa",
+  "size": 47764210,
+  "sha256": "cd532f696683ccf958a4932a89e7256976abd613ad997061d00e38ccb70e30c5",
   "mirrors": [],
   "date": "2026-12-26"
 }
