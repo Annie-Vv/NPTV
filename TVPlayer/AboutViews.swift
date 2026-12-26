@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 关于与支持：关于 NPTV / 隐私政策 / 用户协议 / 开源许可。
+/// 关于与支持：关于 NPTV / 隐私政策 / 用户协议。
 /// 法律文本只维护中文和英文两版：中文界面看中文，其他语言看英文。
 enum LegalText {
     static var isChinese: Bool { L10n.code.hasPrefix("zh") }
@@ -108,17 +108,8 @@ struct AboutView: View {
                 NavigationLink { TermsView() } label: {
                     SettingRow(L("用户协议"), "doc.text.fill", .indigo)
                 }
-                NavigationLink { LicensesView() } label: {
-                    SettingRow(L("开源许可"), "scale.3d", .orange)
-                }
             } header: { Text(L("条款")) }
 
-            Section {
-                Text("© 2026 Annie-Vv · GPL-3.0")
-                    .font(.footnote).foregroundColor(.secondary)
-                    .frame(maxWidth: .infinity)
-                    .listRowBackground(Color.clear)
-            }
         }
         .modifier(ClearList())
         .background(AppBackground())
@@ -188,8 +179,6 @@ struct TermsView: View {
                  "NPTV 按“现状”提供，不作任何明示或默示的保证，包括但不限于可用性、稳定性、内容准确性。因使用或无法使用本 App 造成的任何损失（包括流量费用、数据丢失、设备发热耗电等），作者不承担责任。播放高清或开启画面增强会增加耗电与发热，请自行留意。"),
                 ("更新",
                  "App 内更新检查只用于提示和下载新版本安装包。更新包来自官方发布渠道，安装方式（签名等）由你自行完成并负责。"),
-                ("开源许可",
-                 "NPTV 以 GNU 通用公共许可证 v3.0（GPL-3.0）开源。你可以自由使用、修改和分发；分发修改后的版本时，必须同样以 GPL-3.0 开源并保留版权声明。详情见“开源许可”页。"),
                 ("协议变更",
                  "本协议如有变更，会随新版本一起更新，并修改本页的“最后更新”日期。继续使用即表示接受更新后的协议。"),
                 ("联系我们",
@@ -205,48 +194,10 @@ struct TermsView: View {
                  "NPTV is provided “as is”, without warranties of any kind, including availability, stability or accuracy of content. The author is not liable for any loss from using or being unable to use the app (including data charges, data loss, heat or battery drain). Playing HD content or enabling picture enhancement increases power use and heat."),
                 ("Updates",
                  "In-app update checks only notify you and download new version packages from the official release channel. Installing them (signing, etc.) is done by you, at your own responsibility."),
-                ("Open-source license",
-                 "NPTV is open source under the GNU General Public License v3.0 (GPL-3.0). You may use, modify and distribute it; distributed modifications must also be open source under GPL-3.0 with copyright notices retained. See the Open-Source Licenses page for details."),
                 ("Changes to these terms",
                  "If these terms change, they will be updated with a new app version and the date above will change. Continuing to use the app means you accept the updated terms."),
                 ("Contact",
                  "Questions or suggestions? Reach us in the Telegram group (t.me/MeiChuan2)."),
-            ]))
-    }
-}
-
-/// 开源许可
-struct LicensesView: View {
-    var body: some View {
-        LegalPageView(
-            title: L("开源许可"),
-            updated: LegalText.isChinese ? "NPTV 及所用第三方组件的许可说明" : "Licenses for NPTV and its third-party components",
-            blocks: LegalText.blocks(zh: [
-                ("NPTV",
-                 "Copyright © 2026 Annie-Vv\n以 GNU 通用公共许可证 v3.0（GPL-3.0）发布。完整许可文本见 GNU 官网 gnu.org/licenses/gpl-3.0"),
-                ("VLC / MobileVLCKit",
-                 "VideoLAN 团队出品，以 GNU 宽通用公共许可证（LGPL）发布。videolan.org"),
-                ("MPV / FFmpeg（MPVKit）",
-                 "mpv 与 FFmpeg 以 GNU 宽通用公共许可证（LGPL）发布（部分组件为 GPL）。mpv.io · ffmpeg.org"),
-                ("KSPlayer",
-                 "以 GNU 通用公共许可证 v3.0（GPL-3.0）发布。"),
-                ("AetherEngine",
-                 "以其项目仓库声明的许可发布，随 App 动态加载（iOS 17.4+）。"),
-                ("其他",
-                 "App 内使用的系统框架（AVFoundation、VideoToolbox、Metal 等）为 Apple 所有。频道台标、节目信息等内容的权利归各自权利人所有。"),
-            ], en: [
-                ("NPTV",
-                 "Copyright © 2026 Annie-Vv\nReleased under the GNU General Public License v3.0 (GPL-3.0). Full text at gnu.org/licenses/gpl-3.0"),
-                ("VLC / MobileVLCKit",
-                 "By the VideoLAN team, released under the GNU Lesser General Public License (LGPL). videolan.org"),
-                ("MPV / FFmpeg (MPVKit)",
-                 "mpv and FFmpeg are released under the GNU Lesser General Public License (LGPL), with some components under the GPL. mpv.io · ffmpeg.org"),
-                ("KSPlayer",
-                 "Released under the GNU General Public License v3.0 (GPL-3.0). "),
-                ("AetherEngine",
-                 "Released under the license stated in its project repository; loaded dynamically at runtime (iOS 17.4+)."),
-                ("Others",
-                 "System frameworks used by the app (AVFoundation, VideoToolbox, Metal, etc.) belong to Apple. Rights to channel logos, programme information and similar content belong to their respective owners."),
             ]))
     }
 }
