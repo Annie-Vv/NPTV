@@ -103,6 +103,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var startLogged = false
     private var lastProgress = Date()
     private var lastPos: Double = -1
+    /// 1.9.6 拖进度不回退：跳转后内核还会报几次跳转前的旧位置（VLC / MPV / KSPlayer / AetherEngine 都是异步跳转），
+    /// 以前 tick 直接拿旧位置写回进度条，进度条先弹回原处再跳到目标（看着卡顿回退）。
+    /// 现在跳转后进度条停在目标位置，内核报的位置到了目标附近（或更靠近目标而不是原处）才继续跟随，最多等 8 秒
+    private var seekHold: (target: Double, from: Double, until: Date)?
+    private var engineLastPos: Double = 0
     private var pendingStart: Double = 0
     private var reconnects = 0
     private var userPaused = false
@@ -307,6 +312,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         videoOK = false
         startLogged = false
         lastPos = -1
+        seekHold = nil
+        engineLastPos = 0
         startedAt = Date()
         lastProgress = Date()
         setPlaying(false)
@@ -803,8 +810,24 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
 
     private func tick() {
         guard active, errorText == nil else { return }
-        let (pos, dur) = engineTime()
+        let (rawPos, dur) = engineTime()
         if dur > 0 { setDuration(dur) }
+        var pos = rawPos
+        if let h = seekHold {
+            let reached = rawPos > 0 && (abs(rawPos - h.target) <= 1.5 || abs(rawPos - h.target) < abs(rawPos - h.from) - 1)
+            if reached || Date() > h.until {
+                seekHold = nil
+                if !reached {
+                    // 暂停着跳转时有的内核不更新位置：位置不动就继续显示目标，内核走起来再跟
+                    lastPos = rawPos
+                    VODLog.w("跳转", "8 秒没跳到 \(Self.timeText(h.target))，内核报 \(Self.timeText(rawPos))，之后按内核位置显示")
+                }
+            } else {
+                // 还是跳转前的旧位置：不写进度条、不算进度、不判断广告（转圈由“1.5 秒没进度”照常显示）
+                pos = 0
+            }
+        }
+        if rawPos > 0, seekHold == nil { engineLastPos = rawPos }
         if pos > 0, abs(pos - lastPos) > 0.05 {
             lastPos = pos
             if !userPaused { progressed() }
@@ -813,7 +836,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // 有的内核只报“出画面”不报尺寸：每次 tick 都补一下“起播成功”的记录（已记过就什么都不做）
         logStartIfReady()
         if pipActive {
-            pip.setProgress(position: pos > 0 ? pos : position, duration: dur > 0 ? dur : duration, paused: !isPlaying)
+            pip.setProgress(position: seekHold != nil ? position : (pos > 0 ? pos : position), duration: dur > 0 ? dur : duration, paused: !isPlaying)
             // 系统内核的小窗自己控制 AVPlayer：小窗里点了播放 / 暂停，按用户操作同步
             if core == .system, played {
                 if userPaused, enginePlaying {
@@ -1074,6 +1097,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     func seek(to t: Double) {
         guard active else { return }
         let target = max(0, duration > 0 ? min(t, duration - 1) : t)
+        // 起播后的跳转：进度条停在目标，等内核真的跳到了再跟（见 seekHold）
+        if played { seekHold = (target, seekHold?.from ?? engineLastPos, Date().addingTimeInterval(8)) }
         position = target
         lastPos = target
         lastProgress = Date()

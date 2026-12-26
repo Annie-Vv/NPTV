@@ -475,6 +475,16 @@ struct VODPlayerScreen: View {
     @State private var showEpisodes = false
     @State private var started = false
     @State private var showLog = false
+    // 1.9.6 手势（和主流播放器一样）：左半边上下滑调亮度，右半边上下滑调音量，左右滑拖进度
+    @State private var dragKind: DragKind?
+    @State private var dragStartValue: CGFloat = 0
+    @State private var dragSeekFrom: Double = 0
+    @State private var hud: (icon: String, value: CGFloat, text: String?)?
+    /// 进播放页前的屏幕亮度：退出播放页 / 回到后台时恢复，回到前台再用播放页里调过的亮度
+    @State private var origBrightness: CGFloat?
+    @State private var userBrightness: CGFloat?
+
+    enum DragKind { case brightness, volume, seek }
 
     private var land: Bool { vSize == .compact }
 
@@ -495,6 +505,9 @@ struct VODPlayerScreen: View {
                     .contentShape(Rectangle())
                     .onTapGesture { toggleControls() }
                     .onTapGesture(count: 2) { player.togglePause(); bump() }
+                    .gesture(swipe(geo.size))
+                    // 左 / 右按物理位置算，阿拉伯语界面也不翻转
+                    .environment(\.layoutDirection, .leftToRight)
                 if player.isBuffering || session.resolving {
                     VStack(spacing: 8) {
                         ProgressView().progressViewStyle(.circular).tint(.white).scaleEffect(1.3)
@@ -516,6 +529,7 @@ struct VODPlayerScreen: View {
                     .transition(.opacity)
                 }
                 if controls { overlay.transition(.opacity) }
+                if let h = hud { hudView(h.icon, h.value, h.text) }
                 if showEpisodes { episodePanel(geo) }
             }
         }
@@ -531,8 +545,16 @@ struct VODPlayerScreen: View {
         .onChange(of: store.aspect) { _ in player.applyAspect() }
         .onDisappear {
             hideTask?.cancel()
+            restoreBrightness()
             session.close()
             Orientation.unlock()
+        }
+        // 回到后台 / 下拉控制中心：系统亮度还给用户；回来再用播放页里调过的亮度（主流播放器都这样）
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            if let o = origBrightness, userBrightness != nil { UIScreen.main.brightness = o }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            if let b = userBrightness { UIScreen.main.brightness = b }
         }
     }
 
@@ -574,7 +596,11 @@ struct VODPlayerScreen: View {
 
     private var topBar: some View {
         HStack(spacing: 12) {
-            circleButton("chevron.down") { close() }
+            // 1.9.6 横屏左上角：和直播、主流播放器一样先退出全屏回到竖屏（播放不停）；竖屏时才是关闭播放页。
+            // 以前横屏点它会同时“转回竖屏 + 关闭全屏页”，关闭动画和转屏动画叠在一起，页面跳一下、详情页还可能被转成横屏
+            circleButton(land ? "chevron.left" : "chevron.down") {
+                if land { Orientation.set(landscape: false); bump() } else { close() }
+            }
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.item.name).font(.headline).foregroundColor(.white).lineLimit(1)
                 let sub = [session.subtitle, session.lineName].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -849,9 +875,106 @@ struct VODPlayerScreen: View {
         }
     }
 
+    /// 关闭播放页。横屏时（出错页“换源搜索同名”之类）先转回竖屏，等转完再关，两段动画不叠在一起
     private func close() {
-        if land { Orientation.set(landscape: false) }
-        dismiss()
+        if land {
+            Orientation.set(landscape: false)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { dismiss() }
+        } else {
+            dismiss()
+        }
+    }
+
+    // MARK: 手势：左半边亮度、右半边音量（上下滑），左右滑拖进度
+
+    private func swipe(_ size: CGSize) -> some Gesture {
+        DragGesture(minimumDistance: 12)
+            .onChanged { v in
+                if dragKind == nil {
+                    // 离屏幕左右边缘 20pt 以内起手不算（留给系统边缘手势）
+                    let x = v.startLocation.x
+                    guard x > 20, x < size.width - 20 else { return }
+                    let dx = abs(v.translation.width), dy = abs(v.translation.height)
+                    if dy > dx {
+                        if x < size.width / 2 {
+                            dragKind = .brightness
+                            if origBrightness == nil { origBrightness = UIScreen.main.brightness }
+                            dragStartValue = UIScreen.main.brightness
+                        } else {
+                            dragKind = .volume
+                            SystemVolume.attach()
+                            dragStartValue = CGFloat(SystemVolume.value)
+                        }
+                    } else {
+                        guard player.duration > 0, player.errorText == nil else { return }
+                        dragKind = .seek
+                        dragSeekFrom = player.position
+                        scrub = player.position
+                        scrubbing = true
+                        player.scrubbing = true
+                        hideTask?.cancel()
+                    }
+                }
+                switch dragKind {
+                case .brightness:
+                    let b = min(max(dragStartValue - v.translation.height / max(size.height * 0.7, 1), 0), 1)
+                    UIScreen.main.brightness = b
+                    userBrightness = b
+                    hud = ("sun.max.fill", b, nil)
+                case .volume:
+                    let vol = min(max(dragStartValue - v.translation.height / max(size.height * 0.7, 1), 0), 1)
+                    SystemVolume.set(Float(vol))
+                    hud = (vol <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill", vol, nil)
+                case .seek:
+                    // 整屏宽度 = 3 分钟（短片按片长），只改预览，松手才跳一次
+                    let span = min(180, player.duration)
+                    let t = min(max(dragSeekFrom + Double(v.translation.width / max(size.width, 1)) * span, 0), player.duration)
+                    scrub = t
+                    let d = Int((t - dragSeekFrom).rounded())
+                    var text: String = VODPlayer.timeText(t) + " / " + VODPlayer.timeText(player.duration)
+                    if d != 0 {
+                        let sign: String = d > 0 ? "+" : ""
+                        text += "  " + sign + String(d) + L("秒")
+                    }
+                    let icon: String = d < 0 ? "gobackward" : "goforward"
+                    let frac: CGFloat = CGFloat(t / max(player.duration, 1))
+                    hud = (icon, frac, text)
+                case nil: break
+                }
+            }
+            .onEnded { _ in
+                let k = dragKind
+                dragKind = nil
+                if k == .seek {
+                    player.seek(to: scrub)
+                    scrubbing = false
+                    player.scrubbing = false
+                    bump()
+                }
+                if hud != nil { withAnimation(.easeOut(duration: 0.3)) { hud = nil } }
+            }
+    }
+
+    private func hudView(_ icon: String, _ value: CGFloat, _ text: String?) -> some View {
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: icon).font(.title3)
+                ProgressView(value: Double(min(max(value, 0), 1))).tint(.white).frame(width: 120)
+                if text == nil { Text("\(Int((value * 100).rounded()))").font(.footnote.monospacedDigit()).frame(width: 32) }
+            }
+            if let t = text { Text(t).font(.footnote.monospacedDigit().weight(.semibold)) }
+        }
+        .foregroundColor(.white)
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(Capsule().fill(Color.black.opacity(0.35)))
+        .liquidGlass(shape: .capsule, opacity: 0.5)
+        .allowsHitTesting(false)
+    }
+
+    private func restoreBrightness() {
+        if let o = origBrightness, userBrightness != nil { UIScreen.main.brightness = o }
+        origBrightness = nil
+        userBrightness = nil
     }
 }
 
