@@ -290,7 +290,7 @@ struct PlayerBody: View {
                 if let h = hud { hudView(h.icon, h.value) }
                 if let t = toast {
                     Text(t).font(.headline).padding(.horizontal, 18).padding(.vertical, 10)
-                        .liquidGlass(shape: .capsule, opacity: 0.5).allowsHitTesting(false)
+                        .glassBG(.capsule).allowsHitTesting(false)
                         .transition(.scale(scale: 0.9).combined(with: .opacity))
                 }
             }
@@ -351,7 +351,7 @@ struct PlayerBody: View {
         }
         .foregroundColor(.white)
         .padding(.horizontal, 16).padding(.vertical, 10)
-        .liquidGlass(shape: .capsule, opacity: 0.5)
+        .glassBG(.capsule)
         .allowsHitTesting(false)
     }
 
@@ -398,7 +398,7 @@ struct PlayerBody: View {
                 ctl("rectangle.portrait", L("竖屏")) { Orientation.set(landscape: false) }
             }
             .padding(.horizontal, 20).padding(.vertical, 6)
-            .liquidGlass(shape: .capsule, opacity: 0.45)
+            .glassBG(.capsule)
             // 按钮之间的空隙也算控制栏：点到空隙不会穿透到视频把控制栏关掉，只重新计时
             .contentShape(Capsule())
             .onTapGesture { scheduleHide() }
@@ -787,7 +787,7 @@ struct PlayerBody: View {
             VStack(spacing: 6) {
                 Image(systemName: icon).font(.body.weight(.semibold))
                     .frame(width: 46, height: 46)
-                    .liquidGlass(shape: .circle, opacity: 0.5)
+                    .glassBG(.circle)
                 Text(label).font(.caption2).foregroundColor(.white.opacity(0.8)).lineLimit(1).minimumScaleFactor(0.7)
             }
             .frame(maxWidth: .infinity)
@@ -993,7 +993,7 @@ struct EnhancePanel: View {
         }
         .foregroundColor(.white)
         .padding(18)
-        .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
+        .glassBG(.roundedRect(cornerRadius: 26))
     }
 
     private func row(_ title: String, _ sub: String, on: Bool, action: @escaping () -> Void) -> some View {
@@ -1076,7 +1076,7 @@ struct LinesPanel: View {
         }
         .foregroundColor(.white)
         .padding(18)
-        .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
+        .glassBG(.roundedRect(cornerRadius: 26))
     }
 
     private func host(_ u: String) -> String {
@@ -1222,7 +1222,7 @@ struct CastPanel: View {
         }
         .foregroundColor(.white)
         .padding(18)
-        .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
+        .glassBG(.roundedRect(cornerRadius: 26))
         .onAppear { if dlna.devices.isEmpty { dlna.search() } }
     }
 

@@ -9,8 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.0.1"
-    CURRENT_PROJECT_VERSION: "42"
+    MARKETING_VERSION: "2.0.2"
+    CURRENT_PROJECT_VERSION: "43"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
@@ -20,10 +20,6 @@ packages:
   MPVKit:
     url: https://github.com/mpvkit/MPVKit
     exactVersion: 1.1.1
-  # 低版本真液态玻璃（Metal 折射 + CABackdropLayer），iOS 26 用系统原生
-  LiquidGlassKit:
-    url: https://github.com/DnV1eX/LiquidGlassKit
-    exactVersion: 1.0.1
 targets:
   NPTV:
     type: application
@@ -36,8 +32,6 @@ targets:
         embed: true
       - target: NPTVMPV
         embed: true
-      - package: LiquidGlassKit
-        product: LiquidGlassKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.anniev.tvplayer

@@ -264,7 +264,7 @@ struct UpdateLayer: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundColor(.primary)
                         .padding(.horizontal, 18).padding(.vertical, 11)
-                        .liquidGlass(shape: .capsule, opacity: 0.6)
+                        .glassBG(.capsule)
                         .padding(.bottom, 110)
                 }
                 .allowsHitTesting(false)
@@ -507,7 +507,7 @@ struct UpdatePopup: View {
         .padding(22)
         .frame(maxWidth: 360)
         .background(RoundedRectangle(cornerRadius: 26, style: .continuous).fill(Color(UIColor.systemBackground).opacity(0.4)))
-        .liquidGlass(shape: .roundedRect(cornerRadius: 26), opacity: 0.6)
+        .glassBG(.roundedRect(cornerRadius: 26))
         .padding(.horizontal, 26)
     }
 }
@@ -535,7 +535,7 @@ struct ForceUpdateView: View {
                     NotesView(text: manifest.notes, maxHeight: 260)
                         .padding(16)
                         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(UIColor.systemBackground).opacity(0.25)))
-                        .liquidGlass(shape: .roundedRect(cornerRadius: 18), opacity: 0.55)
+                        .glassBG(.roundedRect(cornerRadius: 18))
                 }
                 Spacer(minLength: 20)
                 UpdateDownloadPanel(manifest: manifest) { openURL(manifest.link) }
