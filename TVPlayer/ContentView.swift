@@ -232,7 +232,7 @@ struct HomeView: View {
                                      startPoint: .leading, endPoint: .trailing))
                 .shadow(color: Color(red: 0.95, green: 0.2, blue: 0.35).opacity(0.35), radius: 6, y: 2)
         } else {
-            Color.clear.liquidGlass(shape: .capsule, opacity: 0.45)
+            Color.clear.trueGlass(.capsule)
         }
     }
 
@@ -310,7 +310,7 @@ struct SearchView: View {
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
-                .liquidGlass(shape: .capsule, opacity: 0.5)
+                .trueGlass(.capsule)
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 if store.channels.isEmpty {
                     Spacer()
