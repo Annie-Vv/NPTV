@@ -1,13 +1,13 @@
 {
-  "version": "2.0.2",
-  "build": 43,
-  "minBuild": 43,
+  "version": "2.0.3",
+  "build": 44,
+  "minBuild": 44,
   "force": true,
-  "notes": "• 2.0.2 (43)：移除低版本液态玻璃，恢复流畅省电",
+  "notes": "• 2.0.3 (44)：液态玻璃泡泡启动动画 + 触感反馈",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-47/NPTV-unsigned.ipa",
-  "size": 47861381,
-  "sha256": "aa76b9fc4f2da96e1bad90d51fd486e2b086b922000e1097279e374186333fc5",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-48/NPTV-unsigned.ipa",
+  "size": 47886084,
+  "sha256": "2bf5fd03f49fb31b57ee1f92a81aa036d3c4860149b7a8eacd466e9197f8d930",
   "mirrors": [],
   "date": "2026-12-26"
 }
