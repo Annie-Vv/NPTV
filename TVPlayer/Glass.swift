@@ -1,4 +1,7 @@
 import SwiftUI
+import UIKit
+import Metal
+import LiquidGlassKit
 
 // NPTV glass helpers built on the vendored metneo/LiquidGlass library
 // (TVPlayer/ThirdParty/LiquidGlass, MIT). The library provides
@@ -42,16 +45,21 @@ extension View {
         if #available(iOS 26.0, *) {
             self.glassEffect(.regular.interactive(), in: shape)
         } else {
-            self.liquidGlass(shape: shape, opacity: opacity)
+            self.trueGlass(shape)
         }
 #else
-        self.liquidGlass(shape: shape, opacity: opacity)
+        self.trueGlass(shape)
 #endif
     }
 
     /// Large glass card (settings header, subscription status).
+    @ViewBuilder
     func glassCard(cornerRadius: CGFloat = 24, opacity: CGFloat = 0.55) -> some View {
-        self.liquidGlass(shape: .roundedRect(cornerRadius: cornerRadius), opacity: opacity)
+        if #available(iOS 26.0, *) {
+            self.liquidGlass(shape: .roundedRect(cornerRadius: cornerRadius), opacity: opacity)
+        } else {
+            self.trueGlass(.roundedRect(cornerRadius: cornerRadius))
+        }
     }
 
     /// Dark glass panel laid over video (landscape channel panel, episode panel).
@@ -144,5 +152,43 @@ struct GlassForm: ViewModifier {
         content
             .modifier(ClearList())
             .background(AppBackground())
+    }
+}
+
+
+/// True refractive liquid glass on iOS < 26 (DnV1eX/LiquidGlassKit, Metal
+/// shader + CABackdropLayer background capture). Falls back to the vendored
+/// frosted-glass renderer when Metal is unavailable.
+extension View {
+    @ViewBuilder
+    func trueGlass(_ shape: BackgroundShape) -> some View {
+        if MTLCreateSystemDefaultDevice() != nil {
+            self.background(TrueGlassBackground(shape: shape))
+                .clipShape(shape)
+        } else {
+            self.liquidGlass(shape: shape, opacity: 0.5)
+        }
+    }
+}
+
+private struct TrueGlassBackground: UIViewRepresentable {
+    let shape: BackgroundShape
+
+    func makeUIView(context: Context) -> LiquidGlassEffectView {
+        let v = LiquidGlassEffectView(effect: LiquidGlassEffect(style: .regular, isNative: false))
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        return v
+    }
+
+    func updateUIView(_ v: LiquidGlassEffectView, context: Context) {
+        switch shape {
+        case .circle, .capsule:
+            v.layer.cornerRadius = min(v.bounds.width, v.bounds.height) / 2
+        case .roundedRect(let r):
+            v.layer.cornerRadius = r
+        }
+        v.layer.cornerCurve = .continuous
+        v.clipsToBounds = true
     }
 }
