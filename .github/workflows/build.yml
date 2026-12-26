@@ -70,8 +70,8 @@ jobs:
         run: |
           set -euo pipefail
           TAG="build-${{ github.run_number }}"
-          VERSION=$(grep -m1 'MARKETING_VERSION' project.yml | sed -E 's/.*"?([0-9][0-9A-Za-z.]*)"?.*/\1/')
-          BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION' project.yml | sed -E 's/.*"?([0-9]+)"?.*/\1/')
+          VERSION=$(grep -m1 'MARKETING_VERSION' project.yml | grep -Eo '[0-9]+(\.[0-9]+)+' | head -1)
+          BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION' project.yml | grep -Eo '[0-9]+' | head -1)
           SIZE=$(stat -f%z NPTV-unsigned.ipa)
           SHA=$(shasum -a 256 NPTV-unsigned.ipa | awk '{print $1}')
           NOTES="$INPUT_NOTES"
