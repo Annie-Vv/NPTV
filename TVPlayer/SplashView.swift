@@ -11,27 +11,27 @@ struct SplashView: View {
     var body: some View {
         SplashPlayer()
             .ignoresSafeArea()
-            .background(Color(red: 0.98, green: 0.95, blue: 0.96).ignoresSafeArea())
+            .background(Color(red: 0.03, green: 0.03, blue: 0.09).ignoresSafeArea())
             .opacity(fadeOut ? 0 : 1)
             .onAppear { play() }
     }
 
     private func play() {
-        let soft = UIImpactFeedbackGenerator(style: .soft)
-        let light = UIImpactFeedbackGenerator(style: .light)
+        let soft = UIImpactFeedbackGenerator(style: .medium)
+        let light = UIImpactFeedbackGenerator(style: .heavy)
         let rigid = UIImpactFeedbackGenerator(style: .rigid)
         let notify = UINotificationFeedbackGenerator()
         [soft, light, rigid].forEach { $0.prepare() }
         notify.prepare()
 
         // 泡泡升起：柔震
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { soft.impactOccurred(intensity: 0.7) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { soft.impactOccurred(intensity: 1.0) }
         // 收缩成球露出图标：轻震
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) { light.impactOccurred() }
         // 彩色泡泡喷涌：连续小震点
         for i in 0..<3 {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.75 + Double(i) * 0.15) {
-                rigid.impactOccurred(intensity: 0.55)
+                rigid.impactOccurred(intensity: 1.0)
             }
         }
         // 成功感震动 + 淡出
@@ -46,10 +46,10 @@ struct SplashView: View {
 private struct SplashPlayer: UIViewRepresentable {
     func makeUIView(context: Context) -> PlayerView {
         let v = PlayerView()
-        v.backgroundColor = UIColor(red: 0.98, green: 0.95, blue: 0.96, alpha: 1)
+        v.backgroundColor = UIColor(red: 0.03, green: 0.03, blue: 0.09, alpha: 1)
         if let url = Bundle.main.url(forResource: "splash", withExtension: "mp4") {
             let player = AVPlayer(url: url)
-            player.isMuted = true
+            player.isMuted = false
             v.playerLayer.player = player
             v.playerLayer.videoGravity = .resizeAspectFill
             player.play()
