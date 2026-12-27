@@ -1,13 +1,13 @@
 {
-  "version": "2.0.4",
-  "build": 45,
-  "minBuild": 45,
+  "version": "2.0.5",
+  "build": 46,
+  "minBuild": 46,
   "force": true,
-  "notes": "• 2.0.4 (45)：启动动画一比一还原设计稿",
+  "notes": "• 2.0.5 (46)：启动动画改深色、震感加重、极微音效",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-49/NPTV-unsigned.ipa",
-  "size": 48254639,
-  "sha256": "7c74ea60502129432b5ec9af6581e484a7747f69b0c95ef7742f270596f3c732",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-50/NPTV-unsigned.ipa",
+  "size": 48308258,
+  "sha256": "4d8d979790c837fdd25b09ba673697acb961f8bcc7dc67fa924e932182e4eb90",
   "mirrors": [],
   "date": "2026-12-27"
 }
