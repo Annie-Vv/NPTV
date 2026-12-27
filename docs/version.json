@@ -1,13 +1,13 @@
 {
-  "version": "2.0.5",
-  "build": 46,
-  "minBuild": 46,
+  "version": "2.0.6",
+  "build": 47,
+  "minBuild": 47,
   "force": true,
-  "notes": "• 2.0.5 (46)：启动动画改深色、震感加重、极微音效",
+  "notes": "• 2.0.6 (47)：启动动画放慢到 5 秒",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-50/NPTV-unsigned.ipa",
-  "size": 48308258,
-  "sha256": "4d8d979790c837fdd25b09ba673697acb961f8bcc7dc67fa924e932182e4eb90",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-51/NPTV-unsigned.ipa",
+  "size": 48513908,
+  "sha256": "1b9e4069e732c22867c1bdd6fb31475d88dd7bec4ca996f0ac6c1c70f9702ae2",
   "mirrors": [],
   "date": "2026-12-27"
 }
