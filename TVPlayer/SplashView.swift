@@ -3,7 +3,7 @@ import UIKit
 import AVFoundation
 
 /// 启动动画：直接播放设计预览视频（splash.mp4），与设计稿一比一还原。
-/// 约 2.5 秒，触感与画面卡点同步，播完淡出进首页。
+/// 约 5 秒，触感与画面卡点同步，播完淡出进首页。
 struct SplashView: View {
     @Binding var showing: Bool
     @State private var fadeOut = false
@@ -25,21 +25,21 @@ struct SplashView: View {
         notify.prepare()
 
         // 泡泡升起：柔震
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { soft.impactOccurred(intensity: 1.0) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { soft.impactOccurred(intensity: 1.0) }
         // 收缩成球露出图标：轻震
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) { light.impactOccurred() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.9) { light.impactOccurred() }
         // 彩色泡泡喷涌：连续小震点
         for i in 0..<3 {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.75 + Double(i) * 0.15) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.5 + Double(i) * 0.3) {
                 rigid.impactOccurred(intensity: 1.0)
             }
         }
         // 成功感震动 + 淡出
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.3) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.6) {
             notify.notificationOccurred(.success)
             withAnimation(.easeOut(duration: 0.3)) { fadeOut = true }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.65) { showing = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.3) { showing = false }
     }
 }
 
