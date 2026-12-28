@@ -375,6 +375,11 @@ enum CMSAPI {
             if v < 0x20 || v == 0x7F || (0x200B...0x200F).contains(v) || v == 0xFEFF || v == 0x00AD { continue }
             t.unicodeScalars.append(sc)
         }
+        // 全角标点转半角：复制来的地址常混入 http：//www。xxx。com 这类，
+        // 以前被百分号编码进主机名，URLSession 直接 -1000 错误URL（ahjiuman 就是这样）
+        let fullwidth: [Character: Character] = ["：": ":", "／": "/", "．": ".", "。": ".",
+                                                 "？": "?", "＆": "&", "＝": "=", "＃": "#", "％": "%"]
+        t = String(t.map { fullwidth[$0] ?? $0 })
         t = String(t.filter { !$0.isWhitespace })
         t = t.replacingOccurrences(of: "at/josn", with: "at/json", options: .caseInsensitive)
         if let r = t.range(of: "://") {
@@ -441,6 +446,10 @@ enum CMSAPI {
     static func url(_ base: String, _ params: [(String, String)]) -> URL? {
         let b = normalize(base)
         guard var c = URLComponents(string: b) ?? URLComponents(string: b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b) else { return nil }
+        // 主机名被百分号编码过（旧数据）先解回来，否则 URLSession 报 -1000
+        if let h = c.host, h.contains("%"), let dec = h.removingPercentEncoding { c.host = dec }
+        guard let host = c.host, !host.isEmpty, host.contains(".") || host == "localhost" else { return nil }
+        if c.scheme == nil { c.scheme = "http" }
         let names = Set(params.map { $0.0 })
         var q = (c.queryItems ?? []).filter { !names.contains($0.name) }
         for (k, v) in params where !v.isEmpty { q.append(URLQueryItem(name: k, value: v)) }
