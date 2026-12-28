@@ -1,13 +1,13 @@
 {
-  "version": "2.0.6",
-  "build": 50,
-  "minBuild": 50,
+  "version": "2.0.7",
+  "build": 51,
+  "minBuild": 51,
   "force": true,
-  "notes": "• 2.0.6 (50)：退回 2.0.6 版本代码",
+  "notes": "• 2.0.7 (51)：解析接口全类型支持（JSON/网页嗅探/聚合竞速）",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-54/NPTV-unsigned.ipa",
-  "size": 48513908,
-  "sha256": "6dc556e93107af1e637a7e186684bea500d66903e50ec78126337b875485bcb0",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-55/NPTV-unsigned.ipa",
+  "size": 48521570,
+  "sha256": "9be2be9234c3c7dbc3b057a0b70e532d09e63a7dd434770d94a6c374edb58289",
   "mirrors": [],
   "date": "2026-12-28"
 }
