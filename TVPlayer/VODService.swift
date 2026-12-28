@@ -390,68 +390,64 @@ enum VODService {
             VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
             return .failed(L("此集需要解析，无法直接播放"))
         }
-        if let r = await viaParses(url, parses: enabled, extra: extra) { return .media(r) }
+        if let r = await viaParses(url, parses: enabled, extra: extra, flag: flag) { return .media(r) }
         VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
         return .failed(L("此集需要解析，已尝试的解析接口都没能取到播放地址"))
     }
 
-    /// 解析接口：全部同时请求，谁先给出能用的地址用谁。每个接口 3.5 秒，总共最多等 4 秒；
-    /// 最近失败过（5xx / 网页 / 空 / 超时）的接口 10 分钟内跳过
-    private static func viaParses(_ url: String, parses: [VODParse], extra: [String: String]) async -> VODPlayable? {
-        let sp = VODParseHealth.shared.split(parses)
+    /// 解析接口竞速（照 TVBox/映匣逻辑）：flag 写了本线路的独占，否则全部上；
+    /// type 1 JSON 与 type 0 网页嗅探一起竞速（聚合 type 2·3·4 本身不发请求，就是这个竞速），先出可用地址者胜
+    private static func viaParses(_ url: String, parses: [VODParse], extra: [String: String], flag: String) async -> VODPlayable? {
+        let services = parses.filter { $0.type == 0 || $0.type == 1 }
+        let flagged = services.filter { $0.flags.contains(flag) }
+        let pool = flagged.isEmpty ? services : flagged
+        let sp = VODParseHealth.shared.split(pool)
         if !sp.newlySkipped.isEmpty {
             VODLog.w("地址", "跳过最近失败的解析接口（10 分钟内不再请求）：" + sp.newlySkipped.map { $0.name }.joined(separator: "、"))
         }
-        let usable = sp.usable
+        let usable = Array(sp.usable.prefix(24))
         guard !usable.isEmpty else {
-            VODLog.w("地址", "解析接口最近都失败过，暂时跳过")
+            VODLog.w("地址", "没有可用的解析接口（或最近都失败过）")
             return nil
         }
         let h = VODPreflight.headers(referer: nil, extra: extra)
+        let hasWeb = usable.contains { $0.type == 0 }
+        let total: TimeInterval = hasWeb ? 15 : 8
         let t0 = Date()
         let found: VODPlayable? = await withTaskGroup(of: VODPlayable?.self) { g in
             for p in usable {
                 g.addTask {
                     let full = p.url + url
-                    guard let pu = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full) else {
-                        VODLog.w("地址", "解析接口地址无效：\(VODLog.short(full))")
+                    var r: String?
+                    if p.type == 0 {
+                        r = await VODSniff.sniff(page: full, headers: p.headers.isEmpty ? h : p.headers, click: p.click)
+                    } else if let pu = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full) {
+                        r = try? await VODService.viaParse(pu, timeout: 6, headers: p.headers)
+                    }
+                    guard let r, !Task.isCancelled else {
+                        if !Task.isCancelled { VODParseHealth.shared.markBad(p.url) }
                         return nil
                     }
-                    do {
-                        guard let r = try await VODService.viaParse(pu, timeout: 3.5) else {
-                            if Task.isCancelled { return nil }
-                            VODParseHealth.shared.markBad(p.url)
-                            VODLog.w("地址", "解析接口没返回视频地址：\(VODLog.short(p.url))")
-                            return nil
-                        }
-                        let v = await VODPreflight.check(r, headers: h, timeout: 2)
-                        if Task.isCancelled { return nil }
-                        if v.isBad {
-                            VODLog.w("地址", "解析接口给的地址不可用（\(v.reason)）：\(VODLog.short(p.url))")
-                            return nil
-                        }
-                        VODParseHealth.shared.markGood(p.url)
-                        VODLog.i("地址", "解析接口成功：\(p.name) · \(VODLog.short(r))")
-                        return VODPlayable(url: r, headers: h, verified: v.isOK)
-                    } catch {
-                        if Task.isCancelled { return nil }
-                        VODParseHealth.shared.markBad(p.url)
-                        VODLog.w("地址", "解析接口失败（\(VODService.describe(error))）：\(VODLog.short(p.url))")
+                    let v = await VODPreflight.check(r, headers: h, timeout: 2)
+                    if Task.isCancelled { return nil }
+                    if v.isBad {
+                        VODLog.w("地址", "解析接口给的地址不可用（\(v.reason)）：\(p.name)")
                         return nil
                     }
+                    VODParseHealth.shared.markGood(p.url)
+                    VODLog.i("地址", "解析接口成功：\(p.name) · \(VODLog.short(r))")
+                    return VODPlayable(url: r, headers: h, verified: v.isOK)
                 }
             }
-            // 总时限：4 秒
             g.addTask {
-                try? await Task.sleep(nanoseconds: 4_000_000_000)
+                try? await Task.sleep(nanoseconds: UInt64(total * 1_000_000_000))
                 return nil
             }
             var pending = usable.count + 1
             while let r = await g.next() {
                 pending -= 1
                 if let r = r { g.cancelAll(); return r }
-                // 只剩计时器（所有接口都已经失败）或计时器到了：结束
-                if pending <= 1 || Date().timeIntervalSince(t0) >= 3.95 { g.cancelAll(); return nil }
+                if pending <= 1 { g.cancelAll(); return nil }
             }
             return nil
         }
@@ -598,8 +594,8 @@ enum VODService {
     }
 
     /// 解析接口：返回 JSON（url / data.url / data 字符串）、直接返回 m3u8、或返回带地址的网页
-    private static func viaParse(_ u: URL, timeout: TimeInterval) async throws -> String? {
-        let (d, h) = try await get(u, timeout: timeout)
+    private static func viaParse(_ u: URL, timeout: TimeInterval, headers: [String: String] = [:]) async throws -> String? {
+        let (d, h) = try await get(u, timeout: timeout, headers: headers)
         let ct = (h.allHeaderFields["Content-Type"] as? String) ?? ""
         if MediaURL.isMediaResponse(contentType: ct, head: d) { return (h.url ?? u).absoluteString }
         guard let s = VODText.decode(d)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
