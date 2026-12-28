@@ -192,9 +192,15 @@ enum VODDoH {
     }
 
     static func relayFetch(_ url: URL, timeout: TimeInterval = 8) async throws -> Data {
-        guard let ep = relayEndpoint, var comps = URLComponents(string: ep) else {
-            throw VODError.network("未配置中转端点")
+        guard let ep = relayEndpoint else { throw VODError.network("未配置中转端点") }
+        if ep.hasPrefix("ws://") || ep.hasPrefix("wss://") {
+            return try await echWKFetch(endpoint: ep, url: url, timeout: timeout)
         }
+        // 裸域名（用户 Worker 地址）默认走 ech-wk WebSocket 协议
+        if !ep.contains("?") && !ep.hasSuffix(".php") {
+            return try await echWKFetch(endpoint: "wss://" + ep, url: url, timeout: timeout)
+        }
+        guard var comps = URLComponents(string: ep) else { throw VODError.badURL }
         var q = comps.queryItems ?? []
         q.append(URLQueryItem(name: "url", value: url.absoluteString))
         comps.queryItems = q
@@ -207,6 +213,74 @@ enum VODDoH {
         }
         VODLog.i("网络", "echproxy 中转救回 \(url.host ?? "") · \(d.count) 字节")
         return d
+    }
+
+    /// ech-wk 纯 Swift 客户端（999985/ech-wk 协议）：
+    /// WebSocket 连用户 Cloudflare Worker（系统 TLS 对 Cloudflare 自动协商 ECH，抗 SNI 阻断），
+    /// 文本帧发 CONNECT:host:port|首帧，Worker 回 CONNECTED 后二进制帧双向转发原始 TCP。
+    /// 隧道内发 HTTP/1.1 请求（目标走 80 端口，采集站普遍支持 http；
+    /// https 目标需隧道内再套 TLS，iOS 公开 API 不支持分层，留待自研 TLS 栈）。
+    /// token 走 Sec-WebSocket-Protocol（UserDefaults vodRelayToken，未设不发）。
+    static func echWKFetch(endpoint: String, url: URL, timeout: TimeInterval = 8) async throws -> Data {
+        guard let host = url.host?.lowercased(), let wsURL = URL(string: endpoint) else { throw VODError.badURL }
+        let path = url.path.isEmpty ? "/" : url.path
+        let target = url.query.map { "\(path)?\($0)" } ?? path
+        let httpReq = "GET \(target) HTTP/1.1\r\n"
+            + "Host: \(host)\r\n"
+            + "User-Agent: \(VODService.userAgent)\r\n"
+            + "Accept: */*\r\nAccept-Language: zh-CN,zh-Hans;q=0.9\r\n"
+            + "Accept-Encoding: gzip, identity\r\nConnection: close\r\n\r\n"
+        let token = UserDefaults.standard.string(forKey: "vodRelayToken")?.trimmingCharacters(in: .whitespaces) ?? ""
+        let task: URLSessionWebSocketTask
+        if token.isEmpty {
+            task = session.webSocketTask(with: wsURL)
+        } else {
+            task = session.webSocketTask(with: wsURL, protocols: [token])
+        }
+        task.resume()
+        defer { task.cancel(with: .normalClosure, reason: nil) }
+        // CONNECT 帧：目标 host:80 + HTTP 请求作为首帧
+        try await task.send(.string("CONNECT:\(host):80|\(httpReq)"))
+        let deadline = Date().addingTimeInterval(timeout)
+        var buf = Data()
+        var connected = false
+        while Date() < deadline {
+            let remain = max(0.5, deadline.timeIntervalSinceNow)
+            let msg = try await withTimeout(remain) { try await task.receive() }
+            switch msg {
+            case .string(let s):
+                if s == "CONNECTED" { connected = true }
+                else if s == "CLOSE" { throw VODError.network("ech-wk 隧道关闭") }
+                else if s.hasPrefix("ERROR:") { throw VODError.network("ech-wk \(s)") }
+                else { buf.append(Data(s.utf8)) }
+            case .data(let d):
+                buf.append(d)
+            @unknown default:
+                break
+            }
+            if connected, let parsed = tryParse(buf), parsed.complete {
+                guard (200..<400).contains(parsed.status) else { throw VODError.http(parsed.status) }
+                var body = parsed.body
+                if (parsed.headers["content-encoding"] ?? "").lowercased().contains("gzip"),
+                   let inflated = gunzip(body) { body = inflated }
+                VODLog.i("网络", "ech-wk 隧道救回 \(host) · \(body.count) 字节")
+                return body
+            }
+        }
+        throw VODError.timeout
+    }
+
+    private static func withTimeout<T>(_ seconds: Double, _ op: @escaping () async throws -> T) async throws -> T {
+        try await withThrowingTaskGroup(of: T.self) { g in
+            g.addTask { try await op() }
+            g.addTask {
+                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                throw VODError.timeout
+            }
+            defer { g.cancelAll() }
+            guard let r = try await g.next() else { throw VODError.timeout }
+            return r
+        }
     }
 
     // MARK: 连接池（同主机复用保活，检测与浏览共用）
@@ -400,7 +474,7 @@ enum VODDoH {
         return body
     }
 
-    private struct Parsed {
+    struct Parsed {
         var status: Int
         var headers: [String: String]
         var body: Data
@@ -408,7 +482,7 @@ enum VODDoH {
         var reusable: Bool
     }
 
-    private static func tryParse(_ buf: Data) -> Parsed? {
+    static func tryParse(_ buf: Data) -> Parsed? {
         let sep = Data("\r\n\r\n".utf8)
         guard let r = buf.range(of: sep) else { return nil }
         let headData = buf[..<r.lowerBound]
