@@ -23,6 +23,14 @@ enum VODService {
     private static let timeoutLogLock = NSLock()
     private static var timeoutLoggedHosts = Set<String>()
 
+    /// 一键检测前取消后台影视请求（启动预加载等），检测期间不抢带宽/DNS
+    static func cancelBackground() {
+        session.getAllTasks { tasks in
+            if !tasks.isEmpty { VODLog.i("检测", "取消 \(tasks.count) 个后台请求，检测独占网络") }
+            tasks.forEach { $0.cancel() }
+        }
+    }
+
     static func resetTimeoutLog() {
         timeoutLogLock.lock(); timeoutLoggedHosts.removeAll(); timeoutLogLock.unlock()
     }
@@ -63,6 +71,11 @@ enum VODService {
                 logTimeoutOnce(url, "超时（等满 \(Int(elapsed * 1000)) ms 无响应）· \(VODLog.short(url))")
             } else {
                 VODLog.e("网络", "\(e.localizedDescription)（\(e.code.rawValue)）· \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
+                if e.code.rawValue == -1000 {
+                    // 错误URL 定位：打印原始 scalar 码点，看混进了什么不可见/全角字符
+                    let codes = url.absoluteString.unicodeScalars.prefix(90).map { String(format: "%04X", $0.value) }.joined(separator: " ")
+                    VODLog.e("网络", "错误URL 原始码点：\(codes)")
+                }
             }
             if e.code == .timedOut { throw VODError.timeout }
             if isTLS(e.code) { throw VODError.tls }
@@ -135,50 +148,101 @@ enum VODService {
         }
     }
 
-    /// alt = 备用通道：okhttp UA（很多采集站 WAF 认这个、拦 Safari UA）+ Connection: close + http/https 翻转。
-    /// 外部抽测多台采集服务器本身活着、手机上却整段超时，多半是路由 / WAF / TLS 指纹问题，换通道能救回一部分。
+    /// 通道模式：检测三轮分开走（第一轮只用记忆通道、第二轮备用、第三轮网页），
+    /// 浏览路径一口气走完记忆→备用→网页，检测与浏览行为一致（2.0.9 检测可用点进去超时就是因为不一致）。
+    enum PageMode { case first, alt, web, browse, browseAlt }
+
     private static func page(_ s: VODSource, _ url: URL?, timeout: TimeInterval = 12,
-                             headers: [String: String] = [:], alt: Bool = false) async throws -> VODPage {
-        guard var u = url else { throw VODError.badURL }
-        if alt {
-            if let fu = flippedSchemeURL(u) { u = fu }
-        } else if await VODHostMemo.shared.prefersHTTP(u.host), let hu = httpURL(u) {
-            // 这次运行里已经确认 https 不行、http 可以的主机：直接用 http
-            u = hu
+                             headers: [String: String] = [:], mode: PageMode = .browse) async throws -> VODPage {
+        guard let base = url else { throw VODError.badURL }
+        // 起始通道：alt/web 轮直接翻转；其余先用持久化记忆（重启后 http 主机直通，不再先超时）
+        var start = base
+        var startUA: String? = nil
+        var startKind = "safari"
+        switch mode {
+        case .alt, .web:
+            if let fu = flippedSchemeURL(base) { start = fu }
+            startUA = altUserAgent; startKind = "okhttp"
+        case .first, .browse, .browseAlt:
+            if let ch = await VODHostMemo.shared.channel(base.host) {
+                if ch.scheme == "http", let hu = httpURL(base) { start = hu }
+                else if ch.scheme == "https", base.scheme?.lowercased() == "http", let fu = flippedSchemeURL(base) { start = fu }
+                if ch.ua == "okhttp" { startUA = altUserAgent; startKind = "okhttp" }
+            }
         }
-        var d = Data()
+        if mode == .web {
+            // 第三轮：网页通道加载翻转后的地址（双超时多半 https 不通，http 在浏览器里再验一次）
+            let pg = try await webPage(s, start, timeout: timeout)
+            await VODHostMemo.shared.mark(base.host, scheme: start.scheme?.lowercased() ?? "https", ua: "web")
+            postSchemeFix(s, scheme: start.scheme?.lowercased() ?? "https")
+            return pg
+        }
         do {
-            d = try await get(u, timeout: timeout, headers: headers).0
-        } catch VODError.tls {
-            // 备用通道已经翻过 scheme，TLS 还失败就别再翻回去
-            if alt { throw VODError.tls }
-            // 证书 / TLS 失败（-1200 等）：同一地址改用 http 再试一次
-            guard let hu = httpURL(u) else { throw VODError.tls }
-            VODLog.w("接口", "\(s.name)：HTTPS 连接失败（TLS），改用 http 重试")
-            do {
-                // http 重试用更短超时，避免一个坏源吃掉双倍等待
-                d = try await get(hu, timeout: min(timeout, 6), headers: headers).0
-            } catch {
-                VODLog.e("接口", "\(s.name)：http 也连不上（\(describe(error))）")
-                throw VODError.tls
+            let pg = try await fetchPage(s, start, timeout: timeout, headers: headers, ua: startUA)
+            if startKind == "okhttp" || start.scheme?.lowercased() != base.scheme?.lowercased() {
+                await VODHostMemo.shared.mark(base.host, scheme: start.scheme?.lowercased() ?? "https", ua: startKind)
             }
-            await VODHostMemo.shared.markHTTP(u.host)
-            if s.api.lowercased().hasPrefix("https://") {
-                let fixed = "http://" + String(s.api.dropFirst("https://".count))
-                VODLog.i("接口", "\(s.name)：http 可用，已把接口地址改成 http")
-                postFix(s, api: fixed)
-            }
+            if mode == .alt { postSchemeFix(s, scheme: start.scheme?.lowercased() ?? "http") }
+            return pg
+        } catch {
+            let msg = describe(error)
+            guard mode == .browse || mode == .browseAlt, altEligible(msg) else { throw error }
+            // 备用通道：翻转 scheme + okhttp UA（与检测第二轮完全一致）
+            if let fu = flippedSchemeURL(start) {
+                VODLog.w("接口", "\(s.name)：\(msg)，备用通道重试（\(fu.scheme ?? "") + okhttp）")
+                do {
+                    let pg = try await fetchPage(s, fu, timeout: min(timeout, 8), headers: headers, ua: altUserAgent)
+                    await VODHostMemo.shared.mark(base.host, scheme: fu.scheme?.lowercased() ?? "http", ua: "okhttp")
+                    postSchemeFix(s, scheme: fu.scheme?.lowercased() ?? "http")
+                    VODLog.i("接口", "\(s.name)：备用通道救回，已记住该主机通道")
+                    return pg
+                } catch {
+                    if mode == .browseAlt { throw error }
+                    VODLog.w("接口", "\(s.name)：备用通道也失败（\(describe(error))），试网页通道")
+                }
+            } else if mode == .browseAlt { throw error }
+            // 网页通道：WKWebView 加载原地址过 JS 挑战
+            let pg = try await webPage(s, base, timeout: max(timeout, 10))
+            await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "web")
+            VODLog.i("接口", "\(s.name)：网页通道救回")
+            return pg
         }
-        // 有的接口先返回 JS / meta 跳转页（Redirecting…）：跟随一次到真正的接口地址
+    }
+
+    /// 救回后把源地址 scheme 同步改掉（同站变体由 VODStore 一并改），以后直通
+    private static func postSchemeFix(_ s: VODSource, scheme: String) {
+        let low = s.api.lowercased()
+        if scheme == "http", low.hasPrefix("https://") {
+            postFix(s, api: "http://" + String(s.api.dropFirst("https://".count)))
+        } else if scheme == "https", low.hasPrefix("http://") {
+            postFix(s, api: "https://" + String(s.api.dropFirst("http://".count)))
+        }
+    }
+
+    /// 网页通道取数并解析
+    private static func webPage(_ s: VODSource, _ u: URL, timeout: TimeInterval) async throws -> VODPage {
+        guard let d = await VODWebFetch.fetch(u, timeout: timeout), !d.isEmpty else { throw VODError.timeout }
+        var pg = try CMSParser.parse(d, sourceID: s.id)
+        if s.isT4 { pg = t4Fix(pg) }
+        VODLog.i("接口", "\(s.name)：网页通道 \(pg.items.count) 部 · 分类 \(pg.categories.count) 个 · 共 \(pg.total)")
+        return pg
+    }
+
+    /// 单次取数+解析（跳转跟随一次）
+    private static func fetchPage(_ s: VODSource, _ u: URL, timeout: TimeInterval,
+                                  headers: [String: String], ua: String?) async throws -> VODPage {
+        var h = headers
+        if ua != nil { h["Connection"] = "close" }
+        var d = try await get(u, timeout: timeout, headers: h, ua: ua).0
         if let target = htmlRedirect(d, base: u), target.absoluteString != u.absoluteString {
             VODLog.i("接口", "\(s.name)：接口返回跳转页，跟随到 \(VODLog.short(target))")
-            if let d2 = try? await get(target, timeout: min(timeout, 6), headers: headers).0 { d = d2 }
+            if let d2 = try? await get(target, timeout: min(timeout, 6), headers: h, ua: ua).0 { d = d2 }
         }
         do {
-            var p = try CMSParser.parse(d, sourceID: s.id)
-            if s.isT4 { p = t4Fix(p) }
-            VODLog.i("接口", "\(s.name)：\(p.items.count) 部 · 分类 \(p.categories.count) 个 · 第 \(p.page)/\(p.pageCount) 页 · 共 \(p.total)")
-            return p
+            var pg = try CMSParser.parse(d, sourceID: s.id)
+            if s.isT4 { pg = t4Fix(pg) }
+            VODLog.i("接口", "\(s.name)：\(pg.items.count) 部 · 分类 \(pg.categories.count) 个 · 第 \(pg.page)/\(pg.pageCount) 页 · 共 \(pg.total)")
+            return pg
         } catch VODError.noSearch {
             VODLog.w("接口", "\(s.name)：接口回复不支持搜索")
             throw VODError.noSearch
@@ -261,9 +325,10 @@ enum VODService {
         return (it, c.age)
     }
 
-    static func search(_ s: VODSource, keyword: String, page pg: Int = 1, timeout: TimeInterval = 8) async throws -> VODPage {
+    static func search(_ s: VODSource, keyword: String, page pg: Int = 1, timeout: TimeInterval = 8,
+                       mode: PageMode = .browse) async throws -> VODPage {
         do {
-            return try await page(s, CMSAPI.searchURL(s, keyword: keyword, page: pg), timeout: timeout)
+            return try await page(s, CMSAPI.searchURL(s, keyword: keyword, page: pg), timeout: timeout, mode: mode)
         } catch VODError.noSearch {
             if !s.searchUnsupported {
                 VODLog.w("搜索", "\(s.name)：接口不支持搜索，已自动设为不参与全局搜索")
@@ -294,6 +359,8 @@ enum VODService {
         var noSearch = false
         /// 第一轮失败、备用通道（okhttp UA + scheme 翻转）救回来的
         var rescued = false
+        /// 第三轮网页通道（WKWebView）救回来的
+        var webRescued = false
     }
 
     /// 备用通道 UA：TVBox / 安卓采集客户端就是这个，很多采集站 WAF 放行它、拦 Safari UA
@@ -309,29 +376,28 @@ enum VODService {
     /// 单次探测：一个请求判可用（JSON ac=list / XML ac=videolist / type4 首页）。
     /// 只有返回了但完全没数据时才用 ac=detail 兜底一次；超时 / 网页 / TLS / HTTP 错误不兜底
     /// （以前每源还要再做 ac=detail 搜索检测，70–146 KB，一键检测大半时间耗在这上面）。
-    private static func probeOnce(_ s: VODSource, timeout: TimeInterval, alt: Bool) async throws -> VODPage {
-        let headers = alt ? ["User-Agent": altUserAgent, "Connection": "close"] : [:]
+    private static func probeOnce(_ s: VODSource, timeout: TimeInterval, mode: PageMode) async throws -> VODPage {
         var p = try await withTimeout(timeout + 0.5) {
-            try await page(s, CMSAPI.probeURL(s), timeout: timeout, headers: headers, alt: alt)
+            try await page(s, CMSAPI.probeURL(s), timeout: timeout, mode: mode)
         }
         if p.categories.isEmpty && p.items.isEmpty && p.total <= 0, !s.isT4, !CMSAPI.isXML(s) {
             p = try await withTimeout(timeout + 0.5) {
-                try await page(s, CMSAPI.listURL(s, type: nil, page: 1), timeout: timeout, headers: headers, alt: alt)
+                try await page(s, CMSAPI.listURL(s, type: nil, page: 1), timeout: timeout, mode: mode)
             }
         }
         if p.categories.isEmpty && p.items.isEmpty && p.total <= 0 { throw VODError.empty }
         return p
     }
 
-    /// 第一轮检测（不含备用通道）：一键检测第一轮并发 12 个用这个，失败的再统一进备用通道
-    static func pingFirst(_ s: VODSource, timeout: TimeInterval = 6) async -> Ping {
+    /// 第一轮检测：并发 6、每源 8 秒（2.0.9 并发 12 把手机 DNS/网络打爆，第一轮可用率反而暴跌）
+    static func pingFirst(_ s: VODSource, timeout: TimeInterval = 8) async -> Ping {
         let t0 = Date()
         if CMSAPI.isConfigSource(s) {
             VODLog.w("检测", "\(s.name)：这是 TVBox 配置地址，不是影视源接口，不发请求（可多选删除后重新导入配置）· \(VODLog.short(s.api))")
             return Ping(ok: false, ms: 0, total: 0, message: "config")
         }
         do {
-            let p = try await probeOnce(s, timeout: timeout, alt: false)
+            let p = try await probeOnce(s, timeout: timeout, mode: .first)
             return Ping(ok: true, ms: VODLog.ms(t0), total: max(p.total, p.items.count), message: "",
                         noSearch: s.searchUnsupported)
         } catch {
@@ -339,16 +405,12 @@ enum VODService {
         }
     }
 
-    /// 备用通道重试一次（okhttp UA + Connection: close + http/https 翻转），一键检测第二轮并发 6 个用这个
-    static func pingAlt(_ s: VODSource, timeout: TimeInterval = 6, first: Ping) async -> Ping {
+    /// 第二轮备用通道（okhttp UA + scheme 翻转），救回即持久化通道记忆 + 同步改源 scheme
+    static func pingAlt(_ s: VODSource, timeout: TimeInterval = 8, first: Ping) async -> Ping {
         let t0 = Date()
         do {
-            let p = try await probeOnce(s, timeout: timeout, alt: true)
-            VODLog.i("检测", "\(s.name)：备用通道救回（第一轮 \(first.message)，备用 \(VODLog.ms(t0)) ms）")
-            // 第一轮是 TLS 失败、备用 http 通了：证书确实坏了，把接口地址改成 http 以后直接能用
-            if first.message == "tls", s.api.lowercased().hasPrefix("https://") {
-                postFix(s, api: "http://" + String(s.api.dropFirst("https://".count)))
-            }
+            let p = try await probeOnce(s, timeout: timeout, mode: .alt)
+            VODLog.i("检测", "\(s.name)：备用通道救回（第一轮 \(first.message)，备用 \(VODLog.ms(t0)) ms），已记住通道")
             return Ping(ok: true, ms: first.ms + VODLog.ms(t0), total: max(p.total, p.items.count), message: "",
                         noSearch: s.searchUnsupported, rescued: true)
         } catch {
@@ -358,22 +420,54 @@ enum VODService {
         }
     }
 
-    /// 测试单个影视源（手动测速）：第一轮 6 秒，超时 / 网页 / 403·409 / TLS 自动走备用通道再试一次。
-    /// checkSearch 只给单源手动测速用；一键检测不做搜索检测（搜索支持靠实际搜索时标记）。
-    static func ping(_ s: VODSource, timeout: TimeInterval = 6, checkSearch: Bool = false) async -> Ping {
+    /// 第三轮网页通道（WKWebView 过 JS 挑战 / WebKit 网络栈），并发 2、10 秒
+    static func pingWeb(_ s: VODSource, timeout: TimeInterval = 10, prev: Ping) async -> Ping {
+        let t0 = Date()
+        do {
+            let p = try await probeOnce(s, timeout: timeout, mode: .web)
+            VODLog.i("检测", "\(s.name)：网页通道救回（前两轮 \(prev.message)，网页 \(VODLog.ms(t0)) ms）")
+            return Ping(ok: true, ms: prev.ms + VODLog.ms(t0), total: max(p.total, p.items.count), message: "",
+                        noSearch: s.searchUnsupported, rescued: true, webRescued: true)
+        } catch {
+            let m = describe(error)
+            VODLog.w("检测", "\(s.name)：网页通道也失败（\(m)）")
+            return Ping(ok: false, ms: prev.ms + VODLog.ms(t0), total: 0, message: m)
+        }
+    }
+
+    /// DoH 诊断：双/三超时主机查 dns.google A 记录，区分 DNS 问题还是路由/IP 不通（只诊断不 pin IP）
+    static func dohDiagnose(_ s: VODSource) async {
+        guard let host = URL(string: CMSAPI.normalize(s.api))?.host?.lowercased() else { return }
+        var comps = URLComponents(string: "https://dns.google/resolve")!
+        comps.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
+        guard let u = comps.url else { return }
+        do {
+            let d = try await get(u, timeout: 5, headers: ["Accept": "application/dns-json"]).0
+            let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any]
+            let answers = (obj?["Answer"] as? [[String: Any]]) ?? []
+            let ips = answers.compactMap { $0["data"] as? String }.filter { $0.contains(".") && !$0.contains(" ") }
+            if ips.isEmpty {
+                VODLog.w("诊断", "\(s.name) \(host)：DoH 解析不到 A 记录 → DNS/域名问题")
+            } else {
+                VODLog.w("诊断", "\(s.name) \(host)：DoH 解析到 \(ips.count) 个 IP（首个 \(ips[0])）但连不上 → 路由/IP 层不通（运营商或网络拦截）")
+            }
+        } catch {
+            VODLog.w("诊断", "\(s.name) \(host)：DoH 查询失败（\(describe(error))），无法区分 DNS 与路由")
+        }
+    }
+
+    /// 测试单个影视源（手动测速）：第一轮→备用→网页，与一键检测一致
+    static func ping(_ s: VODSource, timeout: TimeInterval = 8, checkSearch: Bool = false) async -> Ping {
         let t0 = Date()
         var r = await pingFirst(s, timeout: timeout)
-        if !r.ok, altEligible(r.message) {
-            r = await pingAlt(s, timeout: timeout, first: r)
-        }
+        if !r.ok, altEligible(r.message) { r = await pingAlt(s, timeout: timeout, first: r) }
+        if !r.ok, altEligible(r.message) { r = await pingWeb(s, prev: r) }
         if r.ok, checkSearch, !s.searchUnsupported, s.searchable {
             do {
-                _ = try await withTimeout(6) { try await search(s, keyword: "爱", timeout: 5) }
+                _ = try await withTimeout(6) { try await search(s, keyword: "爱", timeout: 5, mode: .browseAlt) }
             } catch VODError.noSearch {
                 r.noSearch = true
-            } catch {
-                // 搜索慢 / 出错不算源失效，也不刷警告
-            }
+            } catch {}
             r.ms = VODLog.ms(t0)
         }
         return r
@@ -415,7 +509,7 @@ enum VODService {
                         g.addTask {
                             let t0 = Date()
                             do {
-                                let p = try await withTimeout(timeout + 0.5) { try await search(s, keyword: keyword, timeout: timeout) }
+                                let p = try await withTimeout(timeout + 0.5) { try await search(s, keyword: keyword, timeout: timeout, mode: .browseAlt) }
                                 return SearchHit(source: s, items: p.items, error: nil, ms: Int(Date().timeIntervalSince(t0) * 1000))
                             } catch VODError.noSearch {
                                 return SearchHit(source: s, items: [], error: nil, ms: Int(Date().timeIntervalSince(t0) * 1000), unsupported: true)
