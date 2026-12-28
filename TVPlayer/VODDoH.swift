@@ -1,0 +1,399 @@
+import Foundation
+import Network
+import Security
+#if canImport(Compression)
+import Compression
+#endif
+
+/// 高级绕污染通道：直连网络对采集站域名存在 DNS 污染 / SNI / IP 层干扰时，
+/// 用国内 DoH（阿里 / 腾讯 / 360）竞速解析真实 IP，再直连 IP 建连：
+/// https 保持 SNI = 原主机名、证书按主机名校验（不关校验、不做 SNI 伪装），
+/// http 带 Host 头。多 IP 错峰竞速（Happy Eyeballs 式），连接池复用保活。
+/// 用户实测：开 VPN 特别快都能测出、不开大面积超时，根因在直连解析/路由层，
+/// 这条通道就是绕开被污染的那段。
+enum VODDoH {
+    // MARK: 解析缓存（TTL 10 分钟，过期后台刷新先用旧值）
+    private static let lock = NSLock()
+    private static var cache: [String: (ips: [String], at: Date)] = [:]
+    private static var refreshing = Set<String>()
+    private static let ttl: TimeInterval = 600
+
+    private static let providers: [(String, String)] = [
+        ("阿里", "https://dns.alidns.com/resolve"),
+        ("腾讯", "https://doh.pub/dns-query"),
+        ("360", "https://doh.360.cn/resolve"),
+    ]
+
+    private static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 3
+        c.timeoutIntervalForResource = 4
+        c.waitsForConnectivity = false
+        return URLSession(configuration: c)
+    }()
+
+    /// 三家 DoH 并行竞速合并 IP 池（去重保序），单家 2.5 秒超时。
+    static func resolve(_ host: String, force: Bool = false) async -> [String] {
+        let h = host.lowercased()
+        if isIPv4(h) { return [h] }
+        lock.lock()
+        let hit = cache[h]
+        lock.unlock()
+        if let hit, !force {
+            if Date().timeIntervalSince(hit.at) < ttl { return hit.ips }
+            // 过期：先用旧池，后台刷新
+            lock.lock()
+            let need = refreshing.insert(h).inserted
+            lock.unlock()
+            if need {
+                Task {
+                    _ = await resolveFresh(h)
+                    lock.lock(); refreshing.remove(h); lock.unlock()
+                }
+            }
+            return hit.ips
+        }
+        return await resolveFresh(h)
+    }
+
+    private static func resolveFresh(_ h: String) async -> [String] {
+        var pool: [String] = []
+        await withTaskGroup(of: [String].self) { g in
+            for (_, base) in providers {
+                g.addTask { await query(base: base, host: h) }
+            }
+            for await ips in g {
+                for ip in ips where !pool.contains(ip) { pool.append(ip) }
+            }
+        }
+        if !pool.isEmpty {
+            lock.lock(); cache[h] = (pool, Date()); lock.unlock()
+        }
+        return pool
+    }
+
+    private static func query(base: String, host: String) async -> [String] {
+        guard var comps = URLComponents(string: base) else { return [] }
+        comps.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
+        guard let u = comps.url else { return [] }
+        var req = URLRequest(url: u, timeoutInterval: 2.5)
+        req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+        guard let (d, r) = try? await session.data(for: req),
+              (r as? HTTPURLResponse)?.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let answers = obj["Answer"] as? [[String: Any]] else { return [] }
+        return answers.compactMap { a -> String? in
+            guard (a["type"] as? Int) == 1, let ip = a["data"] as? String, isIPv4(ip) else { return nil }
+            return ip
+        }
+    }
+
+    static func isIPv4(_ s: String) -> Bool {
+        let parts = s.split(separator: ".")
+        return parts.count == 4 && parts.allSatisfy { Int($0) != nil && (0...255).contains(Int($0)!) }
+    }
+
+    /// 检测开始前并行预解析全部主机（并发 12），IP 池进缓存，检测时直达。
+    static func prewarm(_ hosts: [String]) async -> (ok: Int, total: Int, ms: Int) {
+        let uniq = Array(Set(hosts.map { $0.lowercased() }.filter { !$0.isEmpty && !isIPv4($0) }))
+        let t0 = Date()
+        var ok = 0
+        await withTaskGroup(of: Bool.self) { g in
+            var it = uniq.makeIterator()
+            func add(_ h: String) { g.addTask { !(await resolve(h)).isEmpty } }
+            for _ in 0..<12 { if let h = it.next() { add(h) } }
+            for await r in g {
+                if r { ok += 1 }
+                if let h = it.next() { add(h) }
+            }
+        }
+        return (ok, uniq.count, Int(Date().timeIntervalSince(t0) * 1000))
+    }
+
+    // MARK: 连接池（同主机复用保活，检测与浏览共用）
+    private static var pool: [String: [NWConnection]] = [:]
+
+    private static func checkout(_ key: String) -> NWConnection? {
+        lock.lock(); defer { lock.unlock() }
+        guard var list = pool[key], !list.isEmpty else { return nil }
+        let c = list.removeLast()
+        pool[key] = list
+        return c
+    }
+    private static func checkin(_ key: String, _ c: NWConnection) {
+        lock.lock()
+        var list = pool[key] ?? []
+        if list.count < 2 { list.append(c); pool[key] = list } else { c.cancel() }
+        lock.unlock()
+    }
+    static func invalidate(host: String) {
+        lock.lock()
+        let keys = pool.keys.filter { $0.hasPrefix(host.lowercased() + "|") }
+        for k in keys { pool[k]?.forEach { $0.cancel() }; pool[k] = nil }
+        cache[host.lowercased()] = nil
+        lock.unlock()
+    }
+
+    /// DoH-IP 取数：解析 IP 池 → 前 4 个 IP 错峰 250ms 竞速建连发请求，先成功者胜。
+    static func fetch(_ url: URL, timeout: TimeInterval = 5, ua: String? = nil) async throws -> Data {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { throw VODError.badURL }
+        let ips = await resolve(host)
+        guard !ips.isEmpty else { throw VODError.network("DoH 解析不到 \(host)") }
+        let candidates = Array(ips.prefix(4))
+        return try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
+            for (i, ip) in candidates.enumerated() {
+                g.addTask {
+                    do {
+                        if i > 0 { try await Task.sleep(nanoseconds: UInt64(i) * 250_000_000) }
+                        return .success(try await attempt(url: url, host: host, ip: ip, timeout: timeout, ua: ua))
+                    } catch {
+                        return .failure(error)
+                    }
+                }
+            }
+            var lastError: Error = VODError.timeout
+            for await r in g {
+                switch r {
+                case .success(let d):
+                    g.cancelAll()
+                    return d
+                case .failure(let e):
+                    lastError = e
+                }
+            }
+            throw lastError
+        }
+    }
+
+    private static func attempt(url: URL, host: String, ip: String, timeout: TimeInterval, ua: String?) async throws -> Data {
+        let scheme = url.scheme?.lowercased() ?? "https"
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let key = "\(host)|\(scheme)|\(ip)|\(port)"
+        // 先试池中保活连接，失败再新建
+        if let pooled = checkout(key), pooled.state == .ready {
+            do {
+                return try await exchange(conn: pooled, url: url, host: host, port: port, timeout: timeout, ua: ua, poolKey: key)
+            } catch {
+                pooled.cancel()
+            }
+        }
+        let conn = makeConnection(host: host, ip: ip, port: port, scheme: scheme)
+        return try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: ua, poolKey: key)
+    }
+
+    private static func makeConnection(host: String, ip: String, port: Int, scheme: String) -> NWConnection {
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = 4
+        tcp.enableKeepalive = true
+        let params: NWParameters
+        if scheme == "https" {
+            let tls = NWProtocolTLS.Options()
+            // SNI 与证书校验都按原主机名：直连 IP 只是绕开污染 DNS，不伪装、不关校验
+            sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+            params = NWParameters(tls: tls, tcp: tcp)
+        } else {
+            params = NWParameters(tls: nil, tcp: tcp)
+        }
+        params.allowLocalEndpointReuse = true
+        return NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
+    }
+
+    /// 在一条连接上发 GET 并读完整响应；可复用则回池。
+    private static func exchange(conn: NWConnection, url: URL, host: String, port: Int,
+                                 timeout: TimeInterval, ua: String?, poolKey: String) async throws -> Data {
+        let path = url.path.isEmpty ? "/" : url.path
+        let target = url.query.map { "\(path)?\($0)" } ?? path
+        let hostHeader = (port == 80 || port == 443) ? host : "\(host):\(port)"
+        let req = "GET \(target) HTTP/1.1\r\n"
+            + "Host: \(hostHeader)\r\n"
+            + "User-Agent: \(ua ?? VODService.userAgent)\r\n"
+            + "Accept: */*\r\n"
+            + "Accept-Language: zh-CN,zh-Hans;q=0.9\r\n"
+            + "Accept-Encoding: gzip, identity\r\n"
+            + "Connection: keep-alive\r\n\r\n"
+        let raw: Data = try await withCheckedThrowingContinuation { cont in
+            let box = ResumeBox(cont)
+            let queue = DispatchQueue(label: "nptv.doh")
+            let timer = DispatchWorkItem {
+                conn.cancel()
+                box.resume(throwing: VODError.timeout)
+            }
+            queue.asyncAfter(deadline: .now() + timeout, execute: timer)
+            var buf = Data()
+            var sent = false
+            let sentLock = NSLock()
+            func sendOnce() {
+                sentLock.lock()
+                if sent { sentLock.unlock(); return }
+                sent = true
+                sentLock.unlock()
+                conn.send(content: Data(req.utf8), completion: .contentProcessed { err in
+                    if err != nil {
+                        timer.cancel()
+                        box.resume(throwing: VODError.network("DoH-IP 发送失败"))
+                    } else {
+                        receive()
+                    }
+                })
+            }
+            func receive() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                    if let data, !data.isEmpty { buf.append(data) }
+                    if let parsed = tryParse(buf), parsed.complete {
+                        timer.cancel()
+                        box.resume(returning: buf)
+                        return
+                    }
+                    if isComplete || error != nil {
+                        timer.cancel()
+                        if buf.isEmpty {
+                            box.resume(throwing: error != nil ? VODError.network("DoH-IP 连接失败") : VODError.timeout)
+                        } else {
+                            box.resume(returning: buf)
+                        }
+                        return
+                    }
+                    receive()
+                }
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    sendOnce()
+                case .failed, .cancelled:
+                    timer.cancel()
+                    box.resume(throwing: VODError.network("DoH-IP 连接失败"))
+                default:
+                    break
+                }
+            }
+            conn.start(queue: queue)
+            // 池中已 ready 的连接 stateUpdateHandler 不会再触发 ready，主动发一次
+            if conn.state == .ready { sendOnce() }
+        }
+        conn.stateUpdateHandler = nil
+        guard let parsed = tryParse(raw) else { conn.cancel(); throw VODError.unreadable }
+        // 重定向：同主机跟随一次，跨主机拒绝乱跟随（百度那类）
+        if [301, 302, 303, 307, 308].contains(parsed.status), let loc = parsed.headers["location"] {
+            conn.cancel()
+            guard let next = URL(string: loc, relativeTo: url)?.absoluteURL,
+                  next.host?.lowercased() == host else { throw VODError.html }
+            return try await fetch(next, timeout: timeout, ua: ua)
+        }
+        guard (200..<400).contains(parsed.status) else {
+            conn.cancel()
+            throw VODError.http(parsed.status)
+        }
+        var body = parsed.body
+        if (parsed.headers["content-encoding"] ?? "").lowercased().contains("gzip") {
+            guard let inflated = gunzip(body) else { conn.cancel(); throw VODError.unreadable }
+            body = inflated
+        }
+        if parsed.reusable { checkin(poolKey, conn) } else { conn.cancel() }
+        return body
+    }
+
+    private struct Parsed {
+        var status: Int
+        var headers: [String: String]
+        var body: Data
+        var complete: Bool
+        var reusable: Bool
+    }
+
+    private static func tryParse(_ buf: Data) -> Parsed? {
+        let sep = Data("\r\n\r\n".utf8)
+        guard let r = buf.range(of: sep) else { return nil }
+        let headData = buf[..<r.lowerBound]
+        guard let head = String(data: headData, encoding: .utf8) else { return nil }
+        let lines = head.components(separatedBy: "\r\n")
+        guard let first = lines.first else { return nil }
+        let parts = first.split(separator: " ")
+        guard parts.count >= 2, let status = Int(parts[1]) else { return nil }
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            guard let i = line.firstIndex(of: ":") else { continue }
+            let k = line[..<i].trimmingCharacters(in: .whitespaces).lowercased()
+            let v = line[line.index(after: i)...].trimmingCharacters(in: .whitespaces)
+            headers[k] = v
+        }
+        var body = Data(buf[r.upperBound...])
+        var complete = false
+        var reusable = !(headers["connection"] ?? "").lowercased().contains("close")
+        if (headers["transfer-encoding"] ?? "").lowercased().contains("chunked") {
+            if let decoded = decodeChunked(body) {
+                body = decoded
+                complete = true
+            }
+        } else if let len = headers["content-length"].flatMap(Int.init) {
+            if body.count >= len {
+                body = Data(body.prefix(len))
+                complete = true
+            }
+        } else {
+            reusable = false   // 无长度只能读到关闭，不可复用
+        }
+        return Parsed(status: status, headers: headers, body: body, complete: complete, reusable: reusable && complete)
+    }
+
+    private static func decodeChunked(_ data: Data) -> Data? {
+        var out = Data()
+        var idx = data.startIndex
+        while true {
+            guard let lineEnd = data.range(of: Data("\r\n".utf8), in: idx..<data.endIndex) else { return nil }
+            let sizeText = String(data: data[idx..<lineEnd.lowerBound], encoding: .utf8) ?? ""
+            let size = Int(sizeText.split(separator: ";").first ?? "", radix: 16) ?? -1
+            if size < 0 { return nil }
+            let start = lineEnd.upperBound
+            if size == 0 { return out }
+            guard data.distance(from: start, to: data.endIndex) >= size + 2 else { return nil }
+            out.append(data[start..<data.index(start, offsetBy: size)])
+            idx = data.index(start, offsetBy: size + 2)
+        }
+    }
+
+    /// gzip 解压：剥 gzip 头尾后用 Compression 的 raw deflate。
+    private static func gunzip(_ data: Data) -> Data? {
+        #if canImport(Compression)
+        let b = [UInt8](data)
+        guard b.count > 18, b[0] == 0x1f, b[1] == 0x8b, b[2] == 8 else { return nil }
+        let flg = b[3]
+        var i = 10
+        if flg & 0x04 != 0 {   // FEXTRA
+            guard i + 2 <= b.count else { return nil }
+            i += 2 + Int(b[i]) + Int(b[i + 1]) * 256
+        }
+        if flg & 0x08 != 0 { while i < b.count && b[i] != 0 { i += 1 }; i += 1 }   // FNAME
+        if flg & 0x10 != 0 { while i < b.count && b[i] != 0 { i += 1 }; i += 1 }   // FCOMMENT
+        if flg & 0x02 != 0 { i += 2 }   // FHCRC
+        guard i < b.count - 8 else { return nil }
+        let payload = Data(b[i..<(b.count - 8)])
+        let isize = Int(b[b.count - 4]) | Int(b[b.count - 3]) << 8 | Int(b[b.count - 2]) << 16 | Int(b[b.count - 1]) << 24
+        let cap = max(isize, payload.count * 4, 65536)
+        var dst = [UInt8](repeating: 0, count: cap)
+        let n = payload.withUnsafeBytes { src -> Int in
+            guard let base = src.baseAddress else { return 0 }
+            return compression_decode_buffer(&dst, cap, base.assumingMemoryBound(to: UInt8.self), payload.count, nil, COMPRESSION_ZLIB)
+        }
+        guard n > 0 else { return nil }
+        return Data(dst.prefix(n))
+        #else
+        return nil
+        #endif
+    }
+
+    /// continuation 只 resume 一次（超时/失败/成功竞速防崩）
+    private final class ResumeBox {
+        private let lock = NSLock()
+        private var cont: CheckedContinuation<Data, Error>?
+        init(_ c: CheckedContinuation<Data, Error>) { cont = c }
+        func resume(returning d: Data) {
+            lock.lock(); let c = cont; cont = nil; lock.unlock()
+            c?.resume(returning: d)
+        }
+        func resume(throwing e: Error) {
+            lock.lock(); let c = cont; cont = nil; lock.unlock()
+            c?.resume(throwing: e)
+        }
+    }
+}
