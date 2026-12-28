@@ -93,7 +93,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         let sub = subtitle
         let start = at ?? (resume ? v.resumePosition(item: item, episode: e, lineName: lineName) : 0)
         startPos = start
-        let parses = v.parses.filter { $0.enabled }
+        let parses = v.orderedParses
         let src = v.source(item.sourceID)
         let flag = lineName
         let curLine = line
@@ -209,7 +209,7 @@ final class VODPlayback: ObservableObject, Identifiable {
             if others.count >= 2 { break }
         }
         guard !others.isEmpty else { return }
-        let parses = v.parses.filter { $0.enabled }
+        let parses = v.orderedParses
         let src = v.source(item.sourceID)
         Task { [weak self] in
             let ms = await VODHLS.shared.probe(ownURL, headers: headers)
@@ -262,7 +262,7 @@ final class VODPlayback: ObservableObject, Identifiable {
     private func warm(episode e: Int, line l: Int) {
         guard let v = vod, lines.indices.contains(l), lines[l].episodes.indices.contains(e) else { return }
         let ep = lines[l].episodes[e]
-        VODPreload.warmInBackground(ep.url, parses: v.parses.filter { $0.enabled }, source: v.source(item.sourceID),
+        VODPreload.warmInBackground(ep.url, parses: v.orderedParses, source: v.source(item.sourceID),
                                     flag: lines[l].name, start: v.resumePosition(item: item, episode: e, lineName: lines[l].name))
     }
 

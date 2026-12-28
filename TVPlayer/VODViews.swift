@@ -808,7 +808,39 @@ struct VODDetailView: View {
                     }
                 }
             }
+            parseTabs
         }
+    }
+
+    /// 解析接口选择：有需解析的线路且添加过解析接口时显示，选定的优先用、其余兜底
+    @ViewBuilder private var parseTabs: some View {
+        let on = vod.parses.filter { $0.enabled }
+        if !on.isEmpty, lines.contains(where: { !$0.direct }) {
+            HStack(spacing: 8) {
+                Text(L("解析接口")).font(.caption.weight(.semibold)).foregroundColor(.secondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        parseChip(name: L("自动"), url: "")
+                        ForEach(on) { p in parseChip(name: p.name, url: p.url) }
+                    }
+                }
+            }
+        }
+    }
+
+    private func parseChip(name: String, url: String) -> some View {
+        let on = vod.preferredParseURL == url
+        return Button { withAnimation(.easeOut(duration: 0.2)) { vod.preferredParseURL = url } } label: {
+            Text(name).lineLimit(1)
+                .font(.caption.weight(on ? .bold : .medium))
+                .foregroundColor(on ? .white : .primary)
+                .padding(.horizontal, 12).padding(.vertical, 7)
+                .background(Group {
+                    if on { Capsule().fill(Color.orange) }
+                    else { Color.clear.glassBG(.capsule) }
+                })
+        }
+        .buttonStyle(PressStyle())
     }
 
     private var episodeGrid: some View {
@@ -854,7 +886,7 @@ struct VODDetailView: View {
     private func warm(line l: Int, episode e: Int) {
         guard lines.indices.contains(l), lines[l].episodes.indices.contains(e) else { return }
         let ln = lines[l]
-        VODPreload.warmInBackground(ln.episodes[e].url, parses: vod.parses.filter { $0.enabled }, source: vod.source(item.sourceID),
+        VODPreload.warmInBackground(ln.episodes[e].url, parses: vod.orderedParses, source: vod.source(item.sourceID),
                                     flag: ln.name, start: vod.resumePosition(item: item, episode: e, lineName: ln.name))
     }
 
