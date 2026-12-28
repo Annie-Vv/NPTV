@@ -510,7 +510,7 @@ enum VODService {
             await WebGate.shared.release()
             if r.ok { return r }
         }
-        var r = await pingFirst(s, timeout: 5)
+        var r = await pingFirst(s, timeout: 4)
         if r.ok || !altEligible(r.message) { return r }
         if r.message == "html" {
             await WebGate.shared.acquire()
