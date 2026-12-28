@@ -37,13 +37,15 @@ enum VODService {
             throw e
         } catch let e as URLError {
             if e.code == .cancelled {
-                VODLog.w("网络", "已取消 · \(VODLog.short(url))")
+                // 竞速 / 超时主动取消的请求是预期行为，不记警告（以前一键检测刷屏全是这个）
             } else {
                 VODLog.e("网络", "\(e.code == .timedOut ? "超时" : e.localizedDescription)（\(e.code.rawValue)）· \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
             }
             if e.code == .timedOut { throw VODError.timeout }
             if isTLS(e.code) { throw VODError.tls }
             throw VODError.network(e.localizedDescription)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             VODLog.e("网络", "\(error) · \(VODLog.short(url))")
             throw error
@@ -108,7 +110,8 @@ enum VODService {
             guard let hu = httpURL(u) else { throw VODError.tls }
             VODLog.w("接口", "\(s.name)：HTTPS 连接失败（TLS），改用 http 重试")
             do {
-                d = try await get(hu, timeout: timeout).0
+                // http 重试用更短超时，避免一个坏源吃掉双倍等待
+                d = try await get(hu, timeout: min(timeout, 6)).0
             } catch {
                 VODLog.e("接口", "\(s.name)：http 也连不上（\(describe(error))）")
                 throw VODError.tls
@@ -119,6 +122,11 @@ enum VODService {
                 VODLog.i("接口", "\(s.name)：http 可用，已把接口地址改成 http")
                 postFix(s, api: fixed)
             }
+        }
+        // 有的接口先返回 JS / meta 跳转页（Redirecting…）：跟随一次到真正的接口地址
+        if let target = htmlRedirect(d, base: u), target.absoluteString != u.absoluteString {
+            VODLog.i("接口", "\(s.name)：接口返回跳转页，跟随到 \(VODLog.short(target))")
+            if let d2 = try? await get(target, timeout: min(timeout, 6)).0 { d = d2 }
         }
         do {
             var p = try CMSParser.parse(d, sourceID: s.id)
@@ -135,6 +143,30 @@ enum VODService {
             VODLog.e("接口", "\(s.name)：返回内容解析失败（\(describe(error))）· 内容开头：\(VODLog.preview(d))")
             throw error
         }
+    }
+
+    /// HTML 跳转页的目标地址：window.location.replace / location.href / meta refresh
+    static func htmlRedirect(_ d: Data, base: URL) -> URL? {
+        guard d.count < 65536, let s = VODText.decode(d) else { return nil }
+        let head = String(s.prefix(8192))
+        guard CMSParser.isHTML(head) || head.lowercased().contains("location") else { return nil }
+        let patterns = [
+            #"(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']"#,
+            #"location\.replace\(\s*["']([^"']+)["']\s*\)"#,
+            #"<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*?url=([^"'>]+)["']"#,
+        ]
+        for pat in patterns {
+            guard let re = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) else { continue }
+            let ns = head as NSString
+            if let m = re.firstMatch(in: head, range: NSRange(location: 0, length: ns.length)), m.numberOfRanges > 1 {
+                let raw = VODText.decodeEntities(ns.substring(with: m.range(at: 1))).trimmingCharacters(in: .whitespaces)
+                if let u = URL(string: raw, relativeTo: base)?.absoluteURL,
+                   ["http", "https"].contains(u.scheme?.lowercased() ?? "") {
+                    return u
+                }
+            }
+        }
+        return nil
     }
 
     /// type 4 接口经常不给 pagecount：有结果就假定还有下一页（拿到空页时界面会停）
@@ -156,8 +188,8 @@ enum VODService {
     }
 
     /// 某个分类的某一页（type = nil：全部最新）。成功的结果写进缓存
-    static func list(_ s: VODSource, type: String?, page pg: Int) async throws -> VODPage {
-        let p = try await page(s, CMSAPI.listURL(s, type: type, page: pg))
+    static func list(_ s: VODSource, type: String?, page pg: Int, timeout: TimeInterval = 12) async throws -> VODPage {
+        let p = try await page(s, CMSAPI.listURL(s, type: type, page: pg), timeout: timeout)
         if !p.items.isEmpty { await VODPageCache.shared.put(VODPageCache.listKey(s, type: type, page: pg), p) }
         return p
     }
@@ -210,23 +242,31 @@ enum VODService {
         var noSearch = false
     }
 
-    /// 测试影视源：能不能连上、多快、有多少影片。checkSearch：再用一个常见字搜一次，看接口支不支持搜索
+    /// 测试影视源：能不能连上、多快、有多少影片。checkSearch：再用一个常见字搜一次，看接口支不支持搜索。
+    /// 轻量探测：先 ac=list（分类，几 KB），有分类 / 列表 / 总数就判可用；
+    /// 没数据再 ac=detail 兜底（detail 每源 50–200 KB，一键检测几十个源并发时会把网络挤爆成批超时）。
+    /// 内层请求超时 <= 外层 withTimeout，避免外层先取消、内层刷「已取消」。
     static func ping(_ s: VODSource, timeout: TimeInterval = 10, checkSearch: Bool = false) async -> Ping {
         let t0 = Date()
         do {
-            let p = try await withTimeout(timeout + 1) { try await list(s, type: nil, page: 1) }
+            var p = try await withTimeout(timeout + 1) { try await page(s, CMSAPI.classURL(s), timeout: timeout) }
+            if p.categories.isEmpty && p.items.isEmpty && p.total <= 0 {
+                p = try await withTimeout(timeout + 1) { try await list(s, type: nil, page: 1, timeout: timeout) }
+            }
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            if p.items.isEmpty { return Ping(ok: false, ms: ms, total: 0, message: "empty") }
+            if p.categories.isEmpty && p.items.isEmpty && p.total <= 0 {
+                return Ping(ok: false, ms: ms, total: 0, message: "empty")
+            }
             var r = Ping(ok: true, ms: ms, total: max(p.total, p.items.count), message: "")
             if s.searchUnsupported {
                 r.noSearch = true
             } else if checkSearch, s.searchable {
                 do {
-                    _ = try await withTimeout(9) { try await search(s, keyword: "爱", timeout: 8) }
+                    _ = try await withTimeout(6) { try await search(s, keyword: "爱", timeout: 5) }
                 } catch VODError.noSearch {
                     r.noSearch = true
                 } catch {
-                    // 搜索慢 / 出错不算源失效
+                    // 搜索慢 / 出错不算源失效，也不刷警告
                 }
             }
             return r
@@ -262,7 +302,7 @@ enum VODService {
     }
 
     /// 并发搜索所有源：每个源单独超时，谁先回来先显示
-    static func searchAll(_ sources: [VODSource], keyword: String, timeout: TimeInterval = 8, maxConcurrent: Int = 16) -> AsyncStream<SearchHit> {
+    static func searchAll(_ sources: [VODSource], keyword: String, timeout: TimeInterval = 8, maxConcurrent: Int = 10) -> AsyncStream<SearchHit> {
         AsyncStream { cont in
             let task = Task {
                 await withTaskGroup(of: SearchHit.self) { g in
