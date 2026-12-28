@@ -208,35 +208,47 @@ final class VODStore: ObservableObject {
         checkOK = 0
         Task {
             try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
-            // 流水线：并发 6 条单源链（第一轮5s→备用5s→网页6s，HTML 直达网页），
-            // 失败源立即进兜底与第一轮并行，不再三轮串行等全部完成。错峰 75ms。
+            // 自适应并发流水线（AIMD）：起始 8，成功且快逐步升到 16，超时自动降到 6。
+            // 固定 12 已证明打爆用户网络、固定 6 对几百源太慢，必须按实时成功率调窗口。
             self.checkPhase = L("检测中")
             var final: [UUID: VODService.Ping] = [:]
+            var window = 8.0
+            var peak = 8
+            var inflight = 0
             await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                 var it = reps.makeIterator()
                 var seq = 0
                 func add(_ s: VODSource) {
-                    let delay = UInt64(seq % 6) * 75_000_000
+                    let delay = UInt64(seq % 8) * 60_000_000
                     seq += 1
+                    inflight += 1
                     g.addTask {
                         if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
                         return (s, await VODService.pingChain(s))
                     }
                 }
-                for _ in 0..<6 { if let s = it.next() { add(s) } }
+                while inflight < Int(window), let s = it.next() { add(s) }
                 for await (s, p) in g {
+                    inflight -= 1
                     final[s.id] = p
                     self.publish(s, p, groups: groups, final: true)
                     self.checkDone += 1
-                    if p.ok { self.checkOK += 1 }
+                    if p.ok {
+                        self.checkOK += 1
+                        if p.ms < 3000 { window = min(16, window + 0.5) }
+                    } else if p.message == "timeout" {
+                        window = max(6, window - 1)
+                    }
+                    peak = max(peak, Int(window))
                     if p.ok {
                         VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
                     } else {
                         VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
                     }
-                    if let n = it.next() { add(n) }
+                    while inflight < Int(window), let n = it.next() { add(n) }
                 }
             }
+            VODLog.i("检测", "自适应并发峰值 \(peak)，结束窗口 \(Int(window))")
             let firstOK = final.values.filter { $0.ok && !$0.rescued }.count
             let altRescued = final.values.filter { $0.rescued && !$0.webRescued }.count
             let webRescued = final.values.filter { $0.webRescued }.count
