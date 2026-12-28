@@ -187,7 +187,8 @@ enum VODDoH {
     // 用户填自己的 Cloudflare Worker 中转地址（UserDefaults 键 vodRelayEndpoint）才启用，
     // 未配置不启用、不硬编码公共代理。协议：GET <endpoint>?url=<编码后的目标地址>，返回目标响应体。
     /// 预置用户 ech-wk Worker（token 空），可配置覆盖（绑子域名后改 UserDefaults vodRelayEndpoint）
-    static let presetRelay = "wss://nptv-echproxy.meichuan748.workers.dev"
+    static let presetRelay = "wss://proxy.yalolo.dpdns.org"
+    static let backupRelay = "wss://nptv-echproxy.meichuan748.workers.dev"
     static var relayEndpoint: String? {
         let v = UserDefaults.standard.string(forKey: "vodRelayEndpoint")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if v == "off" { return nil }
@@ -197,7 +198,15 @@ enum VODDoH {
     static func relayFetch(_ url: URL, timeout: TimeInterval = 8) async throws -> Data {
         guard let ep = relayEndpoint else { throw VODError.network("未配置中转端点") }
         if ep.hasPrefix("ws://") || ep.hasPrefix("wss://") {
-            return try await echWKFetch(endpoint: ep, url: url, timeout: timeout)
+            do {
+                return try await echWKFetch(endpoint: ep, url: url, timeout: timeout)
+            } catch {
+                if ep == presetRelay {
+                    VODLog.w("网络", "ech-wk 主端点失败（\(VODService.describe(error))），试备用 workers.dev")
+                    return try await echWKFetch(endpoint: backupRelay, url: url, timeout: timeout)
+                }
+                throw error
+            }
         }
         // 裸域名（用户 Worker 地址）默认走 ech-wk WebSocket 协议
         if !ep.contains("?") && !ep.hasSuffix(".php") {
