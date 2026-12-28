@@ -66,7 +66,7 @@ struct VODLogView: View {
                 } else {
                     ScrollViewReader { proxy in
                         ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 6) {
+                            LazyVStack(alignment: .leading, spacing: 10) {
                                 ForEach(list) { e in row(e).id(e.id) }
                             }
                             .padding(.horizontal, 12)
@@ -141,11 +141,13 @@ struct VODLogView: View {
             Text(e.text)
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundColor(e.level == .error ? .red : .primary)
-                .textSelection(.enabled)
+                .lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
+        .padding(.vertical, 5)
+        .overlay(alignment: .bottom) { Divider().opacity(0.4) }
     }
 }
 
