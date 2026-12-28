@@ -336,6 +336,9 @@ struct ConfigView: View {
     @EnvironmentObject var store: Store
     @State private var newName = ""
     @State private var newURL = ""
+    @State private var selecting = false
+    @State private var selected = Set<UUID>()
+    @State private var confirmDelete = false
 
     private var urlOK: Bool {
         let u = newURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -358,9 +361,14 @@ struct ConfigView: View {
                 GlassSection {
                     ForEach(store.subscriptions) { s in
                         Button {
-                            Task { await store.select(s) }
+                            if selecting {
+                                if selected.contains(s.id) { selected.remove(s.id) } else { selected.insert(s.id) }
+                            } else {
+                                Task { await store.select(s) }
+                            }
                         } label: {
                             HStack(spacing: 12) {
+                                if selecting { SelectCircle(on: selected.contains(s.id)) }
                                 Image(systemName: s.id == store.currentSubID ? "dot.radiowaves.left.and.right" : "list.bullet.rectangle")
                                     .font(.system(size: 14, weight: .semibold))
                                     .foregroundColor(.white)
@@ -385,6 +393,14 @@ struct ConfigView: View {
                         }
                     }
                     .onDelete { idx in store.removeSubscriptions(at: idx) }
+                    if selecting && !store.subscriptions.isEmpty {
+                        MultiSelectBar(total: store.subscriptions.count, selected: selected.count,
+                                       onToggleAll: {
+                                           selected = selected.count >= store.subscriptions.count
+                                               ? [] : Set(store.subscriptions.map { $0.id })
+                                       },
+                                       onDelete: { confirmDelete = true })
+                    }
                     if store.subscriptions.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "antenna.radiowaves.left.and.right").font(.system(size: 30, weight: .semibold))
@@ -395,8 +411,22 @@ struct ConfigView: View {
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 14)
                     }
-                } header: { Text(L("订阅")) } footer: {
-                    if !store.subscriptions.isEmpty { Text(L("点一下切换，左滑删除。")) }
+                } header: {
+                    HStack {
+                        Text(L("订阅"))
+                        Spacer()
+                        if !store.subscriptions.isEmpty {
+                            Button(selecting ? L("完成") : L("多选")) {
+                                selecting.toggle()
+                                if !selecting { selected = [] }
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
+                    }
+                } footer: {
+                    if !store.subscriptions.isEmpty {
+                        Text(selecting ? L("点按勾选要删除的订阅。") : L("点一下切换，左滑删除；点“多选”可全选批量删除。"))
+                    }
                 }
 
                 GlassSection {
@@ -436,6 +466,16 @@ struct ConfigView: View {
             .modifier(ClearList())
             .background(AppBackground())
             .navigationTitle(L("配置"))
+            .alert(LF("删除所选 %@ 个订阅？", "\(selected.count)"), isPresented: $confirmDelete) {
+                Button(L("取消"), role: .cancel) {}
+                Button(L("删除"), role: .destructive) {
+                    store.removeSubscriptions(ids: selected)
+                    selected = []
+                    selecting = false
+                }
+            } message: {
+                Text(L("删掉正在使用的订阅会自动切到下一个。"))
+            }
         }
         .navigationViewStyle(.stack)
     }

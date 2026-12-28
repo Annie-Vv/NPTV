@@ -91,8 +91,8 @@ final class VODStore: ObservableObject {
     /// 添加源；同一地址不重复添加。返回是否新加
     @discardableResult
     func addSource(name: String, api: String, format: VODSource.Format = .auto, searchable: Bool = true) -> Bool {
-        let u = api.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard u.lowercased().hasPrefix("http"), !sources.contains(where: { $0.api == u }) else { return false }
+        let u = CMSAPI.normalize(api)
+        guard u.lowercased().hasPrefix("http"), !sources.contains(where: { CMSAPI.normalize($0.api) == u }) else { return false }
         var n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if n.isEmpty { n = URL(string: u)?.host ?? LF("影视源 %@", "\(sources.count + 1)") }
         let s = VODSource(name: n, api: u, searchable: searchable, format: format)
@@ -109,11 +109,23 @@ final class VODStore: ObservableObject {
     }
 
     func removeSources(at idx: IndexSet) {
-        for i in idx { categoryCache[sources[i].id] = nil }
-        sources.remove(atOffsets: idx)
-        if currentSource?.id != currentSourceID || !sources.contains(where: { $0.id == currentSourceID }) {
+        removeSources(ids: Set(idx.map { sources[$0].id }))
+    }
+
+    /// 多选删除影视源：清分类缓存 / 检测状态，当前源被删就切到下一个可用源
+    func removeSources(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        for id in ids { categoryCache[id] = nil; status[id] = nil; testing.remove(id) }
+        sources.removeAll { ids.contains($0.id) }
+        if !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
             currentSourceID = enabledSources.first?.id
         }
+    }
+
+    /// 多选删除解析接口
+    func removeParses(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        parses.removeAll { ids.contains($0.id) }
     }
 
     func moveSources(from: IndexSet, to: Int) { sources.move(fromOffsets: from, toOffset: to) }
@@ -139,24 +151,41 @@ final class VODStore: ObservableObject {
         }
     }
 
-    /// 一键检测：并发（最多 16 个）检测所有源的列表和搜索，结果写进 status
+    /// 一键检测：并发（最多 8 个）检测所有源的列表和搜索，结果写进 status。
+    /// 相同接口地址的重复源只测一次，结果复用（以前重复源各测一遍，白占并发）。
     func checkAll() {
         guard !checking, !sources.isEmpty else { return }
         checking = true
         let targets = sources
         for s in targets { testing.insert(s.id) }
-        VODLog.i("检测", "一键检测 \(targets.count) 个影视源")
+        var groups: [String: [VODSource]] = [:]
+        var reps: [VODSource] = []
+        for s in targets {
+            let k = CMSAPI.normalize(s.api).lowercased() + "|" + s.ext + "|" + s.kind.rawValue
+            if groups[k] == nil { reps.append(s) }
+            groups[k, default: []].append(s)
+        }
+        let dupCount = targets.count - reps.count
+        VODLog.i("检测", "一键检测 \(targets.count) 个影视源" + (dupCount > 0 ? "（\(dupCount) 个重复接口复用结果）" : ""))
         let t0 = Date()
         Task {
             await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
-                var it = targets.makeIterator()
+                var it = reps.makeIterator()
                 func add(_ s: VODSource) {
                     g.addTask { (s, await VODService.ping(s, checkSearch: true)) }
                 }
-                for _ in 0..<16 { if let s = it.next() { add(s) } }
+                for _ in 0..<8 { if let s = it.next() { add(s) } }
                 for await r in g {
                     let (s, p) = r
-                    await MainActor.run { self.checked(s, p) }
+                    await MainActor.run {
+                        self.checked(s, p)
+                        let k = CMSAPI.normalize(s.api).lowercased() + "|" + s.ext + "|" + s.kind.rawValue
+                        for d in groups[k] ?? [] where d.id != s.id {
+                            self.status[d.id] = p
+                            self.testing.remove(d.id)
+                            VODLog.i("检测", "\(d.name)：与「\(s.name)」相同接口，复用检测结果")
+                        }
+                    }
                     if let n = it.next() { add(n) }
                 }
             }
@@ -189,18 +218,15 @@ final class VODStore: ObservableObject {
         let ids = Set(deadSources.map { $0.id })
         guard !ids.isEmpty else { return }
         VODLog.i("影视源", "删除 \(ids.count) 个失效源")
-        for id in ids { categoryCache[id] = nil; status[id] = nil }
-        sources.removeAll { ids.contains($0.id) }
-        if !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
-            currentSourceID = enabledSources.first?.id
-        }
+        removeSources(ids: ids)
     }
 
     // MARK: 解析接口
 
     func addParse(name: String, url: String) {
-        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard u.lowercased().hasPrefix("http"), !parses.contains(where: { $0.url == u }) else { return }
+        let u = CMSAPI.normalize(url)
+        guard u.lowercased().hasPrefix("http"), !CMSAPI.isLocal(u),
+              !parses.contains(where: { CMSAPI.normalize($0.url) == u }) else { return }
         var n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if n.isEmpty { n = URL(string: u)?.host ?? LF("解析 %@", "\(parses.count + 1)") }
         parses.append(VODParse(name: n, url: u))
@@ -222,13 +248,13 @@ final class VODStore: ObservableObject {
         sum.skipped = r.skippedSites
         var list = sources
         for s in r.sources {
-            if list.contains(where: { $0.api == s.api && $0.ext == s.ext }) { sum.duplicate += 1; continue }
+            if list.contains(where: { CMSAPI.normalize($0.api) == CMSAPI.normalize(s.api) && $0.ext == s.ext }) { sum.duplicate += 1; continue }
             list.append(s)
             sum.added += 1
         }
         sources = list
         if includeParses {
-            for p in r.parses where !parses.contains(where: { $0.url == p.url }) {
+            for p in r.parses where !parses.contains(where: { CMSAPI.normalize($0.url) == CMSAPI.normalize(p.url) }) {
                 parses.append(p)
                 sum.parses += 1
             }

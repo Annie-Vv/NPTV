@@ -363,9 +363,28 @@ enum MediaURL {
 // MARK: 苹果CMS v10 接口
 
 enum CMSAPI {
+    /// 接口地址规范化：去空格、修正 at/josn 拼写、折叠路径里的双斜杠（//api.php 这类）
+    static func normalize(_ s: String) -> String {
+        var t = String(s.filter { !$0.isWhitespace })
+        t = t.replacingOccurrences(of: "at/josn", with: "at/json", options: .caseInsensitive)
+        if let r = t.range(of: "://") {
+            let head = String(t[..<r.upperBound])
+            var tail = String(t[r.upperBound...])
+            while tail.contains("//") { tail = tail.replacingOccurrences(of: "//", with: "/") }
+            t = head + tail
+        }
+        return t
+    }
+
+    /// 本地回环地址（TVBox 配置里的 127.0.0.1 本地代理，iOS 上没有这个服务，用不了）
+    static func isLocal(_ s: String) -> Bool {
+        guard let h = URL(string: s)?.host?.lowercased() else { return false }
+        return h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "0.0.0.0" || h.hasPrefix("127.")
+    }
+
     /// 在接口地址上加参数（去掉地址里原有的同名参数）
     static func url(_ base: String, _ params: [(String, String)]) -> URL? {
-        let b = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = normalize(base)
         guard var c = URLComponents(string: b) ?? URLComponents(string: b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b) else { return nil }
         let names = Set(params.map { $0.0 })
         var q = (c.queryItems ?? []).filter { !names.contains($0.name) }
@@ -392,7 +411,7 @@ enum CMSAPI {
     private static func t4(_ s: VODSource, _ params: [(String, String)]) -> URL? {
         var all = params.filter { !$0.1.isEmpty }
         if !s.ext.isEmpty { all.append(("extend", s.ext)) }
-        let b = s.api.trimmingCharacters(in: .whitespacesAndNewlines)
+        let b = normalize(s.api)
         let q = all.map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: t4Allowed) ?? $0.1)" }.joined(separator: "&")
         let sep: String
         if b.contains("?") { sep = (b.hasSuffix("?") || b.hasSuffix("&")) ? "" : "&" } else { sep = "?" }
@@ -685,6 +704,16 @@ struct TVBoxImport {
 enum TVBoxConfig {
     enum Failure: Error { case notConfig }
 
+    /// 地址看起来像 TVBox 配置（伪装成 .jpg 的 JSON 等），而不是苹果CMS接口：
+    /// 添加影视源时先识别它，引导导入可用部分，不要存成一个 0 部的影视源
+    static func looksLikeConfig(_ s: String) -> Bool {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard t.hasPrefix("http"), !t.contains("provide/vod"), !t.contains("api.php") else { return false }
+        let path = t.components(separatedBy: "?").first ?? t
+        if [".jpg", ".jpeg", ".png", ".json", ".txt"].contains(where: { path.hasSuffix($0) }) { return true }
+        return ["tvbox", "easytv", "gh-proxy", "fongmi", "catvod"].contains(where: { t.contains($0) })
+    }
+
     /// 把下载到的数据还原成 JSON 文本：纯 JSON、带注释 JSON、base64、图片里藏数据（"**" 后面是 base64 / 图片后面接文字）
     static func decodeText(_ data: Data) -> String? {
         var d = data
@@ -806,23 +835,29 @@ enum TVBoxConfig {
                 if !r.sources.contains(where: { $0.api == src.api && $0.ext == src.ext }) { r.sources.append(src) }
             }
             func title(_ full: String) -> String { name.isEmpty ? (URL(string: full)?.host ?? full) : name }
-            if type == 0 || type == 1, let full = resolve(api, base: base), full.lowercased().hasPrefix("http") {
+            if type == 0 || type == 1, let full = resolve(api, base: base), full.lowercased().hasPrefix("http"), !CMSAPI.isLocal(full) {
                 add(VODSource(name: title(full), api: full, enabled: true, searchable: searchable, format: type == 0 ? .xml : .json))
                 continue
             }
-            if type == 4, let full = resolve(api, base: base), full.lowercased().hasPrefix("http") {
+            if type == 4, let full = resolve(api, base: base), full.lowercased().hasPrefix("http"), !CMSAPI.isLocal(full) {
                 add(VODSource(name: title(full), api: full, enabled: true, searchable: searchable, format: .json, kind: .t4, ext: extText(s["ext"])))
                 r.remote += 1
                 continue
             }
-            // type 3：有的站点名义上是插件，实际 api / ext 写的就是苹果CMS 采集地址（csp_XBPQ / csp_AppYs 一类），可以直接用
-            if let cms = cmsEndpoint(api, base: base) ?? cmsEndpoint(extText(s["ext"]), base: base) {
-                let src = VODSource(name: title(cms), api: cms, enabled: true, searchable: searchable,
-                                    format: cms.lowercased().contains("/at/xml") ? .xml : .auto)
-                if !r.sources.contains(where: { $0.api == src.api && $0.ext == src.ext }) {
-                    r.sources.append(src)
-                    r.salvaged += 1
-                    r.salvagedIDs.insert(src.id)
+            // type 3：有的站点名义上是插件，实际 api / ext 里写的就是苹果CMS 采集地址（csp_XBPQ / csp_AppYs 一类），
+            // 递归从 ext 的 site / url 等字段里找；找到的先当候选，导入前实际请求验证（verifySalvaged）
+            var cands: [String] = []
+            if let c = cmsEndpoint(api, base: base) { cands.append(c) }
+            for c in cmsCandidates(s["ext"], base: base) where !cands.contains(c) { cands.append(c) }
+            if !cands.isEmpty {
+                for cms in cands.prefix(2) {
+                    let src = VODSource(name: title(cms), api: cms, enabled: true, searchable: searchable,
+                                        format: cms.lowercased().contains("/at/xml") ? .xml : .auto)
+                    if !r.sources.contains(where: { $0.api == src.api && $0.ext == src.ext }) {
+                        r.sources.append(src)
+                        r.salvaged += 1
+                        r.salvagedIDs.insert(src.id)
+                    }
                 }
                 continue
             }
@@ -834,8 +869,10 @@ enum TVBoxConfig {
         for p in (root["parses"] as? [[String: Any]]) ?? [] {
             let type = VODText.int(p["type"], -1)
             let url = VODText.str(p["url"])
-            // type 0 网页嗅探 / 1 JSON / 2·3·4 聚合竞速，全部保留
-            guard (0...4).contains(type), let full = resolve(url, base: base), full.lowercased().hasPrefix("http") else {
+            // type 0 网页嗅探 / 1 JSON / 2·4 聚合竞速保留；type 3 聚合（url=Web）和
+            // 127.0.0.1 本地代理（安卓端本地服务，iOS 没有）不当普通解析导入
+            guard (0...4).contains(type), url.lowercased() != "web",
+                  let full = resolve(url, base: base), full.lowercased().hasPrefix("http"), !CMSAPI.isLocal(full) else {
                 r.skippedParses += 1
                 continue
             }
@@ -851,7 +888,7 @@ enum TVBoxConfig {
         }
         for l in (root["lives"] as? [[String: Any]]) ?? [] {
             let url = VODText.str(l["url"])
-            guard let full = resolve(url, base: base), full.lowercased().hasPrefix("http") else { continue }
+            guard let full = resolve(url, base: base), full.lowercased().hasPrefix("http"), !CMSAPI.isLocal(full) else { continue }
             let name = VODText.str(l["name"])
             r.lives.append(TVBoxImport.Live(name: name.isEmpty ? (URL(string: full)?.host ?? "Live") : name, url: full))
         }
@@ -874,13 +911,42 @@ enum TVBoxConfig {
     static func cmsEndpoint(_ s: String, base: URL?) -> String? {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, !t.hasPrefix("{"), !t.hasPrefix("[") else { return nil }
-        guard let full = resolve(t, base: base), full.lowercased().hasPrefix("http") else { return nil }
+        guard let full = resolve(t, base: base), full.lowercased().hasPrefix("http"), !CMSAPI.isLocal(full) else { return nil }
         let l = full.lowercased()
-        let hints = ["/provide/vod", "api.php/provide", "inc/api", "api_mac", "/api/vod", "ac=list", "ac=detail", "ac=videolist"]
+        let hints = ["/provide/vod", "api.php/provide", "inc/api", "api_mac", "/api/vod", "api.php/app", "ac=list", "ac=detail", "ac=videolist"]
         guard hints.contains(where: { l.contains($0) }) else { return nil }
         // .js / .py / .jar 是脚本或插件，不是接口
         if l.hasSuffix(".js") || l.hasSuffix(".py") || l.hasSuffix(".jar") { return nil }
         return full
+    }
+
+    /// 从 ext（字符串 / 对象 / 数组，site、url 等字段）里递归找像苹果CMS接口的地址
+    static func cmsCandidates(_ v: Any?, base: URL?) -> [String] {
+        var out: [String] = []
+        func walk(_ x: Any?) {
+            switch x {
+            case let s as String:
+                // 字符串本身或里面嵌的网址（ext 是 JSON 文本时）
+                var cands = [s]
+                if let re = try? NSRegularExpression(pattern: "https?://[^\\s\"'\\\\]+") {
+                    let ns = s as NSString
+                    for m in re.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+                        cands.append(ns.substring(with: m.range))
+                    }
+                }
+                for c in cands {
+                    if let e = cmsEndpoint(c, base: base), !out.contains(e) { out.append(e) }
+                }
+            case let d as [String: Any]:
+                for k in d.keys.sorted() { walk(d[k]) }
+            case let a as [Any]:
+                for e in a { walk(e) }
+            default:
+                break
+            }
+        }
+        walk(v)
+        return out
     }
 
     private static func repos(_ arr: [[String: Any]], base: URL?) -> [TVBoxImport.Repo] {
@@ -897,10 +963,11 @@ enum TVBoxConfig {
         let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { return nil }
         let l = t.lowercased()
-        if l.hasPrefix("http://") || l.hasPrefix("https://") { return t }
-        if l.hasPrefix("//") { return "https:" + t }
+        if l.hasPrefix("http://") || l.hasPrefix("https://") { return CMSAPI.normalize(t) }
+        if l.hasPrefix("//") { return CMSAPI.normalize("https:" + t) }
         if l.contains("://") { return nil }
         guard let b = base, t.hasPrefix("./") || t.hasPrefix("/") || t.hasPrefix("../") else { return nil }
-        return URL(string: t, relativeTo: b)?.absoluteURL.absoluteString
+        guard let u = URL(string: t, relativeTo: b)?.absoluteURL.absoluteString else { return nil }
+        return CMSAPI.normalize(u)
     }
 }

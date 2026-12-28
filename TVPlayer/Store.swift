@@ -138,8 +138,12 @@ final class Store: ObservableObject {
     }
 
     private func cacheFile(_ kind: String) -> URL {
+        cacheFile(id: currentSubID, kind: kind)
+    }
+
+    private func cacheFile(id: UUID?, kind: String) -> URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-        return dir.appendingPathComponent("\(currentSubID?.uuidString ?? "x").\(kind)")
+        return dir.appendingPathComponent("\(id?.uuidString ?? "x").\(kind)")
     }
 
     /// GitHub 上的文件在国内经常连不上：同一个文件同时走多个镜像，谁先拿到用谁
@@ -281,7 +285,7 @@ final class Store: ObservableObject {
 
     /// 添加订阅：名称留空时用网址的域名；如果还没有正在用的订阅，直接切过去并加载
     func addSubscription(name: String, url: String) {
-        let u = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let u = CMSAPI.normalize(url)
         guard u.hasPrefix("http") else { return }
         var n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if n.isEmpty { n = URL(string: u)?.host ?? LF("订阅 %@", "\(subscriptions.count + 1)") }
@@ -292,7 +296,18 @@ final class Store: ObservableObject {
 
     /// 删除订阅；删掉正在用的就切到下一个，全删了就清空频道
     func removeSubscriptions(at idx: IndexSet) {
-        subscriptions.remove(atOffsets: idx)
+        removeSubscriptions(ids: Set(idx.map { subscriptions[$0].id }))
+    }
+
+    /// 多选删除订阅：清掉被删订阅的频道 / 节目单缓存
+    func removeSubscriptions(ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        for id in ids {
+            for kind in ["m3u", "epg"] {
+                try? FileManager.default.removeItem(at: cacheFile(id: id, kind: kind))
+            }
+        }
+        subscriptions.removeAll { ids.contains($0.id) }
         if !subscriptions.contains(where: { $0.id == currentSubID }) {
             currentSubID = subscriptions.first?.id
             channels = []

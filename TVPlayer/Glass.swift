@@ -144,6 +144,36 @@ extension GlassSection where Header == EmptyView {
     }
 }
 
+/// 多选模式行前的勾选圈（订阅 / 影视源 / 解析接口共用）
+struct SelectCircle: View {
+    let on: Bool
+    var body: some View {
+        Image(systemName: on ? "checkmark.circle.fill" : "circle")
+            .font(.system(size: 20))
+            .foregroundColor(on ? .red : .secondary.opacity(0.6))
+    }
+}
+
+/// 多选操作条：全选 / 取消全选 + 删除所选（带数量）
+struct MultiSelectBar: View {
+    let total: Int
+    let selected: Int
+    let onToggleAll: () -> Void
+    let onDelete: () -> Void
+    var body: some View {
+        HStack {
+            Button(selected >= total && total > 0 ? L("取消全选") : L("全选")) { onToggleAll() }
+                .font(.subheadline.weight(.semibold))
+            Spacer()
+            Button(role: .destructive) { onDelete() } label: {
+                Label(LF("删除所选（%@）", "\(selected)"), systemImage: "trash")
+                    .font(.subheadline.weight(.semibold))
+            }
+            .disabled(selected == 0)
+        }
+    }
+}
+
 /// Transparent grouped list over the shared app background.
 struct GlassForm: ViewModifier {
     func body(content: Content) -> some View {
