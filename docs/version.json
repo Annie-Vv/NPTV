@@ -1,13 +1,13 @@
 {
-  "version": "2.0.7",
-  "build": 48,
-  "minBuild": 48,
+  "version": "2.0.8",
+  "build": 49,
+  "minBuild": 49,
   "force": true,
-  "notes": "• 2.0.7 (48)：播放线路里显示解析接口可选择",
+  "notes": "• 2.0.8 (49)：分享页打不开时交给解析接口兜底",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-52/NPTV-unsigned.ipa",
-  "size": 48523920,
-  "sha256": "3adf624c15e8bc2261becc7a57616e466aa59450c8b77536ac936f60a7d7ab95",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-53/NPTV-unsigned.ipa",
+  "size": 48524612,
+  "sha256": "a9b405023ee1c0f84d396b06fccff802d8f33527c34b9afa8a727bcebd834bfc",
   "mirrors": [],
   "date": "2026-12-28"
 }
