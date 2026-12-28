@@ -22,7 +22,7 @@ struct UpdateManifest: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey { case version, build, minBuild, force, notes, url, date, ipa, size, sha256, mirrors }
 
-    static let defaultURL = "https://github.com/Annie-Vv/tvplayer/releases/latest"
+    static let defaultURL = "https://github.com/Annie-Vv/NPTV/releases/latest"
 
     // 字段缺失 / 类型不对都不报错，按默认值处理
     init(from decoder: Decoder) throws {
@@ -185,6 +185,8 @@ final class Updater: ObservableObject {
         let urls = [
             "https://cdn.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json",
             "https://fastly.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json",
+            "https://gcore.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json",
+            "https://testingcf.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json",
             "https://raw.githubusercontent.com/Annie-Vv/NPTV/main/docs/version.json?t=\(t)"
         ]
         return await withTaskGroup(of: UpdFetch.self) { g in
@@ -206,7 +208,7 @@ final class Updater: ObservableObject {
                         if !timerStarted {
                             timerStarted = true
                             g.addTask {
-                                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                try? await Task.sleep(nanoseconds: 6_000_000_000)
                                 return UpdFetch.deadline
                             }
                         }
