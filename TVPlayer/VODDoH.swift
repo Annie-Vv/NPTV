@@ -186,9 +186,12 @@ enum VODDoH {
     // MARK: echproxy 中转（可选最后一层）
     // 用户填自己的 Cloudflare Worker 中转地址（UserDefaults 键 vodRelayEndpoint）才启用，
     // 未配置不启用、不硬编码公共代理。协议：GET <endpoint>?url=<编码后的目标地址>，返回目标响应体。
+    /// 预置用户 ech-wk Worker（token 空），可配置覆盖（绑子域名后改 UserDefaults vodRelayEndpoint）
+    static let presetRelay = "wss://nptv-echproxy.meichuan748.workers.dev"
     static var relayEndpoint: String? {
         let v = UserDefaults.standard.string(forKey: "vodRelayEndpoint")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return v.hasPrefix("http") ? v : nil
+        if v == "off" { return nil }
+        return v.isEmpty ? presetRelay : v
     }
 
     static func relayFetch(_ url: URL, timeout: TimeInterval = 8) async throws -> Data {
