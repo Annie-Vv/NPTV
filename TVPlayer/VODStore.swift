@@ -206,20 +206,33 @@ final class VODStore: ObservableObject {
         checkDone = 0
         checkPhase = L("第一轮")
         checkOK = 0
+        // 5 秒预算：到点未确认的源标「确认中」后台继续，不阻塞检测完成与 UI
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 5_500_000_000)
+            guard let self = self, self.checking else { return }
+            let done = self.checkDone
+            for s in reps where self.testing.contains(s.id) {
+                self.publish(s, VODService.Ping(ok: false, ms: 0, total: 0, message: "confirming"),
+                             groups: groups, final: false)
+            }
+            VODLog.i("检测", "5 秒结论：\(done)/\(reps.count) 已出结论，可用 \(self.checkOK)，其余转后台确认（备用/网页通道继续，确认完更新状态）")
+            self.checkPhase = ""
+            self.checking = false
+        }
         Task {
             try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
             // 自适应并发流水线（AIMD）：起始 8，成功且快逐步升到 16，超时自动降到 6。
             // 固定 12 已证明打爆用户网络、固定 6 对几百源太慢，必须按实时成功率调窗口。
             self.checkPhase = L("检测中")
             var final: [UUID: VODService.Ping] = [:]
-            var window = 8.0
-            var peak = 8
+            var window = 12.0
+            var peak = 12
             var inflight = 0
             await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                 var it = reps.makeIterator()
                 var seq = 0
                 func add(_ s: VODSource) {
-                    let delay = UInt64(seq % 8) * 60_000_000
+                    let delay = UInt64(seq % 12) * 30_000_000
                     seq += 1
                     inflight += 1
                     g.addTask {
@@ -235,9 +248,9 @@ final class VODStore: ObservableObject {
                     self.checkDone += 1
                     if p.ok {
                         self.checkOK += 1
-                        if p.ms < 3000 { window = min(16, window + 0.5) }
+                        if p.ms < 3000 { window = min(20, window + 0.5) }
                     } else if p.message == "timeout" {
-                        window = max(6, window - 1)
+                        window = max(8, window - 1)
                     }
                     peak = max(peak, Int(window))
                     if p.ok {
@@ -252,7 +265,8 @@ final class VODStore: ObservableObject {
             let firstOK = final.values.filter { $0.ok && !$0.rescued }.count
             let altRescued = final.values.filter { $0.rescued && !$0.webRescued }.count
             let webRescued = final.values.filter { $0.webRescued }.count
-            VODLog.i("检测", "流水线完成：第一轮直通 \(firstOK)，备用救回 \(altRescued)，网页救回 \(webRescued)，耗时 \(VODLog.ms(t0)) ms")
+            VODLog.i("检测", "流水线完成：第一轮直通 \(firstOK)，备用救回 \(altRescued)，网页救回 \(webRescued)，总耗时 \(VODLog.ms(t0)) ms"
+                     + (self.checking ? "" : "（含后台确认，5 秒时已先出结论）"))
             // DoH 诊断：仍超时的主机区分 DNS 与路由问题
             let stillTimeout = reps.filter { final[$0.id]?.ok == false && final[$0.id]?.message == "timeout" }
             if !stillTimeout.isEmpty {
@@ -308,7 +322,7 @@ final class VODStore: ObservableObject {
     var deadSources: [VODSource] {
         sources.filter { s in
             guard let p = status[s.id] else { return false }
-            return !p.ok
+            return !p.ok && p.message != "confirming"
         }
     }
 
