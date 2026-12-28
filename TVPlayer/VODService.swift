@@ -594,6 +594,21 @@ enum VODService {
             r = await pingWeb(s, timeout: 6, prev: r)
             await WebGate.shared.release()
         }
+        if !r.ok, VODDoH.relayEndpoint != nil {
+            // ech-wk 中转最后一层（用户 Worker，WebSocket+ECH 抗 SNI 阻断）
+            let t0 = Date()
+            do {
+                let d = try await VODDoH.relayFetch(CMSAPI.probeURL(s) ?? URL(string: CMSAPI.normalize(s.api))!, timeout: 8)
+                let pg = try CMSParser.parse(d, sourceID: s.id)
+                if !pg.items.isEmpty || !pg.categories.isEmpty || pg.total > 0 {
+                    VODLog.i("检测", "\(s.name)：ech-wk 中转救回（\(VODLog.ms(t0)) ms）")
+                    return Ping(ok: true, ms: r.ms + VODLog.ms(t0), total: max(pg.total, pg.items.count),
+                                message: "", noSearch: s.searchUnsupported, rescued: true)
+                }
+            } catch {
+                VODLog.w("检测", "\(s.name)：ech-wk 中转也失败（\(describe(error))）")
+            }
+        }
         return r
     }
 
