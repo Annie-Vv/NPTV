@@ -363,17 +363,72 @@ enum MediaURL {
 // MARK: 苹果CMS v10 接口
 
 enum CMSAPI {
-    /// 接口地址规范化：去空格、修正 at/josn 拼写、折叠路径里的双斜杠（//api.php 这类）
+    /// 接口地址规范化：剥离零宽 / 控制字符和空格、修正 at/josn 拼写、折叠路径里的双斜杠
+    /// （//api.php 这类）、非 ASCII 字符百分号编码。
+    /// 注意内嵌地址（gh-proxy.com/https://raw… 这类代理地址）：路径里含 ":/" 时绝不折叠双斜杠，
+    /// 以前无条件折叠会把内嵌的 https:// 改成 https:/，地址直接坏掉。
     static func normalize(_ s: String) -> String {
-        var t = String(s.filter { !$0.isWhitespace })
+        var t = ""
+        for sc in s.unicodeScalars {
+            let v = sc.value
+            // 控制字符、零宽字符、BOM、软连字符：复制粘贴时混进地址会让 URL 构造失败（-1000）
+            if v < 0x20 || v == 0x7F || (0x200B...0x200F).contains(v) || v == 0xFEFF || v == 0x00AD { continue }
+            t.unicodeScalars.append(sc)
+        }
+        t = String(t.filter { !$0.isWhitespace })
         t = t.replacingOccurrences(of: "at/josn", with: "at/json", options: .caseInsensitive)
         if let r = t.range(of: "://") {
             let head = String(t[..<r.upperBound])
             var tail = String(t[r.upperBound...])
-            while tail.contains("//") { tail = tail.replacingOccurrences(of: "//", with: "/") }
+            if !tail.contains(":/") {
+                while tail.contains("//") { tail = tail.replacingOccurrences(of: "//", with: "/") }
+            }
             t = head + tail
         }
-        return t
+        // 非 ASCII（中文路径等）百分号编码，否则 URL(string:) 返回 nil
+        var out = ""
+        for sc in t.unicodeScalars {
+            if sc.value > 0x7E {
+                for b in String(sc).utf8 { out += String(format: "%%%02X", b) }
+            } else {
+                out.unicodeScalars.append(sc)
+            }
+        }
+        return out
+    }
+
+    /// 这个源的地址其实是 TVBox 配置地址（旧版本误存进影视源列表的 easytv.jpg 等），不是影视源接口
+    static func isConfigSource(_ s: VODSource) -> Bool {
+        !s.isT4 && TVBoxConfig.looksLikeConfig(normalize(s.api))
+    }
+
+    /// 一键检测去重键：同一采集站的变体地址只测一次。
+    /// 主机去掉 www/cj/api/collect/caiji 等常见前缀取主域；路径取规范族
+    /// （去尾斜杠、/at/json|xml、/from/*，api.php/provide/vod 统一）；CMS 源忽略 ext。
+    /// type 4 的 ext 会影响返回内容，保留在键里。
+    static func dedupeKey(_ s: VODSource) -> String {
+        let api = normalize(s.api)
+        if s.isT4 { return "t4|" + api.lowercased() + "|" + s.ext }
+        if isConfigSource(s) { return "config|" + api.lowercased() }
+        guard let c = URLComponents(string: api), let host0 = c.host?.lowercased(), !host0.isEmpty else {
+            return "raw|" + api.lowercased()
+        }
+        var labels = host0.split(separator: ".").map(String.init)
+        let prefixes: Set<String> = ["www", "cj", "api", "collect", "caiji", "apicj", "zy", "vod", "m"]
+        while labels.count > 2, let first = labels.first, prefixes.contains(first) { labels.removeFirst() }
+        var host = labels.joined(separator: ".")
+        if let port = c.port, port != 80, port != 443 { host += ":\(port)" }
+        var path = c.path.lowercased()
+        while path.hasSuffix("/") { path = String(path.dropLast()) }
+        // /from/线路名 是同一接口的不同线路入口，去掉
+        if let r = path.range(of: "/from/") { path = String(path[..<r.lowerBound]) }
+        for suf in ["/at/json", "/at/xml"] where path.hasSuffix(suf) { path = String(path.dropLast(suf.count)) }
+        let family: String
+        if path.contains("api.php/provide/vod") { family = "api.php/provide/vod" }
+        else if path.contains("provide/vod") { family = "provide/vod" }
+        else if path.contains("api.php/app") { family = "api.php/app" }
+        else { family = path }
+        return "cms|" + host + "|" + family
     }
 
     /// 本地回环地址（TVBox 配置里的 127.0.0.1 本地代理，iOS 上没有这个服务，用不了）
@@ -422,6 +477,13 @@ enum CMSAPI {
     static func classURL(_ s: VODSource) -> URL? {
         if s.isT4 { return t4(s, [("filter", "true")]) }
         return url(s.api, [("ac", "list")])
+    }
+
+    /// 一键检测的轻量探测地址：JSON 用 ac=list（分类，几 KB），XML 用 ac=videolist
+    /// （XML 接口不认 ac=list，以前 XML 源检测参数就是错的），type 4 用首页。
+    static func probeURL(_ s: VODSource) -> URL? {
+        if s.isT4 { return t4(s, [("filter", "true")]) }
+        return url(s.api, [("ac", isXML(s) ? "videolist" : "list")])
     }
 
     /// 带海报和剧集的列表（JSON 用 ac=detail，XML 用 ac=videolist）

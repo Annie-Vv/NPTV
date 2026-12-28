@@ -144,15 +144,17 @@ final class VODStore: ObservableObject {
         for s in targets where !testing.contains(s.id) {
             testing.insert(s.id)
             Task {
-                let p = await VODService.ping(s)
+                let p = await VODService.ping(s, checkSearch: true)
                 self.status[s.id] = p
                 self.testing.remove(s.id)
             }
         }
     }
 
-    /// 一键检测：并发（最多 8 个）检测所有源的列表和搜索，结果写进 status。
-    /// 相同接口地址的重复源只测一次，结果复用（以前重复源各测一遍，白占并发）。
+    /// 一键检测：单请求探测（不做搜索检测），两轮。
+    /// 去重：同一采集站变体地址（www/cj/api 前缀、尾斜杠、/at/json、/from/*、ext 差异）只测一次复用。
+    /// 第一轮并发 12、每源 6 秒；超时 / 网页 / HTTP 403·409 / TLS 的进第二轮备用通道
+    /// （okhttp UA + http/https 翻转）并发 6 再试一次。配置型旧源不发请求直接标记。
     func checkAll() {
         guard !checking, !sources.isEmpty else { return }
         checking = true
@@ -161,47 +163,94 @@ final class VODStore: ObservableObject {
         var groups: [String: [VODSource]] = [:]
         var reps: [VODSource] = []
         for s in targets {
-            let k = CMSAPI.normalize(s.api).lowercased() + "|" + s.ext + "|" + s.kind.rawValue
+            let k = CMSAPI.dedupeKey(s)
             if groups[k] == nil { reps.append(s) }
             groups[k, default: []].append(s)
         }
         let dupCount = targets.count - reps.count
-        VODLog.i("检测", "一键检测 \(targets.count) 个影视源" + (dupCount > 0 ? "（\(dupCount) 个重复接口复用结果）" : ""))
+        VODService.resetTimeoutLog()
+        VODLog.i("检测", "一键检测 \(targets.count) 个影视源，去重后实际请求 \(reps.count) 个"
+                 + (dupCount > 0 ? "（\(dupCount) 个同站变体复用结果）" : ""))
         let t0 = Date()
         Task {
+            // 第一轮：并发 12
+            var first: [UUID: VODService.Ping] = [:]
             await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                 var it = reps.makeIterator()
-                func add(_ s: VODSource) {
-                    g.addTask { (s, await VODService.ping(s, checkSearch: true)) }
-                }
-                for _ in 0..<8 { if let s = it.next() { add(s) } }
-                for await r in g {
-                    let (s, p) = r
-                    await MainActor.run {
-                        self.checked(s, p)
-                        let k = CMSAPI.normalize(s.api).lowercased() + "|" + s.ext + "|" + s.kind.rawValue
-                        for d in groups[k] ?? [] where d.id != s.id {
-                            self.status[d.id] = p
-                            self.testing.remove(d.id)
-                            VODLog.i("检测", "\(d.name)：与「\(s.name)」相同接口，复用检测结果")
-                        }
+                func add(_ s: VODSource) { g.addTask { (s, await VODService.pingFirst(s)) } }
+                for _ in 0..<12 { if let s = it.next() { add(s) } }
+                for await (s, p) in g {
+                    first[s.id] = p
+                    if p.ok {
+                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.noSearch ? " · 不支持搜索" : ""))
+                    } else if VODService.altEligible(p.message) {
+                        VODLog.w("检测", "\(s.name)：第一轮失败（\(p.message)），待备用通道重试")
+                    } else {
+                        VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
                     }
                     if let n = it.next() { add(n) }
                 }
             }
-            let bad = self.deadSources.count
-            VODLog.i("检测", "完成：\(targets.count - bad) 个可用，\(bad) 个失效 · \(VODLog.ms(t0)) ms")
+            let firstOK = first.values.filter { $0.ok }.count
+            // 第二轮：备用通道并发 6
+            let retry = reps.filter { s in
+                guard let p = first[s.id] else { return false }
+                return !p.ok && VODService.altEligible(p.message)
+            }
+            var final = first
+            if !retry.isEmpty {
+                VODLog.i("检测", "备用通道重试 \(retry.count) 个（okhttp UA + http/https 翻转）")
+                await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
+                    var it = retry.makeIterator()
+                    func add(_ s: VODSource) {
+                        let f = first[s.id]!
+                        g.addTask { (s, await VODService.pingAlt(s, first: f)) }
+                    }
+                    for _ in 0..<6 { if let s = it.next() { add(s) } }
+                    for await (s, p) in g {
+                        final[s.id] = p
+                        if let n = it.next() { add(n) }
+                    }
+                }
+            }
+            let rescued = final.values.filter { $0.rescued }.count
+            // 写状态：重复源复用代表源结果
+            for s in reps {
+                guard let p = final[s.id] else { continue }
+                self.status[s.id] = p
+                self.testing.remove(s.id)
+                for d in groups[CMSAPI.dedupeKey(s)] ?? [] where d.id != s.id {
+                    self.status[d.id] = p
+                    self.testing.remove(d.id)
+                    VODLog.i("检测", "\(d.name)：与「\(s.name)」同站接口，复用检测结果")
+                }
+            }
+            // 汇总：按全部源计数，失效按原因拆
+            var okCount = 0
+            var reasons: [String: Int] = [:]
+            for s in targets {
+                guard let p = self.status[s.id] else { continue }
+                if p.ok { okCount += 1 } else { reasons[Self.reasonKey(p.message), default: 0] += 1 }
+            }
+            let reasonText = ["超时", "返回网页", "HTTP 错误", "TLS 失败", "配置地址", "没有影片", "其他"]
+                .compactMap { k in reasons[k].map { "\(k) \($0)" } }
+                .joined(separator: "、")
+            VODLog.i("检测", "完成：\(okCount) 个可用，\(targets.count - okCount) 个失效"
+                     + (reasonText.isEmpty ? "" : "（\(reasonText)）")
+                     + " · 第一轮可用 \(firstOK)/\(reps.count)，备用通道救回 \(rescued) 个"
+                     + " · \(VODLog.ms(t0)) ms")
             self.checking = false
         }
     }
 
-    private func checked(_ s: VODSource, _ p: VODService.Ping) {
-        status[s.id] = p
-        testing.remove(s.id)
-        if p.ok {
-            VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.noSearch ? " · 不支持搜索" : ""))
-        } else {
-            VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
+    private static func reasonKey(_ message: String) -> String {
+        switch message {
+        case "timeout": return "超时"
+        case "html": return "返回网页"
+        case "tls": return "TLS 失败"
+        case "config": return "配置地址"
+        case "empty": return "没有影片"
+        default: return message.hasPrefix("HTTP") ? "HTTP 错误" : "其他"
         }
     }
 

@@ -326,9 +326,15 @@ enum VODErrorText {
     }
 
     static func ping(_ p: VODService.Ping) -> String {
-        if p.ok { return p.noSearch ? "\(p.ms) ms · " + L("不支持搜索") : "\(p.ms) ms" }
+        if p.ok {
+            var t = "\(p.ms) ms"
+            if p.rescued { t += " · " + L("备用通道") }
+            if p.noSearch { t += " · " + L("不支持搜索") }
+            return t
+        }
         switch p.message {
         case "timeout": return L("超时")
+        case "config": return L("配置地址，非影视源")
         case "empty": return L("没有影片")
         case "unreadable": return L("格式不支持")
         case "html": return L("返回网页")
