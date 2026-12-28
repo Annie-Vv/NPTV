@@ -210,8 +210,12 @@ final class VODStore: ObservableObject {
             try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
             // DoH 预解析：三家国内 DoH 竞速批量解析全部主机，IP 池进缓存
             self.checkPhase = L("DoH 解析")
-            let hosts = reps.compactMap { URL(string: CMSAPI.normalize($0.api))?.host }
-            let pre = await VODDoH.prewarm(hosts)
+            let targets: [(host: String, scheme: String, port: Int)] = reps.compactMap {
+                guard let u = URL(string: CMSAPI.normalize($0.api)), let h = u.host else { return nil }
+                let scheme = u.scheme?.lowercased() ?? "https"
+                return (h, scheme, u.port ?? (scheme == "https" ? 443 : 80))
+            }
+            let pre = await VODDoH.prewarm(targets)
             VODLog.i("检测", "DoH 预解析 \(pre.ok)/\(pre.total) 个主机成功 · \(pre.ms) ms（阿里/腾讯/360 竞速）")
             // 流水线：并发 6 条单源链（第一轮5s→备用5s→网页6s，HTML 直达网页），
             // 失败源立即进兜底与第一轮并行，不再三轮串行等全部完成。错峰 75ms。
