@@ -1,13 +1,13 @@
 {
-  "version": "2.0.8",
-  "build": 49,
-  "minBuild": 49,
+  "version": "2.0.6",
+  "build": 50,
+  "minBuild": 50,
   "force": true,
-  "notes": "• 2.0.8 (49)：分享页打不开时交给解析接口兜底",
+  "notes": "• 2.0.6 (50)：退回 2.0.6 版本代码",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-53/NPTV-unsigned.ipa",
-  "size": 48524612,
-  "sha256": "a9b405023ee1c0f84d396b06fccff802d8f33527c34b9afa8a727bcebd834bfc",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-54/NPTV-unsigned.ipa",
+  "size": 48513908,
+  "sha256": "6dc556e93107af1e637a7e186684bea500d66903e50ec78126337b875485bcb0",
   "mirrors": [],
   "date": "2026-12-28"
 }
