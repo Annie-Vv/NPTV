@@ -159,7 +159,7 @@ enum VODService {
 
     /// 通道模式：检测三轮分开走（第一轮只用记忆通道、第二轮备用、第三轮网页），
     /// 浏览路径一口气走完记忆→备用→网页，检测与浏览行为一致（2.0.9 检测可用点进去超时就是因为不一致）。
-    enum PageMode { case first, alt, web, browse, browseAlt }
+    enum PageMode { case first, alt, web, doh, browse, browseAlt }
 
     private static func page(_ s: VODSource, _ url: URL?, timeout: TimeInterval = 12,
                              headers: [String: String] = [:], mode: PageMode = .browse) async throws -> VODPage {
@@ -177,6 +177,20 @@ enum VODService {
                 if ch.scheme == "http", let hu = httpURL(base) { start = hu }
                 else if ch.scheme == "https", base.scheme?.lowercased() == "http", let fu = flippedSchemeURL(base) { start = fu }
                 if ch.ua == "okhttp" { startUA = altUserAgent; startKind = "okhttp" }
+            }
+        }
+        if mode == .doh {
+            let pg = try await dohPage(s, base, timeout: timeout)
+            await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "doh")
+            return pg
+        }
+        if (mode == .browse || mode == .first),
+           let ch = await VODHostMemo.shared.channel(base.host), ch.ua == "doh" {
+            do {
+                return try await dohPage(s, base, timeout: timeout)
+            } catch {
+                if let h = base.host { VODDoH.invalidate(host: h) }
+                VODLog.w("接口", "\(s.name)：DoH-IP 记忆通道失效（\(describe(error))），回退直连")
             }
         }
         if mode == .web {
@@ -210,6 +224,15 @@ enum VODService {
                     VODLog.w("接口", "\(s.name)：备用通道也失败（\(describe(error))），试网页通道")
                 }
             } else if mode == .browseAlt { throw error }
+            // DoH-IP 通道：绕开污染 DNS 直连真实 IP（SNI/证书按原主机名）
+            do {
+                let pg = try await dohPage(s, base, timeout: min(max(timeout, 5), 8))
+                await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "doh")
+                VODLog.i("接口", "\(s.name)：DoH-IP 通道救回，已记住该主机通道")
+                return pg
+            } catch {
+                VODLog.w("接口", "\(s.name)：DoH-IP 通道也失败（\(describe(error))），试网页通道")
+            }
             // 网页通道：WKWebView 加载原地址过 JS 挑战
             let pg = try await webPage(s, base, timeout: max(timeout, 10))
             await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "web")
@@ -226,6 +249,22 @@ enum VODService {
         } else if scheme == "https", low.hasPrefix("http://") {
             postFix(s, api: "https://" + String(s.api.dropFirst("http://".count)))
         }
+    }
+
+    /// DoH-IP 通道取数并解析（跳转同主机跟随在 VODDoH 内处理，跨主机拒绝）
+    private static func dohPage(_ s: VODSource, _ u: URL, timeout: TimeInterval) async throws -> VODPage {
+        let d = try await VODDoH.fetch(u, timeout: timeout)
+        if let target = htmlRedirect(d, base: u), target.absoluteString != u.absoluteString,
+           target.host?.lowercased() == u.host?.lowercased(),
+           let d2 = try? await VODDoH.fetch(target, timeout: min(timeout, 5)), d2.count < 524288 {
+            var pg = try CMSParser.parse(d2, sourceID: s.id)
+            if s.isT4 { pg = t4Fix(pg) }
+            return pg
+        }
+        var pg = try CMSParser.parse(d, sourceID: s.id)
+        if s.isT4 { pg = t4Fix(pg) }
+        VODLog.i("接口", "\(s.name)：DoH-IP 通道 \(pg.items.count) 部 · 分类 \(pg.categories.count) 个 · 共 \(pg.total)")
+        return pg
     }
 
     /// 网页通道取数并解析
@@ -377,6 +416,8 @@ enum VODService {
         var rescued = false
         /// 第三轮网页通道（WKWebView）救回来的
         var webRescued = false
+        /// DoH-IP 通道（绕污染 DNS 直连真实 IP）救回来的
+        var dohRescued = false
     }
 
     /// 备用通道 UA：TVBox / 安卓采集客户端就是这个，很多采集站 WAF 放行它、拦 Safari UA
@@ -394,18 +435,8 @@ enum VODService {
     /// 只有返回了但完全没数据时才用 ac=detail 兜底一次；超时 / 网页 / TLS / HTTP 错误不兜底
     /// （以前每源还要再做 ac=detail 搜索检测，70–146 KB，一键检测大半时间耗在这上面）。
     private static func probeOnce(_ s: VODSource, timeout: TimeInterval, mode: PageMode) async throws -> VODPage {
-        // 轻量探测：Range 只取前 16KB（分类列表通常 6-13KB），不支持 Range 的服务器返回全量也不影响解析；
-        // 截断导致解析失败时全量重取一次，保证准确性不打折
-        var p: VODPage
-        do {
-            p = try await withTimeout(timeout + 0.5) {
-                try await page(s, CMSAPI.probeURL(s), timeout: timeout,
-                               headers: mode == .web ? [:] : ["Range": "bytes=0-16383"], mode: mode)
-            }
-        } catch VODError.unreadable {
-            p = try await withTimeout(timeout + 0.5) {
-                try await page(s, CMSAPI.probeURL(s), timeout: timeout, mode: mode)
-            }
+        var p = try await withTimeout(timeout + 0.5) {
+            try await page(s, CMSAPI.probeURL(s), timeout: timeout, mode: mode)
         }
         if p.categories.isEmpty && p.items.isEmpty && p.total <= 0, !s.isT4, !CMSAPI.isXML(s) {
             p = try await withTimeout(timeout + 0.5) {
@@ -462,60 +493,92 @@ enum VODService {
         }
     }
 
-    /// DoH 诊断：双/三超时主机查 dns.google A 记录，区分 DNS 问题还是路由/IP 不通（只诊断不 pin IP）
+    /// DoH 诊断：用国内 DoH（阿里/腾讯/360 竞速）查 A 记录，区分 DNS 与路由问题。
+    /// dns.google 直连超时已弃用。
     static func dohDiagnose(_ s: VODSource) async {
         guard let host = URL(string: CMSAPI.normalize(s.api))?.host?.lowercased() else { return }
-        var comps = URLComponents(string: "https://dns.google/resolve")!
-        comps.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
-        guard let u = comps.url else { return }
-        do {
-            let d = try await get(u, timeout: 5, headers: ["Accept": "application/dns-json"]).0
-            let obj = try JSONSerialization.jsonObject(with: d) as? [String: Any]
-            let answers = (obj?["Answer"] as? [[String: Any]]) ?? []
-            let ips = answers.compactMap { $0["data"] as? String }.filter { $0.contains(".") && !$0.contains(" ") }
-            if ips.isEmpty {
-                VODLog.w("诊断", "\(s.name) \(host)：DoH 解析不到 A 记录 → DNS/域名问题")
-            } else {
-                VODLog.w("诊断", "\(s.name) \(host)：DoH 解析到 \(ips.count) 个 IP（首个 \(ips[0])）但连不上 → 路由/IP 层不通（运营商或网络拦截）")
-            }
-        } catch {
-            VODLog.w("诊断", "\(s.name) \(host)：DoH 查询失败（\(describe(error))），无法区分 DNS 与路由")
+        let ips = await VODDoH.resolve(host, force: true)
+        if ips.isEmpty {
+            VODLog.w("诊断", "\(s.name) \(host)：国内 DoH 也解析不到 A 记录 → 域名本身问题")
+        } else {
+            VODLog.w("诊断", "\(s.name) \(host)：DoH 解析到 \(ips.count) 个 IP（首个 \(ips[0])）但直连/IP 都连不上 → IP 层也被封，只能靠 VPN/服务器中转")
         }
     }
 
-    /// 网页通道并发闸门（最多 3 个 WKWebView 同时跑），简单计数+轮询，避免 continuation 复杂度
+    /// 网页通道并发闸门（最多 3 个 WKWebView 同时跑）
     actor WebGate {
         static let shared = WebGate()
         private var running = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
         func acquire() async {
-            while running >= 3 { try? await Task.sleep(nanoseconds: 200_000_000) }
+            if running < 3 { running += 1; return }
+            await withCheckedContinuation { waiters.append($0) }
             running += 1
         }
-        func release() { running = max(0, running - 1) }
+        func release() {
+            running -= 1
+            if !waiters.isEmpty { waiters.removeFirst().resume() }
+        }
     }
 
-    /// 单源流水线：第一轮失败立即进备用/网页，不等全部源第一轮跑完（三轮串行太慢）。
-    /// HTML 挑战跳过备用直达网页；TLS/HTTP 5xx 不进网页浪费时间；超时走备用→网页。
-    /// 超时按实测分布收紧：可用源多在 1-3 秒，第一轮/备用 5 秒、网页 6 秒。
+    /// DoH-IP 轮：三家 DoH 竞速解析 + IP 池错峰竞速直连，救回即持久化通道记忆
+    static func pingDoH(_ s: VODSource, timeout: TimeInterval = 5, prev: Ping) async -> Ping {
+        let t0 = Date()
+        do {
+            let p = try await probeOnce(s, timeout: timeout, mode: .doh)
+            VODLog.i("检测", "\(s.name)：DoH-IP 通道救回（直连 \(prev.message)，DoH-IP \(VODLog.ms(t0)) ms），已记住通道")
+            return Ping(ok: true, ms: prev.ms + VODLog.ms(t0), total: max(p.total, p.items.count), message: "",
+                        noSearch: s.searchUnsupported, rescued: true, dohRescued: true)
+        } catch {
+            let m = describe(error)
+            VODLog.w("检测", "\(s.name)：DoH-IP 通道也失败（\(m)）")
+            return Ping(ok: false, ms: prev.ms + VODLog.ms(t0), total: 0, message: m)
+        }
+    }
+
+    /// 单源流水线（分层并行兜底）：直连与 DoH-IP 并行竞速——直连 2.8 秒未回即启动
+    /// DoH-IP，不串行干等；都失败再备用（翻转+okhttp）→网页。HTML 直达 DoH-IP/网页。
+    /// 无 VPN 直连被污染时 DoH-IP 是主力；开 VPN 直连快则直连先胜、DoH 任务取消。
     static func pingChain(_ s: VODSource) async -> Ping {
-        // 已知网页通的主机直接走网页通道，不先失败一遍
-        if let ch = await VODHostMemo.shared.channel(URL(string: CMSAPI.normalize(s.api))?.host), ch.ua == "web" {
+        let host = URL(string: CMSAPI.normalize(s.api))?.host
+        if let ch = await VODHostMemo.shared.channel(host), ch.ua == "doh" {
+            let r = await pingDoH(s, timeout: 5, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
+            if r.ok { return r }
+            if let h = host { VODDoH.invalidate(host: h) }
+        }
+        if let ch = await VODHostMemo.shared.channel(host), ch.ua == "web" {
             await WebGate.shared.acquire()
             let r = await pingWeb(s, timeout: 6, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
             await WebGate.shared.release()
             if r.ok { return r }
         }
-        var r = await pingFirst(s, timeout: 4)
-        if r.ok || !altEligible(r.message) { return r }
-        if r.message == "html" {
-            await WebGate.shared.acquire()
-            r = await pingWeb(s, timeout: 6, prev: r)
-            await WebGate.shared.release()
-            return r
+        if CMSAPI.isConfigSource(s) { return await pingFirst(s, timeout: 5) }
+        // 直连 ∥ 延迟启动 DoH-IP 竞速
+        var firstFail: Ping? = nil
+        var dohFail: Ping? = nil
+        let raced: Ping? = await withTaskGroup(of: Ping.self) { g in
+            g.addTask { await pingFirst(s, timeout: 5) }
+            g.addTask {
+                try? await Task.sleep(nanoseconds: 2_800_000_000)
+                if Task.isCancelled { return Ping(ok: false, ms: 0, total: 0, message: "cancelled") }
+                return await pingDoH(s, timeout: 5, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
+            }
+            var winner: Ping? = nil
+            for await r in g {
+                if r.ok { winner = r; g.cancelAll(); break }
+                if r.dohRescued || r.message != "cancelled" && dohFail == nil && firstFail != nil { dohFail = r }
+                else if firstFail == nil { firstFail = r }
+                else { dohFail = r }
+            }
+            return winner
         }
-        r = await pingAlt(s, timeout: 5, first: r)
-        if r.ok { return r }
-        // TLS/HTTP 错误网页通道也救不了（证书/服务器问题），只有超时/网页才进网页轮
+        if let raced { return raced }
+        var r = firstFail ?? dohFail ?? Ping(ok: false, ms: 0, total: 0, message: "timeout")
+        if !altEligible(r.message) { return r }
+        if r.message != "html" {
+            r = await pingAlt(s, timeout: 5, first: r)
+            if r.ok { return r }
+        }
         if r.message == "timeout" || r.message == "html" {
             await WebGate.shared.acquire()
             r = await pingWeb(s, timeout: 6, prev: r)
