@@ -14,15 +14,6 @@ final class VODStore: ObservableObject {
     @Published var autoNext = true { didSet { save() } }
     /// 自动跳过插播广告
     @Published var skipAds = true { didSet { save() } }
-    /// 详情页选定的解析接口（url；空 = 自动按顺序试）
-    @Published var preferredParseURL = "" { didSet { save() } }
-    /// 播放用的解析接口顺序：选定的排第一，其余按原顺序兜底
-    var orderedParses: [VODParse] {
-        let on = parses.filter { $0.enabled }
-        guard !preferredParseURL.isEmpty,
-              let i = on.firstIndex(where: { $0.url == preferredParseURL }) else { return on }
-        var r = on; let p = r.remove(at: i); r.insert(p, at: 0); return r
-    }
     /// 测速结果（不保存）
     @Published var status: [UUID: VODService.Ping] = [:]
     @Published var testing = Set<UUID>()
@@ -46,7 +37,6 @@ final class VODStore: ObservableObject {
         if let s = ud.string(forKey: "vodCur"), let id = UUID(uuidString: s) { currentSourceID = id }
         autoNext = ud.object(forKey: "vodAutoNext") as? Bool ?? true
         skipAds = ud.object(forKey: "vodSkipAds") as? Bool ?? true
-        preferredParseURL = ud.string(forKey: "vodPrefParse") ?? ""
         if currentSourceID == nil || !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
             currentSourceID = enabledSources.first?.id
         }
@@ -84,7 +74,6 @@ final class VODStore: ObservableObject {
         ud.set(autoNext, forKey: "vodAutoNext")
         ud.removeObject(forKey: "vodAccel")   // 1.8.2 的“秒播加速”开关已取消
         ud.set(skipAds, forKey: "vodSkipAds")
-        ud.set(preferredParseURL, forKey: "vodPrefParse")
     }
 
     /// 播放进度每 5 秒写一次，单独存（不必每次把源列表也编码一遍）

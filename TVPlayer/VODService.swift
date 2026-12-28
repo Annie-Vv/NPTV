@@ -345,7 +345,7 @@ enum VODService {
         let t4Parse = source?.isT4 == true
         // 和 TVBox 一样：只有 VIP 线路（flag 在 qq / iqiyi / mgtv / youku … 列表里）、官方站网页、远程爬虫 parse=1 才用解析接口；
         // 采集站自己 CDN 的分享页（share/… / index.html）不管探测是 404、超时还是连接中断，都不交给解析接口
-        let mayParse = official || t4Parse || OfficialSite.isVIPFlag(flag) || parses.contains { $0.enabled }
+        let mayParse = official || t4Parse || OfficialSite.isVIPFlag(flag)
         if !official {
             VODLog.i("地址", "不是直链，先探测：\(VODLog.short(url))")
             if let u = URL(string: url), url.lowercased().hasPrefix("http") {
@@ -370,7 +370,7 @@ enum VODService {
                     }
                     if !mayParse {
                         // 采集站分享页打不开（超时 / 连接中断 / TLS / 5xx）：这条线路失败，交给换线路，不试解析接口
-                        VODLog.w("地址", "采集站分享页打不开，且没有可用的解析接口")
+                        VODLog.w("地址", "采集站分享页打不开，不交给解析接口（只有 VIP 线路才用解析）")
                         return .failed(describe(error) == "timeout" ? L("超时") : describe(error))
                     }
                 }
