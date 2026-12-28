@@ -65,7 +65,7 @@ struct VODSourcesView: View {
                             }
                             .font(.caption.weight(.semibold))
                             Button { vod.checkAll() } label: {
-                                Label(vod.checking || !vod.testing.isEmpty ? L("检测中…") : L("一键检测"), systemImage: "stethoscope").font(.caption.weight(.semibold))
+                                Label(vod.checking ? "\(vod.checkPhase) \(vod.checkDone)/\(vod.checkTotal)" : L("一键检测"), systemImage: "stethoscope").font(.caption.weight(.semibold).monospacedDigit())
                             }
                             .disabled(vod.checking || !vod.testing.isEmpty || selectingSources)
                         }
@@ -259,14 +259,15 @@ struct VODSourcesView: View {
                 Text(s.api).font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
-            if vod.testing.contains(s.id) {
-                ProgressView().scaleEffect(0.8)
-            } else if let p = vod.status[s.id] {
+            if let p = vod.status[s.id] {
+                if vod.testing.contains(s.id) { ProgressView().scaleEffect(0.7) }
                 VStack(alignment: .trailing, spacing: 1) {
                     Text(VODErrorText.ping(p)).font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundColor(p.ok ? (p.ms < 1500 ? .green : .orange) : .red)
                     if p.ok && p.total > 0 { Text(LF("%@ 部", "\(p.total)")).font(.caption2).foregroundColor(.secondary) }
                 }
+            } else if vod.testing.contains(s.id) {
+                ProgressView().scaleEffect(0.8)
             }
             Toggle("", isOn: Binding(get: { s.enabled }, set: { _ in vod.toggle(s) })).labelsHidden()
                 .disabled(selectingSources)
