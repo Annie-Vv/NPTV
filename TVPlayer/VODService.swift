@@ -483,20 +483,15 @@ enum VODService {
         }
     }
 
-    /// 网页通道并发闸门（最多 3 个 WKWebView 同时跑）
+    /// 网页通道并发闸门（最多 3 个 WKWebView 同时跑），简单计数+轮询，避免 continuation 复杂度
     actor WebGate {
         static let shared = WebGate()
         private var running = 0
-        private var waiters: [CheckedContinuation<Void, Never>] = []
         func acquire() async {
-            if running < 3 { running += 1; return }
-            await withCheckedContinuation { waiters.append($0) }
+            while running >= 3 { try? await Task.sleep(nanoseconds: 200_000_000) }
             running += 1
         }
-        func release() {
-            running -= 1
-            if !waiters.isEmpty { waiters.removeFirst().resume() }
-        }
+        func release() { running = max(0, running - 1) }
     }
 
     /// 单源流水线：第一轮失败立即进备用/网页，不等全部源第一轮跑完（三轮串行太慢）。
