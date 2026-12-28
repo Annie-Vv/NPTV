@@ -189,18 +189,38 @@ enum VODPreflight {
     }
 }
 
-/// 这次运行里 https 证书 / TLS 失败、改用 http 成功的主机（同一主机后面的请求直接走 http）
+/// 每主机可用通道记忆（持久化到 UserDefaults）：scheme（http/https）+ UA 类型（safari/okhttp/web）。
+/// 2.0.9 教训：备用通道救回的 http 主机只记在内存、重启就忘，浏览路径还不走备用通道，
+/// 检测说可用、点进去照样先超时。救回一次就落盘，重启后直接走对的通道。
 actor VODHostMemo {
     static let shared = VODHostMemo()
-    private var httpHosts = Set<String>()
+    private var channels: [String: String] = [:]   // host -> "http|okhttp"
+    private let key = "vodHostChannels"
+    private var loaded = false
 
-    func prefersHTTP(_ host: String?) -> Bool {
-        guard let h = host?.lowercased() else { return false }
-        return httpHosts.contains(h)
+    private func load() {
+        if loaded { return }
+        loaded = true
+        if let d = UserDefaults.standard.data(forKey: key),
+           let m = try? JSONDecoder().decode([String: String].self, from: d) { channels = m }
     }
-
-    func markHTTP(_ host: String?) {
-        guard let h = host?.lowercased() else { return }
-        httpHosts.insert(h)
+    private func save() {
+        if let d = try? JSONEncoder().encode(channels) { UserDefaults.standard.set(d, forKey: key) }
     }
+    /// 返回 (scheme, uaKind)，没记过返回 nil
+    func channel(_ host: String?) -> (scheme: String, ua: String)? {
+        load()
+        guard let h = host?.lowercased(), let v = channels[h] else { return nil }
+        let parts = v.split(separator: "|").map(String.init)
+        guard parts.count == 2 else { return nil }
+        return (parts[0], parts[1])
+    }
+    func mark(_ host: String?, scheme: String, ua: String) {
+        load()
+        guard let h = host?.lowercased(), !h.isEmpty else { return }
+        let v = scheme + "|" + ua
+        if channels[h] != v { channels[h] = v; save() }
+    }
+    func prefersHTTP(_ host: String?) -> Bool { channel(host)?.scheme == "http" }
+    func markHTTP(_ host: String?) { mark(host, scheme: "http", ua: "safari") }
 }
