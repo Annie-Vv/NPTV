@@ -65,7 +65,7 @@ struct VODSourcesView: View {
                             }
                             .font(.caption.weight(.semibold))
                             Button { vod.checkAll() } label: {
-                                Label(vod.checking ? "\(vod.checkPhase) \(vod.checkDone)/\(vod.checkTotal)" : L("一键检测"), systemImage: "stethoscope").font(.caption.weight(.semibold).monospacedDigit())
+                                Label(vod.checking ? "\(vod.checkPhase) \(vod.checkDone)/\(vod.checkTotal) · 可用 \(vod.checkOK)" : L("一键检测"), systemImage: "stethoscope").font(.caption.weight(.semibold).monospacedDigit())
                             }
                             .disabled(vod.checking || !vod.testing.isEmpty || selectingSources)
                         }
