@@ -473,12 +473,56 @@ enum VODService {
         }
     }
 
-    /// 测试单个影视源（手动测速）：第一轮→备用→网页，与一键检测一致
+    /// 网页通道并发闸门（最多 3 个 WKWebView 同时跑）
+    actor WebGate {
+        static let shared = WebGate()
+        private var running = 0
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func acquire() async {
+            if running < 3 { running += 1; return }
+            await withCheckedContinuation { waiters.append($0) }
+            running += 1
+        }
+        func release() {
+            running -= 1
+            if !waiters.isEmpty { waiters.removeFirst().resume() }
+        }
+    }
+
+    /// 单源流水线：第一轮失败立即进备用/网页，不等全部源第一轮跑完（三轮串行太慢）。
+    /// HTML 挑战跳过备用直达网页；TLS/HTTP 5xx 不进网页浪费时间；超时走备用→网页。
+    /// 超时按实测分布收紧：可用源多在 1-3 秒，第一轮/备用 5 秒、网页 6 秒。
+    static func pingChain(_ s: VODSource) async -> Ping {
+        // 已知网页通的主机直接走网页通道，不先失败一遍
+        if let ch = await VODHostMemo.shared.channel(URL(string: CMSAPI.normalize(s.api))?.host), ch.ua == "web" {
+            await WebGate.shared.acquire()
+            let r = await pingWeb(s, timeout: 6, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
+            await WebGate.shared.release()
+            if r.ok { return r }
+        }
+        var r = await pingFirst(s, timeout: 5)
+        if r.ok || !altEligible(r.message) { return r }
+        if r.message == "html" {
+            await WebGate.shared.acquire()
+            r = await pingWeb(s, timeout: 6, prev: r)
+            await WebGate.shared.release()
+            return r
+        }
+        r = await pingAlt(s, timeout: 5, first: r)
+        if r.ok { return r }
+        // TLS/HTTP 错误网页通道也救不了（证书/服务器问题），只有超时/网页才进网页轮
+        if r.message == "timeout" || r.message == "html" {
+            await WebGate.shared.acquire()
+            r = await pingWeb(s, timeout: 6, prev: r)
+            await WebGate.shared.release()
+        }
+        return r
+    }
+
+    /// 测试单个影视源（手动测速）：与一键检测同一条流水线
     static func ping(_ s: VODSource, timeout: TimeInterval = 8, checkSearch: Bool = false) async -> Ping {
         let t0 = Date()
-        var r = await pingFirst(s, timeout: timeout)
-        if !r.ok, altEligible(r.message) { r = await pingAlt(s, timeout: timeout, first: r) }
-        if !r.ok, altEligible(r.message) { r = await pingWeb(s, prev: r) }
+        var r = await pingChain(s)
         if r.ok, checkSearch, !s.searchUnsupported, s.searchable {
             do {
                 _ = try await withTimeout(6) { try await search(s, keyword: "爱", timeout: 5, mode: .browseAlt) }
