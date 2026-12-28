@@ -244,14 +244,14 @@ final class VODStore: ObservableObject {
                 return !p.ok && VODService.altEligible(p.message)
             }
             if !webRetry.isEmpty {
-                VODLog.i("检测", "网页通道重试 \(webRetry.count) 个（WKWebView，并发 2）")
+                VODLog.i("检测", "网页通道重试 \(webRetry.count) 个（WKWebView，并发 3；Safari 能开而 App 超时的主机靠这条通道）")
                 await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                     var it = webRetry.makeIterator()
                     func add(_ s: VODSource) {
                         let f = final[s.id]!
                         g.addTask { (s, await VODService.pingWeb(s, prev: f)) }
                     }
-                    for _ in 0..<2 { if let s = it.next() { add(s) } }
+                    for _ in 0..<3 { if let s = it.next() { add(s) } }
                     for await (s, p) in g {
                         final[s.id] = p
                         if let n = it.next() { add(n) }

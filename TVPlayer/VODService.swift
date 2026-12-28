@@ -9,13 +9,22 @@ enum VODService {
     static let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
     /// 独立的会话：不用系统缓存（接口内容经常变），每个主机并发不超过 6
+    /// ephemeral：无 cookie/缓存残留（WAF 挑战 cookie 污染会让后续请求一直被拦）；
+    /// waitsForConnectivity 必须关（开着会在无网/弱网时挂起等连接，看起来就是整段超时）；
+    /// 允许昂贵/受限网络（蜂窝/低数据模式下影视源也要能测）；multipath handover 让 Wi-Fi/蜂窝切换不断连。
+    /// 注：Safari 能打开而 URLSession 超时的主机（量子 cj.lziapi.com 实测），差异在 WebKit 通道
+    /// （Private Relay 只走 Safari、Happy Eyeballs IPv6 回退、HTTP3/TLS 指纹），这类靠网页通道兜底。
     static let session: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = URLSessionConfiguration.ephemeral
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
         c.urlCache = nil
         c.timeoutIntervalForRequest = 15
         c.timeoutIntervalForResource = 30
         c.httpMaximumConnectionsPerHost = 6
+        c.waitsForConnectivity = false
+        c.allowsExpensiveNetworkAccess = true
+        c.allowsConstrainedNetworkAccess = true
+        c.multipathServiceType = .handover
         return URLSession(configuration: c)
     }()
 
