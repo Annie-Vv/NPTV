@@ -3,7 +3,7 @@
   "build": 55,
   "minBuild": 55,
   "force": true,
-  "notes": "• 2.1.1 (55)",
+  "notes": "-修复部分已知问题",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-60/NPTV-unsigned.ipa",
   "size": 48616607,
