@@ -1,13 +1,13 @@
 {
-  "version": "2.0.7",
-  "build": 51,
-  "minBuild": 51,
+  "version": "2.0.8",
+  "build": 52,
+  "minBuild": 52,
   "force": true,
-    "notes": "-修复部分已知问题",
+  "notes": "• 2.0.8 (52)",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-55/NPTV-unsigned.ipa",
-  "size": 48521570,
-  "sha256": "9be2be9234c3c7dbc3b057a0b70e532d09e63a7dd434770d94a6c374edb58289",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-56/NPTV-unsigned.ipa",
+  "size": 48580703,
+  "sha256": "a0877bd303a21da5adb7e8d6b05e7b6164b753ad3a23fd26475e64a8598bb6ea",
   "mirrors": [],
   "date": "2026-12-28"
 }
