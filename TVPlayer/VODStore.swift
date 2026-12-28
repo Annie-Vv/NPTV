@@ -200,73 +200,53 @@ final class VODStore: ObservableObject {
         VODService.cancelBackground()
         VODLog.i("检测", "一键检测 \(targets.count) 个影视源，去重后实际请求 \(reps.count) 个"
                  + (dupCount > 0 ? "（\(dupCount) 个同站变体复用结果）" : "")
-                 + " · 第一轮并发 6/8 秒，备用、网页两轮兜底")
+                 + " · 直连∥DoH-IP 竞速，备用/网页兜底")
         let t0 = Date()
         checkTotal = targets.count
         checkDone = 0
         checkPhase = L("第一轮")
         checkOK = 0
-        // 5 秒预算：到点未确认的源标「确认中」后台继续，不阻塞检测完成与 UI
-        Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 5_500_000_000)
-            guard let self = self, self.checking else { return }
-            let done = self.checkDone
-            for s in reps where self.testing.contains(s.id) {
-                self.publish(s, VODService.Ping(ok: false, ms: 0, total: 0, message: "confirming"),
-                             groups: groups, final: false)
-            }
-            VODLog.i("检测", "5 秒结论：\(done)/\(reps.count) 已出结论，可用 \(self.checkOK)，其余转后台确认（备用/网页通道继续，确认完更新状态）")
-            self.checkPhase = ""
-            self.checking = false
-        }
         Task {
             try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
-            // 自适应并发流水线（AIMD）：起始 8，成功且快逐步升到 16，超时自动降到 6。
-            // 固定 12 已证明打爆用户网络、固定 6 对几百源太慢，必须按实时成功率调窗口。
+            // DoH 预解析：三家国内 DoH 竞速批量解析全部主机，IP 池进缓存
+            self.checkPhase = L("DoH 解析")
+            let hosts = reps.compactMap { URL(string: CMSAPI.normalize($0.api))?.host }
+            let pre = await VODDoH.prewarm(hosts)
+            VODLog.i("检测", "DoH 预解析 \(pre.ok)/\(pre.total) 个主机成功 · \(pre.ms) ms（阿里/腾讯/360 竞速）")
+            // 流水线：并发 6 条单源链（第一轮5s→备用5s→网页6s，HTML 直达网页），
+            // 失败源立即进兜底与第一轮并行，不再三轮串行等全部完成。错峰 75ms。
             self.checkPhase = L("检测中")
             var final: [UUID: VODService.Ping] = [:]
-            var window = 12.0
-            var peak = 12
-            var inflight = 0
             await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                 var it = reps.makeIterator()
                 var seq = 0
                 func add(_ s: VODSource) {
-                    let delay = UInt64(seq % 12) * 30_000_000
+                    let delay = UInt64(seq % 10) * 50_000_000
                     seq += 1
-                    inflight += 1
                     g.addTask {
                         if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
                         return (s, await VODService.pingChain(s))
                     }
                 }
-                while inflight < Int(window), let s = it.next() { add(s) }
+                for _ in 0..<10 { if let s = it.next() { add(s) } }
                 for await (s, p) in g {
-                    inflight -= 1
                     final[s.id] = p
                     self.publish(s, p, groups: groups, final: true)
                     self.checkDone += 1
+                    if p.ok { self.checkOK += 1 }
                     if p.ok {
-                        self.checkOK += 1
-                        if p.ms < 3000 { window = min(20, window + 0.5) }
-                    } else if p.message == "timeout" {
-                        window = max(8, window - 1)
-                    }
-                    peak = max(peak, Int(window))
-                    if p.ok {
-                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
+                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.dohRescued ? " · DoH-IP 通道" : p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
                     } else {
                         VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
                     }
-                    while inflight < Int(window), let n = it.next() { add(n) }
+                    if let n = it.next() { add(n) }
                 }
             }
-            VODLog.i("检测", "自适应并发峰值 \(peak)，结束窗口 \(Int(window))")
             let firstOK = final.values.filter { $0.ok && !$0.rescued }.count
-            let altRescued = final.values.filter { $0.rescued && !$0.webRescued }.count
+            let dohRescued = final.values.filter { $0.dohRescued }.count
+            let altRescued = final.values.filter { $0.rescued && !$0.webRescued && !$0.dohRescued }.count
             let webRescued = final.values.filter { $0.webRescued }.count
-            VODLog.i("检测", "流水线完成：第一轮直通 \(firstOK)，备用救回 \(altRescued)，网页救回 \(webRescued)，总耗时 \(VODLog.ms(t0)) ms"
-                     + (self.checking ? "" : "（含后台确认，5 秒时已先出结论）"))
+            VODLog.i("检测", "流水线完成：直连直通 \(firstOK)，DoH-IP 救回 \(dohRescued)，备用救回 \(altRescued)，网页救回 \(webRescued)，耗时 \(VODLog.ms(t0)) ms")
             // DoH 诊断：仍超时的主机区分 DNS 与路由问题
             let stillTimeout = reps.filter { final[$0.id]?.ok == false && final[$0.id]?.message == "timeout" }
             if !stillTimeout.isEmpty {
@@ -300,7 +280,7 @@ final class VODStore: ObservableObject {
                 .joined(separator: "、")
             VODLog.i("检测", "完成：\(okCount) 个可用，\(targets.count - okCount) 个失效"
                      + (reasonText.isEmpty ? "" : "（\(reasonText)）")
-                     + " · 第一轮直通 \(firstOK)/\(reps.count)，备用救回 \(altRescued)，网页通道救回 \(webRescued)"
+                     + " · 直连直通 \(firstOK)/\(reps.count)，DoH-IP 救回 \(dohRescued)，备用救回 \(altRescued)，网页通道救回 \(webRescued)"
                      + " · \(VODLog.ms(t0)) ms")
             self.checkPhase = ""
             self.checking = false
@@ -322,7 +302,7 @@ final class VODStore: ObservableObject {
     var deadSources: [VODSource] {
         sources.filter { s in
             guard let p = status[s.id] else { return false }
-            return !p.ok && p.message != "confirming"
+            return !p.ok
         }
     }
 
