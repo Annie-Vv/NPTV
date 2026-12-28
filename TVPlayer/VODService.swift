@@ -245,7 +245,7 @@ enum VODService {
         var d = try await get(u, timeout: timeout, headers: h, ua: ua).0
         if let target = htmlRedirect(d, base: u), target.absoluteString != u.absoluteString {
             VODLog.i("接口", "\(s.name)：接口返回跳转页，跟随到 \(VODLog.short(target))")
-            if let d2 = try? await get(target, timeout: min(timeout, 6), headers: h, ua: ua).0 { d = d2 }
+            if let d2 = try? await get(target, timeout: min(timeout, 6), headers: h, ua: ua).0, d2.count < 524288 { d = d2 }
         }
         do {
             var pg = try CMSParser.parse(d, sourceID: s.id)
@@ -288,6 +288,13 @@ enum VODService {
                   ["http", "https"].contains(u.scheme?.lowercased() ?? ""),
                   let host = u.host, !host.isEmpty,
                   u.absoluteString != base.absoluteString else { continue }
+            // 只跟随同站/同主域跳转：天翼/789 的跳转页指向 baidu.com，曾白下载 1.8MB 首页两次
+            let baseHost = base.host?.lowercased() ?? ""
+            func root(_ h: String) -> String { h.split(separator: ".").suffix(2).joined(separator: ".") }
+            guard host.lowercased() == baseHost || root(host.lowercased()) == root(baseHost) else {
+                VODLog.w("接口", "跳转目标是无关第三方主机 \(host)，不跟随")
+                continue
+            }
             return u
         }
         return nil
@@ -379,7 +386,8 @@ enum VODService {
     /// DNS 找不到主机、地址无效、空数据这类换通道也没用，不重试。
     static func altEligible(_ message: String) -> Bool {
         message == "timeout" || message == "html" || message == "tls"
-            || message == "HTTP 403" || message == "HTTP 409" || message == "HTTP 429"
+            || ["HTTP 403", "HTTP 409", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503"].contains(message)
+            || message.contains("中断") || message.contains("无法连接")   // -1005/-1004 换通道可能通
     }
 
     /// 单次探测：一个请求判可用（JSON ac=list / XML ac=videolist / type4 首页）。
@@ -430,7 +438,7 @@ enum VODService {
     }
 
     /// 第三轮网页通道（WKWebView 过 JS 挑战 / WebKit 网络栈），并发 2、10 秒
-    static func pingWeb(_ s: VODSource, timeout: TimeInterval = 10, prev: Ping) async -> Ping {
+    static func pingWeb(_ s: VODSource, timeout: TimeInterval = 8, prev: Ping) async -> Ping {
         let t0 = Date()
         do {
             let p = try await probeOnce(s, timeout: timeout, mode: .web)
