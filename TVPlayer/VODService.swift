@@ -234,10 +234,20 @@ enum VODService {
                 VODLog.w("接口", "\(s.name)：DoH-IP 通道也失败（\(describe(error))），试网页通道")
             }
             // 网页通道：WKWebView 加载原地址过 JS 挑战
-            let pg = try await webPage(s, base, timeout: max(timeout, 10))
-            await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "web")
-            VODLog.i("接口", "\(s.name)：网页通道救回")
-            return pg
+            do {
+                let pg = try await webPage(s, base, timeout: max(timeout, 10))
+                await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "web")
+                VODLog.i("接口", "\(s.name)：网页通道救回")
+                return pg
+            } catch {
+                // echproxy 中转最后一层（用户自填 Worker 地址才启用）
+                guard VODDoH.relayEndpoint != nil else { throw error }
+                let d = try await VODDoH.relayFetch(base, timeout: 8)
+                var pg = try CMSParser.parse(d, sourceID: s.id)
+                if s.isT4 { pg = t4Fix(pg) }
+                VODLog.i("接口", "\(s.name)：echproxy 中转救回")
+                return pg
+            }
         }
     }
 

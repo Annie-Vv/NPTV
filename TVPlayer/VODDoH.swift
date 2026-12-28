@@ -16,6 +16,7 @@ enum VODDoH {
     private static let lock = NSLock()
     private static var cache: [String: (ips: [String], at: Date)] = [:]
     private static var refreshing = Set<String>()
+    private static var ipCooldown: [String: Date] = [:]   // 失败 IP 拉黑冷却
     private static let ttl: TimeInterval = 600
 
     private static let providers: [(String, String)] = [
@@ -93,21 +94,119 @@ enum VODDoH {
         return parts.count == 4 && parts.allSatisfy { Int($0) != nil && (0...255).contains(Int($0)!) }
     }
 
-    /// 检测开始前并行预解析全部主机（并发 12），IP 池进缓存，检测时直达。
-    static func prewarm(_ hosts: [String]) async -> (ok: Int, total: Int, ms: Int) {
-        let uniq = Array(Set(hosts.map { $0.lowercased() }.filter { !$0.isEmpty && !isIPv4($0) }))
+    /// 检测开始前并行预解析+预连接：三家 DoH 竞速解析全部主机，
+    /// 解析成功的顺手预建一条 IP 通道连接入池，检测时直接复用。
+    static func prewarm(_ targets: [(host: String, scheme: String, port: Int)]) async -> (ok: Int, total: Int, ms: Int) {
+        var seen = Set<String>()
+        let uniq = targets.filter { seen.insert($0.host.lowercased() + $0.scheme).inserted && !$0.host.isEmpty && !isIPv4($0.host) }
         let t0 = Date()
         var ok = 0
         await withTaskGroup(of: Bool.self) { g in
             var it = uniq.makeIterator()
-            func add(_ h: String) { g.addTask { !(await resolve(h)).isEmpty } }
-            for _ in 0..<12 { if let h = it.next() { add(h) } }
+            func add(_ x: (host: String, scheme: String, port: Int)) {
+                g.addTask {
+                    let ips = await resolve(x.host)
+                    _ = await discoverECH(x.host)
+                    guard let ip = ips.first else { return false }
+                    await warmConnect(host: x.host.lowercased(), ip: ip, port: x.port, scheme: x.scheme)
+                    return true
+                }
+            }
+            for _ in 0..<12 { if let x = it.next() { add(x) } }
             for await r in g {
                 if r { ok += 1 }
-                if let h = it.next() { add(h) }
+                if let x = it.next() { add(x) }
             }
         }
         return (ok, uniq.count, Int(Date().timeIntervalSince(t0) * 1000))
+    }
+
+    private static func warmConnect(host: String, ip: String, port: Int, scheme: String) async {
+        let key = "\(host)|\(scheme)|\(ip)|\(port)"
+        lock.lock()
+        let has = !(pool[key]?.isEmpty ?? true)
+        lock.unlock()
+        if has { return }
+        let conn = makeConnection(host: host, ip: ip, port: port, scheme: scheme)
+        let ready: Bool = await withCheckedContinuation { cont in
+            let box = ResumeBoxBool(cont)
+            let queue = DispatchQueue(label: "nptv.doh.warm")
+            queue.asyncAfter(deadline: .now() + 3) { box.resume(false) }
+            conn.stateUpdateHandler = { state in
+                if state == .ready { box.resume(true) }
+                else if case .failed = state { box.resume(false) }
+                else if case .cancelled = state { box.resume(false) }
+            }
+            conn.start(queue: queue)
+        }
+        conn.stateUpdateHandler = nil
+        if ready { checkin(key, conn) } else { conn.cancel() }
+    }
+
+    private final class ResumeBoxBool {
+        private let lock = NSLock()
+        private var cont: CheckedContinuation<Bool, Never>?
+        init(_ c: CheckedContinuation<Bool, Never>) { cont = c }
+        func resume(_ v: Bool) {
+            lock.lock(); let c = cont; cont = nil; lock.unlock()
+            c?.resume(returning: v)
+        }
+    }
+
+    // MARK: ECH 发现层（纯 Swift 原生）
+    // iOS 公开 TLS API 不暴露 ECH 配置注入，完整 ECH 握手需自研 TLS 栈（Anywhere 的做法，工程量大）。
+    // 本版先做：DoH 查 HTTPS/SVCB 记录发现 ech 配置并缓存+日志，为自研 TLS 预留接口；
+    // URLSession 对支持 ECH 的站点由系统自动协商（直连/网页通道已受益）。不伪造 ECH、不关证书校验。
+    private static var echCache: [String: Bool] = [:]
+
+    static func discoverECH(_ host: String) async -> Bool {
+        let h = host.lowercased()
+        lock.lock(); let hit = echCache[h]; lock.unlock()
+        if let hit { return hit }
+        var found = false
+        for (_, base) in providers {
+            guard var comps = URLComponents(string: base) else { continue }
+            comps.queryItems = [URLQueryItem(name: "name", value: h), URLQueryItem(name: "type", value: "HTTPS")]
+            guard let u = comps.url else { continue }
+            var req = URLRequest(url: u, timeoutInterval: 2.5)
+            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            if let (d, r) = try? await session.data(for: req),
+               (r as? HTTPURLResponse)?.statusCode == 200,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let answers = obj["Answer"] as? [[String: Any]] {
+                found = answers.contains { (($0["data"] as? String) ?? "").contains("ech=") }
+                break
+            }
+        }
+        lock.lock(); echCache[h] = found; lock.unlock()
+        if found { VODLog.i("ECH", "\(h)：支持 ECH（HTTPS 记录含 ech 配置，已缓存）") }
+        return found
+    }
+
+    // MARK: echproxy 中转（可选最后一层）
+    // 用户填自己的 Cloudflare Worker 中转地址（UserDefaults 键 vodRelayEndpoint）才启用，
+    // 未配置不启用、不硬编码公共代理。协议：GET <endpoint>?url=<编码后的目标地址>，返回目标响应体。
+    static var relayEndpoint: String? {
+        let v = UserDefaults.standard.string(forKey: "vodRelayEndpoint")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return v.hasPrefix("http") ? v : nil
+    }
+
+    static func relayFetch(_ url: URL, timeout: TimeInterval = 8) async throws -> Data {
+        guard let ep = relayEndpoint, var comps = URLComponents(string: ep) else {
+            throw VODError.network("未配置中转端点")
+        }
+        var q = comps.queryItems ?? []
+        q.append(URLQueryItem(name: "url", value: url.absoluteString))
+        comps.queryItems = q
+        guard let u = comps.url else { throw VODError.badURL }
+        var req = URLRequest(url: u, timeoutInterval: timeout)
+        req.setValue(VODService.userAgent, forHTTPHeaderField: "User-Agent")
+        let (d, r) = try await session.data(for: req)
+        guard let h = r as? HTTPURLResponse, (200..<400).contains(h.statusCode) else {
+            throw VODError.http((r as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        VODLog.i("网络", "echproxy 中转救回 \(url.host ?? "") · \(d.count) 字节")
+        return d
     }
 
     // MARK: 连接池（同主机复用保活，检测与浏览共用）
@@ -139,7 +238,11 @@ enum VODDoH {
         guard let host = url.host?.lowercased(), !host.isEmpty else { throw VODError.badURL }
         let ips = await resolve(host)
         guard !ips.isEmpty else { throw VODError.network("DoH 解析不到 \(host)") }
-        let candidates = Array(ips.prefix(4))
+        lock.lock()
+        let cooled = ipCooldown.filter { Date().timeIntervalSince($0.value) < 300 }
+        lock.unlock()
+        var candidates = Array(ips.filter { cooled[$0] == nil }.prefix(4))
+        if candidates.isEmpty { candidates = Array(ips.prefix(2)) }
         return try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
             for (i, ip) in candidates.enumerated() {
                 g.addTask {
@@ -147,6 +250,7 @@ enum VODDoH {
                         if i > 0 { try await Task.sleep(nanoseconds: UInt64(i) * 250_000_000) }
                         return .success(try await attempt(url: url, host: host, ip: ip, timeout: timeout, ua: ua))
                     } catch {
+                        lock.lock(); ipCooldown[ip] = Date(); lock.unlock()
                         return .failure(error)
                     }
                 }
@@ -178,7 +282,9 @@ enum VODDoH {
             }
         }
         let conn = makeConnection(host: host, ip: ip, port: port, scheme: scheme)
-        return try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: ua, poolKey: key)
+        let d = try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: ua, poolKey: key)
+        VODLog.i("网络", "DoH-IP 胜出 \(host) → \(ip)（\(scheme)）")
+        return d
     }
 
     private static func makeConnection(host: String, ip: String, port: Int, scheme: String) -> NWConnection {
@@ -190,6 +296,7 @@ enum VODDoH {
             let tls = NWProtocolTLS.Options()
             // SNI 与证书校验都按原主机名：直连 IP 只是绕开污染 DNS，不伪装、不关校验
             sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, host)
+            sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
             params = NWParameters(tls: tls, tcp: tcp)
         } else {
             params = NWParameters(tls: nil, tcp: tcp)
