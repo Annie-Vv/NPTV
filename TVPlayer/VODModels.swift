@@ -55,33 +55,12 @@ struct VODSource: Codable, Identifiable, Hashable {
     }
 }
 
-/// 解析接口：前缀 + 剧集网页地址。type 0 网页嗅探 / 1 JSON / 2·3·4 聚合竞速
+/// 解析接口（jx 前缀）：前缀 + 剧集网页地址，返回 {"url": "真实地址"}
 struct VODParse: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
     var url: String
     var enabled = true
-    var type = 1
-    var headers: [String: String] = [:]
-    /// ext.flag：适用的线路名，空 = 全部线路
-    var flags: [String] = []
-    var click = ""
-    init(id: UUID = UUID(), name: String, url: String, enabled: Bool = true, type: Int = 1,
-         headers: [String: String] = [:], flags: [String] = [], click: String = "") {
-        self.id = id; self.name = name; self.url = url; self.enabled = enabled
-        self.type = type; self.headers = headers; self.flags = flags; self.click = click
-    }
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
-        name = (try? c.decode(String.self, forKey: .name)) ?? ""
-        url = (try? c.decode(String.self, forKey: .url)) ?? ""
-        enabled = (try? c.decode(Bool.self, forKey: .enabled)) ?? true
-        type = (try? c.decode(Int.self, forKey: .type)) ?? 1
-        headers = (try? c.decode([String: String].self, forKey: .headers)) ?? [:]
-        flags = (try? c.decode([String].self, forKey: .flags)) ?? []
-        click = (try? c.decode(String.self, forKey: .click)) ?? ""
-    }
 }
 
 struct VODCategory: Codable, Hashable, Identifiable {
@@ -834,20 +813,13 @@ enum TVBoxConfig {
         for p in (root["parses"] as? [[String: Any]]) ?? [] {
             let type = VODText.int(p["type"], -1)
             let url = VODText.str(p["url"])
-            // type 0 网页嗅探 / 1 JSON / 2·3·4 聚合竞速，全部保留
-            guard (0...4).contains(type), let full = resolve(url, base: base), full.lowercased().hasPrefix("http") else {
+            // type 1 = 返回 JSON 的解析接口；type 0 网页嗅探 / type 2、3 聚合需要安卓端，跳过
+            guard type == 1, let full = resolve(url, base: base), full.lowercased().hasPrefix("http") else {
                 r.skippedParses += 1
                 continue
             }
             let name = VODText.str(p["name"])
-            let ext = p["ext"] as? [String: Any] ?? [:]
-            var headers: [String: String] = [:]
-            for (k, v) in (ext["header"] as? [String: Any]) ?? [:] { headers[k] = VODText.str(v) }
-            var flags: [String] = []
-            if let f = ext["flag"] as? [Any] { flags = f.map { VODText.str($0) }.filter { !$0.isEmpty } }
-            else if !VODText.str(ext["flag"]).isEmpty { flags = [VODText.str(ext["flag"])] }
-            r.parses.append(VODParse(name: name.isEmpty ? (URL(string: full)?.host ?? full) : name, url: full,
-                                     type: type, headers: headers, flags: flags, click: VODText.str(p["click"])))
+            r.parses.append(VODParse(name: name.isEmpty ? (URL(string: full)?.host ?? full) : name, url: full))
         }
         for l in (root["lives"] as? [[String: Any]]) ?? [] {
             let url = VODText.str(l["url"])
