@@ -19,6 +19,10 @@ final class VODStore: ObservableObject {
     @Published var testing = Set<UUID>()
     /// 一键检测进行中
     @Published var checking = false
+    /// 检测进度（阶段 + 已完成/总数），界面顶部实时显示，避免用户以为卡死
+    @Published var checkPhase = ""
+    @Published var checkDone = 0
+    @Published var checkTotal = 0
     private var fixObserver: NSObjectProtocol?
 
     /// 分类缓存（每次启动重新取）
@@ -168,6 +172,16 @@ final class VODStore: ObservableObject {
     /// 去重：同一采集站变体地址（www/cj/api 前缀、尾斜杠、/at/json、/from/*、ext 差异）只测一次复用。
     /// 第一轮并发 6、每源 8 秒错峰；失败进第二轮备用通道（okhttp+翻转），再进第三轮网页通道
     /// （WKWebView），仍超时的做 DoH 诊断。配置型旧源不发请求直接标记。
+    /// 渐进显示：每源一有结果立刻写状态（重复源同步），界面马上去掉转圈显示结果
+    private func publish(_ s: VODSource, _ p: VODService.Ping, groups: [String: [VODSource]], final: Bool) {
+        status[s.id] = p
+        if final { testing.remove(s.id) }
+        for d in groups[CMSAPI.dedupeKey(s)] ?? [] where d.id != s.id {
+            status[d.id] = p
+            if final { testing.remove(d.id) }
+        }
+    }
+
     func checkAll() {
         guard !checking, !sources.isEmpty else { return }
         checking = true
@@ -187,6 +201,9 @@ final class VODStore: ObservableObject {
                  + (dupCount > 0 ? "（\(dupCount) 个同站变体复用结果）" : "")
                  + " · 第一轮并发 6/8 秒，备用、网页两轮兜底")
         let t0 = Date()
+        checkTotal = targets.count
+        checkDone = 0
+        checkPhase = L("第一轮")
         Task {
             try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
             // 第一轮：并发 6、错峰启动（并发 12 会打爆手机 DNS，第一轮可用率反而暴跌）
@@ -205,6 +222,8 @@ final class VODStore: ObservableObject {
                 for _ in 0..<6 { if let s = it.next() { add(s) } }
                 for await (s, p) in g {
                     first[s.id] = p
+                    self.publish(s, p, groups: groups, final: p.ok || !VODService.altEligible(p.message))
+                    self.checkDone = first.count
                     if p.ok {
                         VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.noSearch ? " · 不支持搜索" : ""))
                     } else if VODService.altEligible(p.message) {
@@ -223,6 +242,8 @@ final class VODStore: ObservableObject {
                 return !p.ok && VODService.altEligible(p.message)
             }
             if !retry.isEmpty {
+                self.checkPhase = L("备用通道")
+                self.checkDone = 0
                 VODLog.i("检测", "备用通道重试 \(retry.count) 个（okhttp UA + http/https 翻转）")
                 await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                     var it = retry.makeIterator()
@@ -233,6 +254,8 @@ final class VODStore: ObservableObject {
                     for _ in 0..<4 { if let s = it.next() { add(s) } }
                     for await (s, p) in g {
                         final[s.id] = p
+                        self.publish(s, p, groups: groups, final: p.ok || !VODService.altEligible(p.message))
+                        self.checkDone += 1
                         if let n = it.next() { add(n) }
                     }
                 }
@@ -244,16 +267,26 @@ final class VODStore: ObservableObject {
                 return !p.ok && VODService.altEligible(p.message)
             }
             if !webRetry.isEmpty {
+                self.checkPhase = L("网页通道")
+                self.checkDone = 0
                 VODLog.i("检测", "网页通道重试 \(webRetry.count) 个（WKWebView，并发 3；Safari 能开而 App 超时的主机靠这条通道）")
                 await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                     var it = webRetry.makeIterator()
+                    let webStart = Date()
                     func add(_ s: VODSource) {
                         let f = final[s.id]!
-                        g.addTask { (s, await VODService.pingWeb(s, prev: f)) }
+                        // 网页轮总时限 45 秒：超了不再新开，剩余按前两轮结果判失效，不无限拖
+                        if Date().timeIntervalSince(webStart) > 45 {
+                            g.addTask { (s, f) }
+                        } else {
+                            g.addTask { (s, await VODService.pingWeb(s, prev: f)) }
+                        }
                     }
                     for _ in 0..<3 { if let s = it.next() { add(s) } }
                     for await (s, p) in g {
                         final[s.id] = p
+                        self.publish(s, p, groups: groups, final: true)
+                        self.checkDone += 1
                         if let n = it.next() { add(n) }
                     }
                 }
@@ -294,6 +327,7 @@ final class VODStore: ObservableObject {
                      + (reasonText.isEmpty ? "" : "（\(reasonText)）")
                      + " · 第一轮可用 \(firstOK)/\(reps.count)，备用救回 \(altRescued)，网页通道救回 \(webRescued)"
                      + " · \(VODLog.ms(t0)) ms")
+            self.checkPhase = ""
             self.checking = false
         }
     }
