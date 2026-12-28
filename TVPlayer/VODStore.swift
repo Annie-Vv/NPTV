@@ -23,6 +23,7 @@ final class VODStore: ObservableObject {
     @Published var checkPhase = ""
     @Published var checkDone = 0
     @Published var checkTotal = 0
+    @Published var checkOK = 0
     private var fixObserver: NSObjectProtocol?
 
     /// 分类缓存（每次启动重新取）
@@ -204,94 +205,42 @@ final class VODStore: ObservableObject {
         checkTotal = targets.count
         checkDone = 0
         checkPhase = L("第一轮")
+        checkOK = 0
         Task {
             try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
-            // 第一轮：并发 6、错峰启动（并发 12 会打爆手机 DNS，第一轮可用率反而暴跌）
-            var first: [UUID: VODService.Ping] = [:]
+            // 流水线：并发 6 条单源链（第一轮5s→备用5s→网页6s，HTML 直达网页），
+            // 失败源立即进兜底与第一轮并行，不再三轮串行等全部完成。错峰 75ms。
+            self.checkPhase = L("检测中")
+            var final: [UUID: VODService.Ping] = [:]
             await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
                 var it = reps.makeIterator()
                 var seq = 0
                 func add(_ s: VODSource) {
-                    let delay = UInt64(seq % 6) * 150_000_000
+                    let delay = UInt64(seq % 6) * 75_000_000
                     seq += 1
                     g.addTask {
                         if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-                        return (s, await VODService.pingFirst(s))
+                        return (s, await VODService.pingChain(s))
                     }
                 }
                 for _ in 0..<6 { if let s = it.next() { add(s) } }
                 for await (s, p) in g {
-                    first[s.id] = p
-                    self.publish(s, p, groups: groups, final: p.ok || !VODService.altEligible(p.message))
-                    self.checkDone = first.count
+                    final[s.id] = p
+                    self.publish(s, p, groups: groups, final: true)
+                    self.checkDone += 1
+                    if p.ok { self.checkOK += 1 }
                     if p.ok {
-                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.noSearch ? " · 不支持搜索" : ""))
-                    } else if VODService.altEligible(p.message) {
-                        VODLog.w("检测", "\(s.name)：第一轮失败（\(p.message)），待备用通道重试")
+                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
                     } else {
                         VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
                     }
                     if let n = it.next() { add(n) }
                 }
             }
-            let firstOK = first.values.filter { $0.ok }.count
-            var final = first
-            // 第二轮：备用通道并发 4
-            let retry = reps.filter { s in
-                guard let p = first[s.id] else { return false }
-                return !p.ok && VODService.altEligible(p.message)
-            }
-            if !retry.isEmpty {
-                self.checkPhase = L("备用通道")
-                self.checkDone = 0
-                VODLog.i("检测", "备用通道重试 \(retry.count) 个（okhttp UA + http/https 翻转）")
-                await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
-                    var it = retry.makeIterator()
-                    func add(_ s: VODSource) {
-                        let f = first[s.id]!
-                        g.addTask { (s, await VODService.pingAlt(s, first: f)) }
-                    }
-                    for _ in 0..<4 { if let s = it.next() { add(s) } }
-                    for await (s, p) in g {
-                        final[s.id] = p
-                        self.publish(s, p, groups: groups, final: p.ok || !VODService.altEligible(p.message))
-                        self.checkDone += 1
-                        if let n = it.next() { add(n) }
-                    }
-                }
-            }
+            let firstOK = final.values.filter { $0.ok && !$0.rescued }.count
             let altRescued = final.values.filter { $0.rescued && !$0.webRescued }.count
-            // 第三轮：网页通道并发 2（WKWebView 过 JS 挑战 / WebKit 网络栈）
-            let webRetry = reps.filter { s in
-                guard let p = final[s.id] else { return false }
-                return !p.ok && VODService.altEligible(p.message)
-            }
-            if !webRetry.isEmpty {
-                self.checkPhase = L("网页通道")
-                self.checkDone = 0
-                VODLog.i("检测", "网页通道重试 \(webRetry.count) 个（WKWebView，并发 3；Safari 能开而 App 超时的主机靠这条通道）")
-                await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
-                    var it = webRetry.makeIterator()
-                    let webStart = Date()
-                    func add(_ s: VODSource) {
-                        let f = final[s.id]!
-                        // 网页轮总时限 45 秒：超了不再新开，剩余按前两轮结果判失效，不无限拖
-                        if Date().timeIntervalSince(webStart) > 45 {
-                            g.addTask { (s, f) }
-                        } else {
-                            g.addTask { (s, await VODService.pingWeb(s, prev: f)) }
-                        }
-                    }
-                    for _ in 0..<3 { if let s = it.next() { add(s) } }
-                    for await (s, p) in g {
-                        final[s.id] = p
-                        self.publish(s, p, groups: groups, final: true)
-                        self.checkDone += 1
-                        if let n = it.next() { add(n) }
-                    }
-                }
-            }
             let webRescued = final.values.filter { $0.webRescued }.count
+            VODLog.i("检测", "流水线完成：第一轮直通 \(firstOK)，备用救回 \(altRescued)，网页救回 \(webRescued)，耗时 \(VODLog.ms(t0)) ms")
             // DoH 诊断：仍超时的主机区分 DNS 与路由问题
             let stillTimeout = reps.filter { final[$0.id]?.ok == false && final[$0.id]?.message == "timeout" }
             if !stillTimeout.isEmpty {
@@ -325,7 +274,7 @@ final class VODStore: ObservableObject {
                 .joined(separator: "、")
             VODLog.i("检测", "完成：\(okCount) 个可用，\(targets.count - okCount) 个失效"
                      + (reasonText.isEmpty ? "" : "（\(reasonText)）")
-                     + " · 第一轮可用 \(firstOK)/\(reps.count)，备用救回 \(altRescued)，网页通道救回 \(webRescued)"
+                     + " · 第一轮直通 \(firstOK)/\(reps.count)，备用救回 \(altRescued)，网页通道救回 \(webRescued)"
                      + " · \(VODLog.ms(t0)) ms")
             self.checkPhase = ""
             self.checking = false
