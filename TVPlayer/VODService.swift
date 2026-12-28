@@ -394,8 +394,18 @@ enum VODService {
     /// 只有返回了但完全没数据时才用 ac=detail 兜底一次；超时 / 网页 / TLS / HTTP 错误不兜底
     /// （以前每源还要再做 ac=detail 搜索检测，70–146 KB，一键检测大半时间耗在这上面）。
     private static func probeOnce(_ s: VODSource, timeout: TimeInterval, mode: PageMode) async throws -> VODPage {
-        var p = try await withTimeout(timeout + 0.5) {
-            try await page(s, CMSAPI.probeURL(s), timeout: timeout, mode: mode)
+        // 轻量探测：Range 只取前 16KB（分类列表通常 6-13KB），不支持 Range 的服务器返回全量也不影响解析；
+        // 截断导致解析失败时全量重取一次，保证准确性不打折
+        var p: VODPage
+        do {
+            p = try await withTimeout(timeout + 0.5) {
+                try await page(s, CMSAPI.probeURL(s), timeout: timeout,
+                               headers: mode == .web ? [:] : ["Range": "bytes=0-16383"], mode: mode)
+            }
+        } catch VODError.unreadable {
+            p = try await withTimeout(timeout + 0.5) {
+                try await page(s, CMSAPI.probeURL(s), timeout: timeout, mode: mode)
+            }
         }
         if p.categories.isEmpty && p.items.isEmpty && p.total <= 0, !s.isT4, !CMSAPI.isXML(s) {
             p = try await withTimeout(timeout + 0.5) {
