@@ -106,6 +106,7 @@ enum VODDoH {
             func add(_ x: (host: String, scheme: String, port: Int)) {
                 g.addTask {
                     let ips = await resolve(x.host)
+                    _ = await discoverECH(x.host)
                     guard let ip = ips.first else { return false }
                     await warmConnect(host: x.host.lowercased(), ip: ip, port: x.port, scheme: x.scheme)
                     return true
@@ -150,6 +151,62 @@ enum VODDoH {
             lock.lock(); let c = cont; cont = nil; lock.unlock()
             c?.resume(returning: v)
         }
+    }
+
+    // MARK: ECH 发现层（纯 Swift 原生）
+    // iOS 公开 TLS API 不暴露 ECH 配置注入，完整 ECH 握手需自研 TLS 栈（Anywhere 的做法，工程量大）。
+    // 本版先做：DoH 查 HTTPS/SVCB 记录发现 ech 配置并缓存+日志，为自研 TLS 预留接口；
+    // URLSession 对支持 ECH 的站点由系统自动协商（直连/网页通道已受益）。不伪造 ECH、不关证书校验。
+    private static var echCache: [String: Bool] = [:]
+
+    static func discoverECH(_ host: String) async -> Bool {
+        let h = host.lowercased()
+        lock.lock(); let hit = echCache[h]; lock.unlock()
+        if let hit { return hit }
+        var found = false
+        for (_, base) in providers {
+            guard var comps = URLComponents(string: base) else { continue }
+            comps.queryItems = [URLQueryItem(name: "name", value: h), URLQueryItem(name: "type", value: "HTTPS")]
+            guard let u = comps.url else { continue }
+            var req = URLRequest(url: u, timeoutInterval: 2.5)
+            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            if let (d, r) = try? await session.data(for: req),
+               (r as? HTTPURLResponse)?.statusCode == 200,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               let answers = obj["Answer"] as? [[String: Any]] {
+                found = answers.contains { (($0["data"] as? String) ?? "").contains("ech=") }
+                break
+            }
+        }
+        lock.lock(); echCache[h] = found; lock.unlock()
+        if found { VODLog.i("ECH", "\(h)：支持 ECH（HTTPS 记录含 ech 配置，已缓存）") }
+        return found
+    }
+
+    // MARK: echproxy 中转（可选最后一层）
+    // 用户填自己的 Cloudflare Worker 中转地址（UserDefaults 键 vodRelayEndpoint）才启用，
+    // 未配置不启用、不硬编码公共代理。协议：GET <endpoint>?url=<编码后的目标地址>，返回目标响应体。
+    static var relayEndpoint: String? {
+        let v = UserDefaults.standard.string(forKey: "vodRelayEndpoint")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return v.hasPrefix("http") ? v : nil
+    }
+
+    static func relayFetch(_ url: URL, timeout: TimeInterval = 8) async throws -> Data {
+        guard let ep = relayEndpoint, var comps = URLComponents(string: ep) else {
+            throw VODError.network("未配置中转端点")
+        }
+        var q = comps.queryItems ?? []
+        q.append(URLQueryItem(name: "url", value: url.absoluteString))
+        comps.queryItems = q
+        guard let u = comps.url else { throw VODError.badURL }
+        var req = URLRequest(url: u, timeoutInterval: timeout)
+        req.setValue(VODService.userAgent, forHTTPHeaderField: "User-Agent")
+        let (d, r) = try await session.data(for: req)
+        guard let h = r as? HTTPURLResponse, (200..<400).contains(h.statusCode) else {
+            throw VODError.http((r as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        VODLog.i("网络", "echproxy 中转救回 \(url.host ?? "") · \(d.count) 字节")
+        return d
     }
 
     // MARK: 连接池（同主机复用保活，检测与浏览共用）
