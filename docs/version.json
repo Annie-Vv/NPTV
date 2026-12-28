@@ -3,7 +3,7 @@
   "build": 51,
   "minBuild": 51,
   "force": true,
-  "notes": "• 2.0.7 (51)：解析接口全类型支持（JSON/网页嗅探/聚合竞速）",
+    "notes": "-修复部分已知问题",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
   "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-55/NPTV-unsigned.ipa",
   "size": 48521570,
