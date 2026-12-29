@@ -342,7 +342,7 @@ enum VODDoH {
                 }
             }
             var lastError: Error = VODError.timeout
-            for await r in g {
+            for try await r in g {
                 switch r {
                 case .success(let d):
                     g.cancelAll()
