@@ -47,7 +47,64 @@ struct VODSourcesView: View {
                 }
                 .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 4)
             List {
-                if tab == 0 { GlassSection {
+                if tab == 0 { sourcesSections }
+                else if tab == 1 { parsesSection }
+                else { relaySections }
+            }
+            .listStyle(.insetGrouped)
+            .modifier(ClearList())
+            }
+        }
+        .navigationTitle(L("影视源"))
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if !vod.sources.isEmpty { EditButton() }
+                Button { showAdd = true } label: { Image(systemName: "plus") }
+            }
+        }
+        .sheet(isPresented: $showAdd) { VODSourceEditView(source: nil).environmentObject(vod).environmentObject(store) }
+        .sheet(item: $editing) { s in VODSourceEditView(source: s).environmentObject(vod).environmentObject(store) }
+        .sheet(isPresented: $showImport) { VODImportView().environmentObject(vod).environmentObject(store) }
+        .sheet(isPresented: $showParseAdd) { VODParseEditView().environmentObject(vod) }
+        .alert(L("清空播放记录？"), isPresented: $confirmHistory) {
+            Button(L("取消"), role: .cancel) {}
+            Button(L("清空"), role: .destructive) { vod.clearHistory() }
+        }
+        .alert(LF("删除 %@ 个失效源？", "\(vod.deadSources.count)"), isPresented: $confirmDead) {
+            Button(L("取消"), role: .cancel) {}
+            Button(L("删除"), role: .destructive) { vod.removeDeadSources() }
+        } message: {
+            Text(vod.deadSources.map { $0.name }.prefix(12).joined(separator: "、") + (vod.deadSources.count > 12 ? " …" : ""))
+        }
+        .alert(LF("删除所选 %@ 个影视源？", "\(selectedSources.count)"), isPresented: $confirmDeleteSources) {
+            Button(L("取消"), role: .cancel) {}
+            Button(L("删除"), role: .destructive) {
+                vod.removeSources(ids: selectedSources)
+                selectedSources = []
+                selectingSources = false
+            }
+        } message: {
+            Text(L("删掉当前影视源会自动切到下一个可用源。"))
+        }
+        .alert(LF("删除所选 %@ 个解析接口？", "\(selectedParses.count)"), isPresented: $confirmDeleteParses) {
+            Button(L("取消"), role: .cancel) {}
+            Button(L("删除"), role: .destructive) {
+                vod.removeParses(ids: selectedParses)
+                selectedParses = []
+                selectingParses = false
+            }
+        }
+        .task {
+            relayText = VODDoH.relayEndpoint ?? "off"
+            let v = await Task.detached(priority: .utility) { PosterCache.diskSize() }.value
+            posterSize = v
+        }
+    }
+
+
+    @ViewBuilder private var sourcesSections: some View {
+                GlassSection {
                     if vod.sources.isEmpty {
                         Text(L("还没有影视源。点右上角“+”添加苹果CMS接口，或导入 TVBox 配置。"))
                             .font(.footnote).foregroundColor(.secondary)
@@ -88,15 +145,16 @@ struct VODSourcesView: View {
                 if !vod.status.isEmpty && !vod.checking {
                     healthSection
                 }
-                }
 
-                if tab == 0 { GlassSection {
+                GlassSection {
                     Button { showImport = true } label: { SettingRow(L("导入 TVBox 配置"), "square.and.arrow.down.fill", .indigo) }
                 } footer: {
                     Text(L("导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"))
-                } }
+                }
+    }
 
-                if tab == 1 { GlassSection {
+    @ViewBuilder private var parsesSection: some View {
+                GlassSection {
                     ForEach(filteredParses) { p in
                         HStack(spacing: 10) {
                             if selectingParses { SelectCircle(on: selectedParses.contains(p.id)) }
@@ -144,9 +202,11 @@ struct VODSourcesView: View {
                     }
                 } footer: {
                     Text(L("剧集地址不是直接的视频地址（网页播放页）时，按顺序把“解析接口 + 剧集地址”请求一遍，取返回里的视频地址。直链总是优先直接播放。"))
-                } }
+                }
+    }
 
-                if tab == 2 { GlassSection {
+    @ViewBuilder private var relaySections: some View {
+                GlassSection {
                     Toggle(isOn: $vod.autoNext) { SettingRow(L("自动播放下一集"), "forward.end.fill", .orange) }
                     Toggle(isOn: $vod.skipAds) { SettingRow(L("自动跳过插播广告"), "scissors", .pink) }
                     Button(role: .destructive) { confirmHistory = true } label: { Text(L("清空播放记录")) }
@@ -232,57 +292,7 @@ struct VODSourcesView: View {
                     }
                 } header: { Text(L("中转通道")) } footer: {
                     Text(L("直连和加密 DNS 通道都连不上时，经你自己的 Cloudflare Worker 中转。默认已预置，不用填；改地址后点保存，填 off 或点关闭可停用。"))
-                } }
-            }
-            .listStyle(.insetGrouped)
-            .modifier(ClearList())
-            }
-        }
-        .navigationTitle(L("影视源"))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .navigationBarTrailing) {
-                if !vod.sources.isEmpty { EditButton() }
-                Button { showAdd = true } label: { Image(systemName: "plus") }
-            }
-        }
-        .sheet(isPresented: $showAdd) { VODSourceEditView(source: nil).environmentObject(vod).environmentObject(store) }
-        .sheet(item: $editing) { s in VODSourceEditView(source: s).environmentObject(vod).environmentObject(store) }
-        .sheet(isPresented: $showImport) { VODImportView().environmentObject(vod).environmentObject(store) }
-        .sheet(isPresented: $showParseAdd) { VODParseEditView().environmentObject(vod) }
-        .alert(L("清空播放记录？"), isPresented: $confirmHistory) {
-            Button(L("取消"), role: .cancel) {}
-            Button(L("清空"), role: .destructive) { vod.clearHistory() }
-        }
-        .alert(LF("删除 %@ 个失效源？", "\(vod.deadSources.count)"), isPresented: $confirmDead) {
-            Button(L("取消"), role: .cancel) {}
-            Button(L("删除"), role: .destructive) { vod.removeDeadSources() }
-        } message: {
-            Text(vod.deadSources.map { $0.name }.prefix(12).joined(separator: "、") + (vod.deadSources.count > 12 ? " …" : ""))
-        }
-        .alert(LF("删除所选 %@ 个影视源？", "\(selectedSources.count)"), isPresented: $confirmDeleteSources) {
-            Button(L("取消"), role: .cancel) {}
-            Button(L("删除"), role: .destructive) {
-                vod.removeSources(ids: selectedSources)
-                selectedSources = []
-                selectingSources = false
-            }
-        } message: {
-            Text(L("删掉当前影视源会自动切到下一个可用源。"))
-        }
-        .alert(LF("删除所选 %@ 个解析接口？", "\(selectedParses.count)"), isPresented: $confirmDeleteParses) {
-            Button(L("取消"), role: .cancel) {}
-            Button(L("删除"), role: .destructive) {
-                vod.removeParses(ids: selectedParses)
-                selectedParses = []
-                selectingParses = false
-            }
-        }
-        .task {
-            relayText = VODDoH.relayEndpoint ?? "off"
-            let v = await Task.detached(priority: .utility) { PosterCache.diskSize() }.value
-            posterSize = v
-        }
+                }
     }
 
     /// 可折叠分组行：点标题收起/展开，默认只展开可用组
