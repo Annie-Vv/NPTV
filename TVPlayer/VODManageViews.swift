@@ -437,7 +437,7 @@ struct VODSourcesView: View {
                 Text(s.api).font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
-            LatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
+            SourceLatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
             Toggle("", isOn: Binding(get: { s.enabled }, set: { _ in vod.toggle(s) })).labelsHidden()
                 .disabled(selectingSources)
         }

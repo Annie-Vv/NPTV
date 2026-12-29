@@ -206,7 +206,7 @@ extension View {
 }
 
 /// 实际延迟徽标：绿 <800ms / 橙 <2000ms / 红 ≥2000ms；未测「—」，失效「失效」
-struct LatencyBadge: View {
+struct SourceLatencyBadge: View {
     let ms: Int?
     var failed = false
     var testing = false

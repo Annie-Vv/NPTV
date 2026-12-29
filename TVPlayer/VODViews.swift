@@ -443,7 +443,7 @@ struct VODHomeView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "server.rack").font(.caption.weight(.bold)).foregroundColor(.red)
                     Text(s.name).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
-                    LatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
+                    SourceLatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
                     Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundColor(.secondary)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
@@ -1220,7 +1220,7 @@ struct SourcePickerSheet: View {
                             Text(s.name).font(.subheadline.weight(s.id == vod.currentSource?.id ? .bold : .medium))
                                 .foregroundColor(.primary).lineLimit(1)
                             Spacer()
-                            LatencyBadge(ms: vod.latency[s.id],
+                            SourceLatencyBadge(ms: vod.latency[s.id],
                                          failed: vod.latencyFailed.contains(s.id),
                                          testing: vod.testing.contains(s.id))
                         }
