@@ -164,11 +164,13 @@ struct MultiSelectBar: View {
         HStack {
             Button(selected >= total && total > 0 ? L("取消全选") : L("全选")) { onToggleAll() }
                 .font(.subheadline.weight(.semibold))
+                .buttonStyle(.borderless)
             Spacer()
             Button(role: .destructive) { onDelete() } label: {
                 Label(LF("删除所选（%@）", "\(selected)"), systemImage: "trash")
                     .font(.subheadline.weight(.semibold))
             }
+            .buttonStyle(.borderless)
             .disabled(selected == 0)
         }
     }

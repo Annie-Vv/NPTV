@@ -421,6 +421,7 @@ struct ConfigView: View {
                                 if !selecting { selected = [] }
                             }
                             .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
                         }
                     }
                 } footer: {

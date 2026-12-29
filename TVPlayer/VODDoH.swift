@@ -242,6 +242,12 @@ enum VODDoH {
             + "User-Agent: \(VODService.userAgent)\r\n"
             + "Accept: */*\r\nAccept-Language: zh-CN,zh-Hans;q=0.9\r\n"
             + "Accept-Encoding: gzip, identity\r\nConnection: close\r\n\r\n"
+        // 先 DoH-IP 直连端点（域名直连被干扰时 URLSession 握手会超时），失败再 URLSession 兜底
+        do {
+            return try await echWKRaw(endpoint: endpoint, host: host, httpReq: httpReq, timeout: timeout)
+        } catch {
+            VODLog.w("网络", "ech-wk DoH-IP 直连失败（\(VODService.describe(error))），试 URLSession")
+        }
         let token = UserDefaults.standard.string(forKey: "vodRelayToken")?.trimmingCharacters(in: .whitespaces) ?? ""
         let task: URLSessionWebSocketTask
         if token.isEmpty {
@@ -280,6 +286,192 @@ enum VODDoH {
             }
         }
         throw VODError.timeout
+    }
+
+    /// 测试中转端点：经 DoH-IP 直连 Worker 做一次 WS 握手，返回可读结果。
+    static func testRelay() async -> String {
+        guard let ep = relayEndpoint else { return "中转已关闭" }
+        let t0 = Date()
+        do {
+            _ = try await echWKFetch(endpoint: ep, url: URL(string: "http://example.com/")!, timeout: 10)
+            return "连接成功 · \(Int(Date().timeIntervalSince(t0) * 1000)) ms"
+        } catch {
+            if ep == presetRelay {
+                do {
+                    _ = try await echWKFetch(endpoint: backupRelay, url: URL(string: "http://example.com/")!, timeout: 10)
+                    return "主端点失败，备用 workers.dev 成功 · \(Int(Date().timeIntervalSince(t0) * 1000)) ms"
+                } catch { return "连接失败：\(VODService.describe(error))" }
+            }
+            return "连接失败：\(VODService.describe(error))"
+        }
+    }
+
+    /// 端点域名直连被干扰时：DoH 解析 Cloudflare IP，NWConnection TLS（SNI=端点域名）
+    /// 手写 WebSocket 握手/帧（client mask），协议与 URLSession 版一致。
+    private static func echWKRaw(endpoint: String, host: String, httpReq: String, timeout: TimeInterval) async throws -> Data {
+        guard let epURL = URL(string: endpoint), let epHost = epURL.host?.lowercased() else { throw VODError.badURL }
+        let secure = (epURL.scheme?.lowercased() ?? "wss") != "ws"
+        let port = epURL.port ?? (secure ? 443 : 80)
+        let path = epURL.path.isEmpty ? "/" : epURL.path
+        let ips = await resolve(epHost)
+        guard !ips.isEmpty else { throw VODError.network("DoH 解析不到中转端点 \(epHost)") }
+        var lastError: Error = VODError.timeout
+        for ip in ips.prefix(4) {
+            do {
+                let d = try await wsExchange(ip: ip, epHost: epHost, port: port, secure: secure,
+                                             path: path, connectFrame: "CONNECT:\(host):80|\(httpReq)",
+                                             timeout: timeout)
+                VODLog.i("网络", "ech-wk DoH-IP 直连救回 \(host)（端点 \(epHost) → \(ip)）· \(d.count) 字节")
+                return d
+            } catch { lastError = error }
+        }
+        throw lastError
+    }
+
+    private static func wsFrame(opcode: UInt8, payload: Data) -> Data {
+        var out = Data([0x80 | opcode])
+        let mask: [UInt8] = (0..<4).map { _ in UInt8.random(in: 0...255) }
+        let n = payload.count
+        if n < 126 { out.append(0x80 | UInt8(n)) }
+        else if n <= 65535 { out.append(0x80 | 126); out.append(UInt8(n >> 8)); out.append(UInt8(n & 0xff)) }
+        else {
+            out.append(0x80 | 127)
+            var v = UInt64(n)
+            for _ in 0..<8 { out.append(UInt8(v >> 56)); v <<= 8 }
+        }
+        out.append(contentsOf: mask)
+        out.append(contentsOf: payload.enumerated().map { $0.element ^ mask[$0.offset % 4] })
+        return out
+    }
+
+    private static func wsExchange(ip: String, epHost: String, port: Int, secure: Bool, path: String,
+                                   connectFrame: String, timeout: TimeInterval) async throws -> Data {
+        let token = UserDefaults.standard.string(forKey: "vodRelayToken")?.trimmingCharacters(in: .whitespaces) ?? ""
+        let key = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+        var handshake = "GET \(path) HTTP/1.1\r\nHost: \(epHost)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            + "Sec-WebSocket-Key: \(key)\r\nSec-WebSocket-Version: 13\r\n"
+        if !token.isEmpty { handshake += "Sec-WebSocket-Protocol: \(token)\r\n" }
+        handshake += "\r\n"
+        let conn = makeConnection(host: epHost, ip: ip, port: port, scheme: secure ? "https" : "http")
+        defer { conn.cancel() }
+        return try await withCheckedThrowingContinuation { cont in
+            let box = ResumeBox(cont)
+            let queue = DispatchQueue(label: "nptv.ws")
+            let timer = DispatchWorkItem { conn.cancel(); box.resume(throwing: VODError.timeout) }
+            queue.asyncAfter(deadline: .now() + timeout, execute: timer)
+            var buf = Data()
+            var upgraded = false
+            var connected = false
+            var body = Data()
+            var fragOpcode: UInt8 = 0
+            var frag = Data()
+            func fail(_ e: Error) { timer.cancel(); box.resume(throwing: e) }
+            func handleMessage(opcode: UInt8, payload: Data) {
+                if opcode == 1 {
+                    let s = String(data: payload, encoding: .utf8) ?? ""
+                    if s == "CONNECTED" { connected = true }
+                    else if s == "CLOSE" { fail(VODError.network("ech-wk 隧道关闭")) }
+                    else if s.hasPrefix("ERROR:") { fail(VODError.network("ech-wk \(s)")) }
+                    else { body.append(payload) }
+                } else if opcode == 2 {
+                    body.append(payload)
+                }
+                if connected, let parsed = tryParse(body), parsed.complete {
+                    timer.cancel()
+                    guard (200..<400).contains(parsed.status) else {
+                        box.resume(throwing: VODError.http(parsed.status)); return
+                    }
+                    var b = parsed.body
+                    if (parsed.headers["content-encoding"] ?? "").lowercased().contains("gzip"),
+                       let inflated = gunzip(b) { b = inflated }
+                    box.resume(returning: b)
+                }
+            }
+            func drainFrames() {
+                while buf.count >= 2 {
+                    let b = [UInt8](buf.prefix(10))
+                    let fin = b[0] & 0x80 != 0
+                    let opcode = b[0] & 0x0f
+                    var len = Int(b[1] & 0x7f)
+                    var head = 2
+                    if len == 126 {
+                        guard buf.count >= 4 else { return }
+                        len = Int(b[2]) << 8 | Int(b[3]); head = 4
+                    } else if len == 127 {
+                        guard buf.count >= 10 else { return }
+                        len = 0
+                        for i in 2..<10 { len = len << 8 | Int(b[i]) }
+                        head = 10
+                    }
+                    let masked = b[1] & 0x80 != 0
+                    if masked { head += 4 }
+                    guard buf.count >= head + len else { return }
+                    var payload = Data(buf[head..<(head + len)])
+                    if masked {
+                        let m = [UInt8](buf[(head - 4)..<head])
+                        payload = Data(payload.enumerated().map { $0.element ^ m[$0.offset % 4] })
+                    }
+                    buf = Data(buf.dropFirst(head + len))
+                    switch opcode {
+                    case 0:
+                        frag.append(payload)
+                        if fin { handleMessage(opcode: fragOpcode, payload: frag); frag = Data() }
+                    case 1, 2:
+                        if fin { handleMessage(opcode: opcode, payload: payload) }
+                        else { fragOpcode = opcode; frag = payload }
+                    case 8:
+                        fail(VODError.network("ech-wk 隧道关闭")); return
+                    case 9:
+                        conn.send(content: wsFrame(opcode: 10, payload: payload), completion: .contentProcessed { _ in })
+                    default:
+                        break
+                    }
+                }
+            }
+            func receive() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, error in
+                    if let data, !data.isEmpty { buf.append(data) }
+                    if !upgraded {
+                        if let r = buf.range(of: Data("\r\n\r\n".utf8)) {
+                            let head = String(data: buf[..<r.lowerBound], encoding: .utf8) ?? ""
+                            guard head.contains(" 101") else {
+                                fail(VODError.network("ech-wk 握手失败 \(head.components(separatedBy: "\r\n").first ?? "")")); return
+                            }
+                            upgraded = true
+                            buf = Data(buf[r.upperBound...])
+                            conn.send(content: wsFrame(opcode: 1, payload: Data(connectFrame.utf8)),
+                                      completion: .contentProcessed { _ in })
+                            drainFrames()
+                        }
+                    } else {
+                        drainFrames()
+                    }
+                    if isComplete || error != nil {
+                        fail(error != nil ? VODError.network("ech-wk 连接失败") : VODError.timeout); return
+                    }
+                    receive()
+                }
+            }
+            var sent = false
+            let sentLock = NSLock()
+            func sendHandshake() {
+                sentLock.lock()
+                if sent { sentLock.unlock(); return }
+                sent = true; sentLock.unlock()
+                conn.send(content: Data(handshake.utf8), completion: .contentProcessed { err in
+                    if err != nil { fail(VODError.network("ech-wk 发送失败")) } else { receive() }
+                })
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready: sendHandshake()
+                case .failed, .cancelled: fail(VODError.network("ech-wk 连接失败"))
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+            if conn.state == .ready { sendHandshake() }
+        }
     }
 
     private static func withTimeout<T>(_ seconds: Double, _ op: @escaping () async throws -> T) async throws -> T {

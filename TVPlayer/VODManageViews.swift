@@ -19,6 +19,9 @@ struct VODSourcesView: View {
     @State private var selectingParses = false
     @State private var selectedParses = Set<UUID>()
     @State private var confirmDeleteParses = false
+    @State private var relayText = ""
+    @State private var relayTesting = false
+    @State private var relayResult: String?
 
     var body: some View {
         ZStack {
@@ -64,9 +67,11 @@ struct VODSourcesView: View {
                                 if !selectingSources { selectedSources = [] }
                             }
                             .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
                             Button { vod.checkAll() } label: {
                                 Label(vod.checking ? "\(vod.checkPhase) \(vod.checkDone)/\(vod.checkTotal) · 可用 \(vod.checkOK)" : L("一键检测"), systemImage: "stethoscope").font(.caption.weight(.semibold).monospacedDigit())
                             }
+                            .buttonStyle(.borderless)
                             .disabled(vod.checking || !vod.testing.isEmpty || selectingSources)
                         }
                     }
@@ -127,6 +132,7 @@ struct VODSourcesView: View {
                                 if !selectingParses { selectedParses = [] }
                             }
                             .font(.caption.weight(.semibold))
+                            .buttonStyle(.borderless)
                         }
                     }
                 } footer: {
@@ -149,6 +155,55 @@ struct VODSourcesView: View {
                                    value: posterSize < 0 ? "…" : CacheSize.text(posterSize))
                     }
                 } header: { Text(L("点播")) }
+
+                GlassSection {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.triangle.branch").foregroundColor(.secondary).frame(width: 20)
+                        TextField(VODDoH.presetRelay, text: $relayText)
+                            .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                    }
+                    HStack(spacing: 16) {
+                        Button(L("保存")) {
+                            let v = relayText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if v.isEmpty { UserDefaults.standard.removeObject(forKey: "vodRelayEndpoint") }
+                            else { UserDefaults.standard.set(v, forKey: "vodRelayEndpoint") }
+                            relayResult = L("已保存")
+                        }
+                        .buttonStyle(.borderless)
+                        Button(L("恢复默认")) {
+                            UserDefaults.standard.removeObject(forKey: "vodRelayEndpoint")
+                            relayText = VODDoH.presetRelay
+                            relayResult = L("已恢复默认")
+                        }
+                        .buttonStyle(.borderless)
+                        Button(L("关闭")) {
+                            UserDefaults.standard.set("off", forKey: "vodRelayEndpoint")
+                            relayText = "off"
+                            relayResult = L("已关闭中转")
+                        }
+                        .buttonStyle(.borderless)
+                        Spacer()
+                        Button {
+                            relayTesting = true; relayResult = nil
+                            Task {
+                                relayResult = await VODDoH.testRelay()
+                                relayTesting = false
+                            }
+                        } label: {
+                            if relayTesting { ProgressView().scaleEffect(0.8) }
+                            else { Text(L("测试连接")) }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(relayTesting)
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    if let r = relayResult {
+                        Text(r).font(.footnote).foregroundColor(.secondary)
+                    }
+                } header: { Text(L("中转通道")) } footer: {
+                    Text(L("直连和加密 DNS 通道都连不上时，经你自己的 Cloudflare Worker 中转。默认已预置，不用填；改地址后点保存，填 off 或点关闭可停用。"))
+                }
             }
             .listStyle(.insetGrouped)
             .modifier(ClearList())
@@ -194,6 +249,7 @@ struct VODSourcesView: View {
             }
         }
         .task {
+            relayText = VODDoH.relayEndpoint ?? "off"
             let v = await Task.detached(priority: .utility) { PosterCache.diskSize() }.value
             posterSize = v
         }
