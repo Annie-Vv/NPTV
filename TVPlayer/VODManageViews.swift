@@ -22,6 +22,8 @@ struct VODSourcesView: View {
     @State private var relayText = ""
     @State private var relayTesting = false
     @State private var relayResult: String?
+    @State private var relayStage = ""
+    @State private var relayTask: Task<Void, Never>?
 
     var body: some View {
         ZStack {
@@ -185,20 +187,42 @@ struct VODSourcesView: View {
                         .buttonStyle(.borderless)
                         Spacer()
                         Button {
-                            relayTesting = true; relayResult = nil
-                            Task {
-                                relayResult = await VODDoH.testRelay()
-                                relayTesting = false
+                            if relayTesting {
+                                relayTask?.cancel()
+                            } else {
+                                relayTesting = true; relayResult = nil; relayStage = L("解析中转地址")
+                                relayTask = Task { @MainActor in
+                                    let t0 = Date()
+                                    let ticker = Task { @MainActor in
+                                        while !Task.isCancelled {
+                                            try? await Task.sleep(nanoseconds: 500_000_000)
+                                            if relayTesting {
+                                                relayStage = relayStage.components(separatedBy: " · ").first!
+                                                    + " · \(Int(Date().timeIntervalSince(t0)))s"
+                                            }
+                                        }
+                                    }
+                                    relayResult = await VODDoH.testRelay { stage in
+                                        Task { @MainActor in if relayTesting { relayStage = stage } }
+                                    }
+                                    ticker.cancel()
+                                    relayTesting = false
+                                }
                             }
                         } label: {
-                            if relayTesting { ProgressView().scaleEffect(0.8) }
-                            else { Text(L("测试连接")) }
+                            if relayTesting {
+                                HStack(spacing: 6) {
+                                    ProgressView().scaleEffect(0.8)
+                                    Text(L("取消"))
+                                }
+                            } else { Text(L("测试连接")) }
                         }
                         .buttonStyle(.borderless)
-                        .disabled(relayTesting)
                     }
                     .font(.subheadline.weight(.semibold))
-                    if let r = relayResult {
+                    if relayTesting {
+                        Text(relayStage).font(.footnote).foregroundColor(.secondary)
+                    } else if let r = relayResult {
                         Text(r).font(.footnote).foregroundColor(.secondary)
                     }
                 } header: { Text(L("中转通道")) } footer: {

@@ -195,18 +195,46 @@ enum VODDoH {
         return v.isEmpty ? presetRelay : v
     }
 
-    static func relayFetch(_ url: URL, timeout: TimeInterval = 8) async throws -> Data {
-        guard let ep = relayEndpoint else { throw VODError.network("未配置中转端点") }
-        if ep.hasPrefix("ws://") || ep.hasPrefix("wss://") {
-            do {
-                return try await echWKFetch(endpoint: ep, url: url, timeout: timeout)
-            } catch {
-                if ep == presetRelay {
-                    VODLog.w("网络", "ech-wk 主端点失败（\(VODService.describe(error))），试备用 workers.dev")
-                    return try await echWKFetch(endpoint: backupRelay, url: url, timeout: timeout)
-                }
-                throw error
+    /// 竞速：a 先跑，delay 秒没成功 b 并行加入，先成功者胜（失败快速切换，不串行等满）
+    private static func hedged(delay: TimeInterval,
+                               _ a: @escaping () async throws -> Data,
+                               _ b: @escaping () async throws -> Data) async throws -> Data {
+        try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
+            g.addTask { do { return .success(try await a()) } catch { return .failure(error) } }
+            g.addTask {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    return .success(try await b())
+                } catch { return .failure(error) }
             }
+            var last: Error = VODError.timeout
+            for try await r in g {
+                switch r {
+                case .success(let d): g.cancelAll(); return d
+                case .failure(let e): if !(e is CancellationError) { last = e }
+                }
+            }
+            throw last
+        }
+    }
+
+    static func relayFetch(_ url: URL, timeout: TimeInterval = 8,
+                           onStage: (@Sendable (String) -> Void)? = nil) async throws -> Data {
+        guard let ep = relayEndpoint else { throw VODError.network("未配置中转端点") }
+        let t0 = Date()
+        if ep.hasPrefix("ws://") || ep.hasPrefix("wss://") {
+            let d: Data
+            if ep == presetRelay {
+                // 主端点先跑，2 秒没成备用 workers.dev 并行竞速
+                d = try await hedged(delay: 2,
+                    { try await echWKFetch(endpoint: ep, url: url, timeout: timeout, onStage: onStage) },
+                    { VODLog.w("网络", "ech-wk 主端点 2 秒未成，备用 workers.dev 并行竞速")
+                      return try await echWKFetch(endpoint: backupRelay, url: url, timeout: timeout, onStage: onStage) })
+            } else {
+                d = try await echWKFetch(endpoint: ep, url: url, timeout: timeout, onStage: onStage)
+            }
+            VODLog.i("网络", "中转总耗时 \(Int(Date().timeIntervalSince(t0) * 1000)) ms · \(url.host ?? "") · \(d.count) 字节")
+            return d
         }
         // 裸域名（用户 Worker 地址）默认走 ech-wk WebSocket 协议
         if !ep.contains("?") && !ep.hasSuffix(".php") {
@@ -233,8 +261,9 @@ enum VODDoH {
     /// 隧道内发 HTTP/1.1 请求（目标走 80 端口，采集站普遍支持 http；
     /// https 目标需隧道内再套 TLS，iOS 公开 API 不支持分层，留待自研 TLS 栈）。
     /// token 走 Sec-WebSocket-Protocol（UserDefaults vodRelayToken，未设不发）。
-    static func echWKFetch(endpoint: String, url: URL, timeout: TimeInterval = 8) async throws -> Data {
-        guard let host = url.host?.lowercased(), let wsURL = URL(string: endpoint) else { throw VODError.badURL }
+    static func echWKFetch(endpoint: String, url: URL, timeout: TimeInterval = 8,
+                           onStage: (@Sendable (String) -> Void)? = nil) async throws -> Data {
+        guard let host = url.host?.lowercased(), URL(string: endpoint) != nil else { throw VODError.badURL }
         let path = url.path.isEmpty ? "/" : url.path
         let target = url.query.map { "\(path)?\($0)" } ?? path
         let httpReq = "GET \(target) HTTP/1.1\r\n"
@@ -242,12 +271,16 @@ enum VODDoH {
             + "User-Agent: \(VODService.userAgent)\r\n"
             + "Accept: */*\r\nAccept-Language: zh-CN,zh-Hans;q=0.9\r\n"
             + "Accept-Encoding: gzip, identity\r\nConnection: close\r\n\r\n"
-        // 先 DoH-IP 直连端点（域名直连被干扰时 URLSession 握手会超时），失败再 URLSession 兜底
-        do {
-            return try await echWKRaw(endpoint: endpoint, host: host, httpReq: httpReq, timeout: timeout)
-        } catch {
-            VODLog.w("网络", "ech-wk DoH-IP 直连失败（\(VODService.describe(error))），试 URLSession")
-        }
+        // DoH-IP 直连先跑，2.5 秒没成 URLSession 并行竞速（不再串行等满超时）
+        return try await hedged(delay: 2.5,
+            { try await echWKRaw(endpoint: endpoint, host: host, httpReq: httpReq, timeout: timeout, onStage: onStage) },
+            { try await echWKURLSession(endpoint: endpoint, host: host, httpReq: httpReq, timeout: timeout, onStage: onStage) })
+    }
+
+    private static func echWKURLSession(endpoint: String, host: String, httpReq: String, timeout: TimeInterval,
+                                        onStage: (@Sendable (String) -> Void)? = nil) async throws -> Data {
+        guard let wsURL = URL(string: endpoint) else { throw VODError.badURL }
+        onStage?("连接 Cloudflare（URLSession）")
         let token = UserDefaults.standard.string(forKey: "vodRelayToken")?.trimmingCharacters(in: .whitespaces) ?? ""
         let task: URLSessionWebSocketTask
         if token.isEmpty {
@@ -288,44 +321,62 @@ enum VODDoH {
         throw VODError.timeout
     }
 
-    /// 测试中转端点：经 DoH-IP 直连 Worker 做一次 WS 握手，返回可读结果。
-    static func testRelay() async -> String {
-        guard let ep = relayEndpoint else { return "中转已关闭" }
+    /// 测试中转端点：15 秒硬超时、阶段回调、可取消，绝不无限转圈。
+    static func testRelay(onStage: @escaping @Sendable (String) -> Void) async -> String {
+        guard relayEndpoint != nil else { return "中转已关闭" }
         let t0 = Date()
+        func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
         do {
-            _ = try await echWKFetch(endpoint: ep, url: URL(string: "http://example.com/")!, timeout: 10)
-            return "连接成功 · \(Int(Date().timeIntervalSince(t0) * 1000)) ms"
-        } catch {
-            if ep == presetRelay {
-                do {
-                    _ = try await echWKFetch(endpoint: backupRelay, url: URL(string: "http://example.com/")!, timeout: 10)
-                    return "主端点失败，备用 workers.dev 成功 · \(Int(Date().timeIntervalSince(t0) * 1000)) ms"
-                } catch { return "连接失败：\(VODService.describe(error))" }
+            onStage("解析中转地址")
+            _ = try await withTimeout(15) {
+                try await relayFetch(URL(string: "http://example.com/")!, timeout: 12, onStage: onStage)
             }
-            return "连接失败：\(VODService.describe(error))"
+            return "连接成功 · \(ms()) ms"
+        } catch is CancellationError {
+            return "已取消 · \(ms()) ms"
+        } catch {
+            if Task.isCancelled { return "已取消 · \(ms()) ms" }
+            return "连接失败：\(VODService.describe(error)) · \(ms()) ms"
         }
     }
 
     /// 端点域名直连被干扰时：DoH 解析 Cloudflare IP，NWConnection TLS（SNI=端点域名）
     /// 手写 WebSocket 握手/帧（client mask），协议与 URLSession 版一致。
-    private static func echWKRaw(endpoint: String, host: String, httpReq: String, timeout: TimeInterval) async throws -> Data {
+    private static func echWKRaw(endpoint: String, host: String, httpReq: String, timeout: TimeInterval,
+                                 onStage: (@Sendable (String) -> Void)? = nil) async throws -> Data {
         guard let epURL = URL(string: endpoint), let epHost = epURL.host?.lowercased() else { throw VODError.badURL }
         let secure = (epURL.scheme?.lowercased() ?? "wss") != "ws"
         let port = epURL.port ?? (secure ? 443 : 80)
         let path = epURL.path.isEmpty ? "/" : epURL.path
+        onStage?("解析中转地址")
+        let t0 = Date()
         let ips = await resolve(epHost)
         guard !ips.isEmpty else { throw VODError.network("DoH 解析不到中转端点 \(epHost)") }
-        var lastError: Error = VODError.timeout
-        for ip in ips.prefix(4) {
-            do {
-                let d = try await wsExchange(ip: ip, epHost: epHost, port: port, secure: secure,
-                                             path: path, connectFrame: "CONNECT:\(host):80|\(httpReq)",
-                                             timeout: timeout)
-                VODLog.i("网络", "ech-wk DoH-IP 直连救回 \(host)（端点 \(epHost) → \(ip)）· \(d.count) 字节")
-                return d
-            } catch { lastError = error }
+        VODLog.i("网络", "ech-wk 解析 \(epHost) → \(ips.count) 个 IP · \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+        onStage?("连接 Cloudflare（\(min(ips.count, 4)) 个 IP 竞速）")
+        // 多 IP 错峰 300ms 并行竞速，先成功者胜，不再逐个等满超时
+        return try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
+            for (i, ip) in ips.prefix(4).enumerated() {
+                g.addTask {
+                    do {
+                        if i > 0 { try await Task.sleep(nanoseconds: UInt64(i) * 300_000_000) }
+                        let d = try await wsExchange(ip: ip, epHost: epHost, port: port, secure: secure,
+                                                     path: path, connectFrame: "CONNECT:\(host):80|\(httpReq)",
+                                                     timeout: timeout, onStage: onStage)
+                        VODLog.i("网络", "ech-wk DoH-IP 直连救回 \(host)（端点 \(epHost) → \(ip)）· \(d.count) 字节 · \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+                        return .success(d)
+                    } catch { return .failure(error) }
+                }
+            }
+            var last: Error = VODError.timeout
+            for try await r in g {
+                switch r {
+                case .success(let d): g.cancelAll(); return d
+                case .failure(let e): if !(e is CancellationError) { last = e }
+                }
+            }
+            throw last
         }
-        throw lastError
     }
 
     private static func wsFrame(opcode: UInt8, payload: Data) -> Data {
@@ -345,7 +396,8 @@ enum VODDoH {
     }
 
     private static func wsExchange(ip: String, epHost: String, port: Int, secure: Bool, path: String,
-                                   connectFrame: String, timeout: TimeInterval) async throws -> Data {
+                                   connectFrame: String, timeout: TimeInterval,
+                                   onStage: (@Sendable (String) -> Void)? = nil) async throws -> Data {
         let token = UserDefaults.standard.string(forKey: "vodRelayToken")?.trimmingCharacters(in: .whitespaces) ?? ""
         let key = Data((0..<16).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
         var handshake = "GET \(path) HTTP/1.1\r\nHost: \(epHost)\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -354,7 +406,8 @@ enum VODDoH {
         handshake += "\r\n"
         let conn = makeConnection(host: epHost, ip: ip, port: port, scheme: secure ? "https" : "http")
         defer { conn.cancel() }
-        return try await withCheckedThrowingContinuation { cont in
+        return try await withTaskCancellationHandler {
+          try await withCheckedThrowingContinuation { cont in
             let box = ResumeBox(cont)
             let queue = DispatchQueue(label: "nptv.ws")
             let timer = DispatchWorkItem { conn.cancel(); box.resume(throwing: VODError.timeout) }
@@ -438,6 +491,7 @@ enum VODDoH {
                                 fail(VODError.network("ech-wk 握手失败 \(head.components(separatedBy: "\r\n").first ?? "")")); return
                             }
                             upgraded = true
+                            onStage?("发送测试请求")
                             buf = Data(buf[r.upperBound...])
                             conn.send(content: wsFrame(opcode: 1, payload: Data(connectFrame.utf8)),
                                       completion: .contentProcessed { _ in })
@@ -464,14 +518,15 @@ enum VODDoH {
             }
             conn.stateUpdateHandler = { state in
                 switch state {
-                case .ready: sendHandshake()
+                case .ready: onStage?("WebSocket 握手"); sendHandshake()
                 case .failed, .cancelled: fail(VODError.network("ech-wk 连接失败"))
                 default: break
                 }
             }
             conn.start(queue: queue)
             if conn.state == .ready { sendHandshake() }
-        }
+          }
+        } onCancel: { conn.cancel() }
     }
 
     private static func withTimeout<T>(_ seconds: Double, _ op: @escaping () async throws -> T) async throws -> T {
