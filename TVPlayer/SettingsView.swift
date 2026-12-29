@@ -25,9 +25,6 @@ struct SettingsView: View {
                     NavigationLink { PlaybackSettingsView().environmentObject(store) } label: {
                         SettingRow(L("播放内核与解码"), "cpu", .red, value: store.kernel.title)
                     }
-                    NavigationLink { EnhanceSettingsView().environmentObject(store) } label: {
-                        SettingRow(L("画面增强"), "wand.and.stars", .purple, value: store.enhanceOn ? L("已启用") : L("已关闭"))
-                    }
                     NavigationLink { GestureSettingsView().environmentObject(store) } label: {
                         SettingRow(L("换台与滑动手势"), "hand.draw.fill", .orange)
                     }
@@ -274,7 +271,7 @@ struct PlaybackSettingsView: View {
 
     /// 内核列表下面的说明（拆开拼，避免一长串三目运算拖慢类型检查）
     private var kernelFooter: String {
-        var t = L("切换后从下一次起播开始生效。画面增强和 VLC 线路的画中画需要 VLC 内核，开启时会自动使用 VLC。")
+        var t = L("切换后从下一次起播开始生效。VLC 线路的画中画需要 VLC 内核，开启时会自动使用 VLC。")
         if MPVEngine.available { t += "\n" + L("MPV 内核没有画中画；打开“回到桌面自动画中画”时会使用 VLC。") }
         if KSEngine.available { t += "\n" + L("KSPlayer 内核同样没有画中画；打开“回到桌面自动画中画”时会使用 VLC。") }
         if AetherKernel.available { t += "\n" + L("AetherEngine 内核同样没有画中画，RTMP / RTSP / 组播线路仍用 VLC。") }

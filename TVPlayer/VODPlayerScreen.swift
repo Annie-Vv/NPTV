@@ -494,22 +494,71 @@ struct VODPlayerScreen: View {
 
     var body: some View {
         GeometryReader { geo in
+            // 2.3.2 竖屏和腾讯视频 / 爱奇艺一样：播放画面在最上方（16:9），下面是详情、线路和选集，边看边选；
+            // 横屏照旧全屏。播放区在两种方向下都是同一个视图（只改大小），转屏不会重建播放画面
+            let boxH = land ? geo.size.height : (geo.size.width * 9 / 16).rounded()
+            ZStack(alignment: .top) {
+                if land { Color.black.ignoresSafeArea() } else {
+                    AppBackground().ignoresSafeArea()
+                    Color.black.frame(height: geo.safeAreaInsets.top).ignoresSafeArea(edges: .top)
+                }
+                VStack(spacing: 0) {
+                    playerArea(CGSize(width: geo.size.width, height: boxH))
+                        .frame(width: geo.size.width, height: boxH)
+                        // 竖屏裁在 16:9 框里；横屏画面要铺进安全区（灵动岛 / 横条那几条），不能裁
+                        .clipShape(Rectangle().inset(by: land ? -600 : 0))
+                    if !land {
+                        VODPlayingInfo(session: session)
+                    }
+                }
+                if land && showEpisodes { episodePanel(geo) }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .statusBarHidden(land)
+        .modifier(LandscapeSystemGestures(on: land))
+        .onAppear {
+            guard !started else { return }
+            started = true
+            session.start()
+            bump()
+        }
+        .onChange(of: store.aspect) { _ in player.applyAspect() }
+        .onChange(of: dragging) { d in if !d { endDrag() } }
+        .onChange(of: land) { l in if !l { showEpisodes = false } }
+        .onDisappear {
+            hideTask?.cancel()
+            hudHide?.cancel()
+            restoreBrightness()
+            session.close()
+            Orientation.unlock()
+        }
+        // 回到后台 / 下拉控制中心：系统亮度还给用户；回来再用播放页里调过的亮度（主流播放器都这样）
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            if let o = origBrightness, userBrightness != nil { UIScreen.main.brightness = o }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            if let b = userBrightness { UIScreen.main.brightness = b }
+        }
+    }
+
+    /// 播放区：画面 + 手势 + 控制层（横屏是整块屏幕，竖屏是顶部 16:9 的框）
+    private func playerArea(_ size: CGSize) -> some View {
             ZStack {
-                Color.black.ignoresSafeArea()
-                // 1.9.2：视频画框用整块屏幕（不避让灵动岛 / 底部横条）。以前画框按安全区大小，
-                // 横屏左右各少一条安全区宽度，铺满也留黑边。竖屏画框高度跟着画面比例走，不再固定 16:9
+                Color.black
+                // 1.9.2：横屏视频画框用整块屏幕（不避让灵动岛 / 底部横条）；竖屏在顶部框里完整显示
                 GeometryReader { full in
                     let fw = full.size.width, fh = full.size.height
                     VODVideoSurface(player: player, mode: surfaceMode, aspect: surfaceAspect)
                         .frame(width: fw, height: land ? fh : min(fw / max(surfaceAspect, 1.0), fh))
                         .frame(width: fw, height: fh)
                 }
-                .ignoresSafeArea()
+                .ignoresSafeArea(.container, edges: land ? .all : [])
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
                     .onTapGesture { toggleControls() }
                     .onTapGesture(count: 2) { player.togglePause(); bump() }
-                    .gesture(swipe(geo.size))
+                    .gesture(swipe(size))
                     // 左 / 右按物理位置算，阿拉伯语界面也不翻转
                     .environment(\.layoutDirection, .leftToRight)
                 if player.isBuffering || session.resolving {
@@ -526,7 +575,7 @@ struct VODPlayerScreen: View {
                             .padding(.horizontal, 14).padding(.vertical, 8)
                             .background(Capsule().fill(Color.black.opacity(0.35)))
                             .glassBG(.capsule)
-                            .padding(.top, land ? 16 : 60)
+                            .padding(.top, land ? 16 : 52)
                         Spacer()
                     }
                     .allowsHitTesting(false)
@@ -534,34 +583,7 @@ struct VODPlayerScreen: View {
                 }
                 if controls { overlay.transition(.opacity) }
                 if let h = hud { hudView(h.icon, h.value, h.text) }
-                if showEpisodes { episodePanel(geo) }
             }
-        }
-        .preferredColorScheme(.dark)
-        .statusBarHidden(land || !controls)
-        .modifier(LandscapeSystemGestures(on: land))
-        .onAppear {
-            guard !started else { return }
-            started = true
-            session.start()
-            bump()
-        }
-        .onChange(of: store.aspect) { _ in player.applyAspect() }
-        .onChange(of: dragging) { d in if !d { endDrag() } }
-        .onDisappear {
-            hideTask?.cancel()
-            hudHide?.cancel()
-            restoreBrightness()
-            session.close()
-            Orientation.unlock()
-        }
-        // 回到后台 / 下拉控制中心：系统亮度还给用户；回来再用播放页里调过的亮度（主流播放器都这样）
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            if let o = origBrightness, userBrightness != nil { UIScreen.main.brightness = o }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-            if let b = userBrightness { UIScreen.main.brightness = b }
-        }
     }
 
     // MARK: 画面比例（和直播 PlayerScreen 完全同一套规则）
@@ -638,7 +660,7 @@ struct VODPlayerScreen: View {
                     .background(Capsule().fill(Color.white.opacity(0.18)))
             }
         }
-        .padding(.horizontal, 14).padding(.top, 8)
+        .padding(.horizontal, land ? 14 : 10).padding(.top, land ? 8 : 6)
     }
 
     private var engineMenu: some View {
@@ -664,13 +686,13 @@ struct VODPlayerScreen: View {
     }
 
     private var centerButtons: some View {
-        HStack(spacing: land ? 56 : 40) {
+        HStack(spacing: land ? 56 : 30) {
             Button { session.previous(); bump() } label: { icon("backward.end.fill", 22) }
                 .disabled(!session.hasPrevious).opacity(session.hasPrevious ? 1 : 0.35)
             Button { player.skip(-10); bump() } label: { icon("gobackward.10", 26) }
             Button { player.togglePause(); bump() } label: {
-                icon(player.isPlaying ? "pause.fill" : "play.fill", 34)
-                    .frame(width: 66, height: 66)
+                icon(player.isPlaying ? "pause.fill" : "play.fill", land ? 34 : 26)
+                    .frame(width: land ? 66 : 50, height: land ? 66 : 50)
                     .background(Circle().fill(Color.white.opacity(0.16)))
             }
             Button { player.skip(10); bump() } label: { icon("goforward.10", 26) }
@@ -711,7 +733,8 @@ struct VODPlayerScreen: View {
                     pill(abs(player.rate - 1) < 0.01 ? L("倍速") : Self.rateText(player.rate), "speedometer")
                 }
                 .equatable()
-                if session.episodes.count > 1 {
+                // 竖屏选集就在画面下方，不用再弹面板；横屏保留
+                if land && session.episodes.count > 1 {
                     Button { withAnimation(.easeOut(duration: 0.22)) { showEpisodes = true; controls = false } } label: {
                         pill(L("选集"), "list.number")
                     }
@@ -726,7 +749,7 @@ struct VODPlayerScreen: View {
                 } label: { icon(land ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", 18) }
             }
         }
-        .padding(.horizontal, 16).padding(.bottom, land ? 10 : 18)
+        .padding(.horizontal, land ? 16 : 12).padding(.bottom, land ? 10 : 6)
     }
 
     static func rateText(_ r: Double) -> String {
@@ -734,9 +757,11 @@ struct VODPlayerScreen: View {
     }
 
     private func errorView(_ e: String) -> some View {
-        VStack(spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill").font(.title).foregroundColor(.orange)
-            Text(e).font(.subheadline).foregroundColor(.white).multilineTextAlignment(.center).padding(.horizontal, 30)
+        VStack(spacing: land ? 12 : 6) {
+            // 竖屏顶部框只有 16:9 那么高：去掉大图标、文字最多三行，按钮排两行
+            if land { Image(systemName: "exclamationmark.triangle.fill").font(.title).foregroundColor(.orange) }
+            Text(e).font(land ? .subheadline : .caption).foregroundColor(.white).multilineTextAlignment(.center)
+                .lineLimit(land ? nil : 3).padding(.horizontal, land ? 30 : 8)
             HStack(spacing: 10) {
                 Button {
                     if player.active { player.retry() } else { session.play(episode: session.episode, resume: true) }
@@ -749,13 +774,15 @@ struct VODPlayerScreen: View {
                 }
             }
             // 换源（和 TVBox / 影视仓一样，出错时总能换源搜索同名）
-            Button {
-                session.requestSearch()
-                close()
-            } label: { pill(L("换源搜索同名"), "magnifyingglass") }
-            Button { showLog = true } label: { pill(L("查看日志"), "doc.text.magnifyingglass") }
+            HStack(spacing: 10) {
+                Button {
+                    session.requestSearch()
+                    close()
+                } label: { pill(L("换源搜索同名"), "magnifyingglass") }
+                Button { showLog = true } label: { pill(L("查看日志"), "doc.text.magnifyingglass") }
+            }
         }
-        .padding(20)
+        .padding(land ? 20 : 10)
         .sheet(isPresented: $showLog) { VODLogSheet() }
         .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color.black.opacity(0.35)))
         .glassBG(.roundedRect(cornerRadius: 22))
@@ -1088,5 +1115,139 @@ struct UIKitMenuButton: UIViewRepresentable {
             }
         }
         b.menu = UIMenu(title: "", children: actions)
+    }
+}
+
+
+// MARK: - 2.3.2 竖屏播放页下方的详情（和腾讯视频 / 爱奇艺一样：上面看，下面选线路、选集、看简介）
+
+struct VODPlayingInfo: View {
+    @EnvironmentObject var vod: VODStore
+    @ObservedObject var session: VODPlayback
+    @State private var expanded = false
+    @State private var reversed = false
+
+    private var item: VODItem { session.item }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    header
+                    if !item.content.isEmpty { description }
+                    if !session.lines.isEmpty { lineTabs }
+                    episodeGrid
+                }
+                .padding(.horizontal, 16).padding(.top, 14).padding(.bottom, 30)
+            }
+            .onAppear { proxy.scrollTo(session.episode, anchor: .center) }
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(item.name).font(.title3.weight(.bold)).lineLimit(2)
+                let meta = [item.year, item.area, item.typeName, item.lang].filter { !$0.isEmpty }.joined(separator: " · ")
+                if !meta.isEmpty { Text(meta).font(.caption).foregroundColor(.secondary) }
+                if !item.remarks.isEmpty {
+                    Text(item.remarks).font(.caption.weight(.semibold)).foregroundColor(.red)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(Capsule().fill(Color.red.opacity(0.12)))
+                }
+                if !item.actor.isEmpty { info(L("主演"), item.actor) }
+                if let n = vod.source(item.sourceID)?.name, !n.isEmpty { info(L("来源"), n) }
+            }
+            Spacer(minLength: 0)
+            Button { vod.toggleFav(item) } label: {
+                let fav = vod.isFav(item.sourceID, item.vodID)
+                Image(systemName: fav ? "star.fill" : "star").font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(fav ? .yellow : .white)
+                    .frame(width: 38, height: 38).glassControl(.circle, opacity: 0.3)
+            }
+        }
+    }
+
+    private func info(_ k: String, _ v: String) -> some View {
+        (Text(k + "：").foregroundColor(.secondary) + Text(v).foregroundColor(.primary.opacity(0.85)))
+            .font(.caption).lineLimit(2)
+    }
+
+    private var description: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L("简介")).font(.headline)
+            Text(item.content).font(.subheadline).foregroundColor(.primary.opacity(0.8))
+                .lineLimit(expanded ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
+            if item.content.count > 60 {
+                Button(expanded ? L("收起") : L("展开")) { withAnimation { expanded.toggle() } }
+                    .font(.caption.weight(.semibold))
+            }
+        }
+    }
+
+    private var lineTabs: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(L("播放线路")).font(.headline)
+                Spacer()
+                Button { withAnimation { reversed.toggle() } } label: {
+                    Label(reversed ? L("倒序") : L("正序"), systemImage: "arrow.up.arrow.down").font(.caption.weight(.semibold))
+                }
+            }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(session.lines.indices, id: \.self) { i in
+                        let on = i == session.line
+                        Button {
+                            guard i != session.line else { return }
+                            // 换线路：同名的那一集接着看
+                            let eps = session.lines[i].episodes
+                            let e = eps.firstIndex { $0.name == session.current?.name } ?? min(session.episode, max(eps.count - 1, 0))
+                            session.play(episode: e, line: i, resume: true)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(session.lines[i].name).lineLimit(1)
+                                Text("\(session.lines[i].episodes.count)").font(.caption2.monospacedDigit()).opacity(0.7)
+                            }
+                            .font(.caption.weight(on ? .bold : .medium))
+                            .foregroundColor(on ? .white : .primary)
+                            .padding(.horizontal, 12).padding(.vertical, 7)
+                            .background(Group {
+                                if on { Capsule().fill(Color(red: 0.95, green: 0.25, blue: 0.4)) }
+                                else { Color.clear.glassBG(.capsule) }
+                            })
+                        }
+                        .buttonStyle(PressStyle())
+                    }
+                }
+            }
+        }
+    }
+
+    private var episodeGrid: some View {
+        let eps = session.episodes
+        let order: [Int] = reversed ? Array(eps.indices.reversed()) : Array(eps.indices)
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 76), spacing: 8)], spacing: 8) {
+            ForEach(order, id: \.self) { i in
+                let on = i == session.episode
+                Button {
+                    guard i != session.episode else { return }
+                    session.play(episode: i, resume: true)
+                } label: {
+                    HStack(spacing: 4) {
+                        if on { Image(systemName: "chart.bar.fill").font(.system(size: 9)) }
+                        Text(eps[i].name).lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    .font(.caption.weight(on ? .bold : .medium))
+                    .foregroundColor(on ? .white : .primary)
+                    .frame(maxWidth: .infinity).padding(.vertical, 10).padding(.horizontal, 4)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.primary.opacity(0.07)))
+                }
+                .buttonStyle(PressStyle())
+                .id(i)
+            }
+        }
     }
 }

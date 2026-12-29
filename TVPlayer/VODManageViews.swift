@@ -24,6 +24,7 @@ struct VODSourcesView: View {
     @State private var relayResult: String?
     @State private var relayStage = ""
     @State private var relayTask: Task<Void, Never>?
+    @State private var relayRun = 0
     @State private var tab = 0
     @State private var expandedGroups: Set<String> = ["available"]
 
@@ -95,8 +96,12 @@ struct VODSourcesView: View {
                 selectingParses = false
             }
         }
+        // 2.3.2：切到“中转”就自动测试一次连接（改地址保存 / 恢复默认后也会自动测），不用再手动点
+        .onChange(of: tab) { t in if t == 2 { runRelayTest() } }
+        .onDisappear { relayTask?.cancel() }
         .task {
             relayText = VODDoH.relayEndpoint ?? "off"
+            if tab == 2 { runRelayTest() }
             let v = await Task.detached(priority: .utility) { PosterCache.diskSize() }.value
             posterSize = v
         }
@@ -210,44 +215,26 @@ struct VODSourcesView: View {
                             if v.isEmpty { UserDefaults.standard.removeObject(forKey: "vodRelayEndpoint") }
                             else { UserDefaults.standard.set(v, forKey: "vodRelayEndpoint") }
                             relayResult = L("已保存")
+                            runRelayTest(restart: true)
                         }
                         .buttonStyle(.borderless)
                         Button(L("恢复默认")) {
                             UserDefaults.standard.removeObject(forKey: "vodRelayEndpoint")
                             relayText = VODDoH.presetRelay
                             relayResult = L("已恢复默认")
+                            runRelayTest(restart: true)
                         }
                         .buttonStyle(.borderless)
                         Button(L("关闭")) {
                             UserDefaults.standard.set("off", forKey: "vodRelayEndpoint")
+                            relayTask?.cancel(); relayRun += 1; relayTesting = false
                             relayText = "off"
                             relayResult = L("已关闭中转")
                         }
                         .buttonStyle(.borderless)
                         Spacer()
                         Button {
-                            if relayTesting {
-                                relayTask?.cancel()
-                            } else {
-                                relayTesting = true; relayResult = nil; relayStage = L("解析中转地址")
-                                relayTask = Task { @MainActor in
-                                    let t0 = Date()
-                                    let ticker = Task { @MainActor in
-                                        while !Task.isCancelled {
-                                            try? await Task.sleep(nanoseconds: 500_000_000)
-                                            if relayTesting {
-                                                relayStage = relayStage.components(separatedBy: " · ").first!
-                                                    + " · \(Int(Date().timeIntervalSince(t0)))s"
-                                            }
-                                        }
-                                    }
-                                    relayResult = await VODDoH.testRelay { stage in
-                                        Task { @MainActor in if relayTesting { relayStage = stage } }
-                                    }
-                                    ticker.cancel()
-                                    relayTesting = false
-                                }
-                            }
+                            if relayTesting { relayTask?.cancel() } else { runRelayTest() }
                         } label: {
                             if relayTesting {
                                 HStack(spacing: 6) {
@@ -267,6 +254,38 @@ struct VODSourcesView: View {
                 } header: { Text(L("中转通道")) } footer: {
                     Text(L("直连和加密 DNS 通道都连不上时，经你自己的 Cloudflare Worker 中转。默认已预置，不用填；改地址后点保存，填 off 或点关闭可停用。"))
                 }
+    }
+
+    /// 测试中转连接。restart = true：正在测也重新测（地址刚改过）；中转已关闭时不测
+    private func runRelayTest(restart: Bool = false) {
+        if relayTesting {
+            guard restart else { return }
+            relayTask?.cancel()
+        }
+        guard VODDoH.relayEndpoint != nil else { return }
+        relayRun += 1
+        let run = relayRun
+        relayTesting = true; relayResult = nil; relayStage = L("解析中转地址")
+        relayTask = Task { @MainActor in
+            let t0 = Date()
+            let ticker = Task { @MainActor in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    if relayTesting {
+                        relayStage = relayStage.components(separatedBy: " · ").first!
+                            + " · \(Int(Date().timeIntervalSince(t0)))s"
+                    }
+                }
+            }
+            let r = await VODDoH.testRelay { stage in
+                Task { @MainActor in if relayTesting { relayStage = stage } }
+            }
+            ticker.cancel()
+            // 被新一轮测试取代时（地址刚改过），不用旧结果覆盖新一轮
+            guard run == relayRun else { return }
+            relayResult = r
+            relayTesting = false
+        }
     }
 
     /// 可折叠分组行：点标题收起/展开，默认只展开可用组

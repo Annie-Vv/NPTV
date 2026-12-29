@@ -28,7 +28,8 @@ final class Store: ObservableObject {
     @Published var previewsWifiOnly = true { didSet { save(); Thumbs.shared.wifiOnly = previewsWifiOnly } }
     @Published var appearance: Appearance = .system { didSet { save() } }
     // 画面增强：总开关、功能保持
-    @Published var enhanceOn = true { didSet { save() } }
+    /// 2.3.2：画面增强（超分 / 补帧）整体移除，永远关闭
+    @Published var enhanceOn = false { didSet { if enhanceOn { enhanceOn = false } } }
     @Published var enhanceKeep = false { didSet { save() } }
     /// 最近播放的画面信息（设置页显示，不保存）
     @Published var nowVideo: VideoInfo?
@@ -80,7 +81,7 @@ final class Store: ObservableObject {
         previewsWifiOnly = ud.object(forKey: "pvWifi") as? Bool ?? true
         appearance = Appearance(rawValue: ud.string(forKey: "look") ?? "") ?? .system
         liveActivity = ud.object(forKey: "live") as? Bool ?? true
-        enhanceOn = ud.object(forKey: "enhOn") as? Bool ?? true
+        enhanceOn = false
         enhanceKeep = ud.bool(forKey: "enhKeep")
         backgroundPlay = ud.object(forKey: "bgPlay") as? Bool ?? true
         language = ud.string(forKey: "lang") ?? ""
