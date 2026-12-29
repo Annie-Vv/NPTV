@@ -1,13 +1,13 @@
 {
-  "version": "2.3.1",
-  "build": 75,
-  "minBuild": 75,
+  "version": "2.3.2",
+  "build": 76,
+  "minBuild": 76,
   "force": true,
-  "notes": "2.3.1 修复提示条、MPV 比例、重复按钮，移除画质增强",
+  "notes": "• 2.3.2 (76) 竖屏播放页改成上方画面、下方详情/线路/选集（边看边选）；中转通道进入页面自动测试连接；设置里的画面增强整体移除",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-82/NPTV-unsigned.ipa",
-  "size": 48827171,
-  "sha256": "ed3c0a657c7e5dadcf60a8757dea68a1f3f6b9fc451a91dfa14a671e471f6fe2",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-83/NPTV-unsigned.ipa",
+  "size": 48864150,
+  "sha256": "a920485cfd6513aed0b7fed1c24399c6795b7cdc31ec211e273860a604ea5b54",
   "mirrors": [],
   "date": "2026-12-29"
 }
