@@ -137,18 +137,20 @@ final class VODStore: ObservableObject {
         guard !targets.isEmpty, !checking else { return }
         for s in targets { testing.insert(s.id) }
         Task {
-            var it = targets.makeIterator()
-            await withTaskGroup(of: Void.self) { g in
-                func add(_ s: VODSource) {
-                    g.addTask {
-                        let p = await VODService.ping(s, checkSearch: false)
-                        await MainActor.run {
-                            self.status[s.id] = p; self.recordLatency(s.id, p); self.testing.remove(s.id)
-                        }
+            var idx = 0
+            while idx < targets.count {
+                let batch = Array(targets[idx..<min(idx + 6, targets.count)])
+                idx += batch.count
+                await withTaskGroup(of: (UUID, VODService.Ping).self) { g in
+                    for s in batch {
+                        g.addTask { (s.id, await VODService.ping(s, checkSearch: false)) }
+                    }
+                    for await (id, p) in g {
+                        self.status[id] = p
+                        self.recordLatency(id, p)
+                        self.testing.remove(id)
                     }
                 }
-                for _ in 0..<6 { if let s = it.next() { add(s) } }
-                for await _ in g { if let s = it.next() { add(s) } }
             }
         }
     }

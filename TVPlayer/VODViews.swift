@@ -1163,7 +1163,7 @@ struct SourcePickerSheet: View {
     }
     private var available: [VODSource] {
         vod.enabledSources.filter { match($0) && vod.latency[$0.id] != nil && !vod.latencyFailed.contains($0.id) }
-            .sorted { (vod.latency[$0.id] ?? .max) < (vod.latency[$1.id] ?? .max) }
+            .sorted { (vod.latency[$0.id] ?? Int.max) < (vod.latency[$1.id] ?? Int.max) }
     }
     private var untested: [VODSource] {
         vod.enabledSources.filter { match($0) && vod.latency[$0.id] == nil && !vod.latencyFailed.contains($0.id) }
