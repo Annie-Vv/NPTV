@@ -172,6 +172,8 @@ enum VODService {
         case .alt, .web:
             if let fu = flippedSchemeURL(base) { start = fu }
             startUA = altUserAgent; startKind = "okhttp"
+        case .doh:
+            break
         case .first, .browse, .browseAlt:
             if let ch = await VODHostMemo.shared.channel(base.host) {
                 if ch.scheme == "http", let hu = httpURL(base) { start = hu }
