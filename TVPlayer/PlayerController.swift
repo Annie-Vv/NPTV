@@ -207,7 +207,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func setLine(_ i: Int) { if lineIndex != i { lineIndex = i } }
     private func setEnhanceStatus(_ s: String) { if enhanceStatus != s { enhanceStatus = s } }
     private func setEnhanceActive(_ v: Bool) { if enhanceActive != v { enhanceActive = v } }
-    private func setWant(_ sr: Bool, _ fi: Bool) {
+    private func setWant(_ srIn: Bool, _ fi: Bool) {
+        // 2.3.1：画质增强（超分）已整体移除，永远不开
+        _ = srIn
+        let sr = false
         if wantSR != sr { wantSR = sr }
         if wantFI != fi { wantFI = fi }
     }

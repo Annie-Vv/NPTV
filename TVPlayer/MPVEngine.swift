@@ -52,7 +52,8 @@ final class MPVRenderView: UIView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
-/// 外层容器：跟随播放区域大小，把固定尺寸的 MPVRenderView 拉伸铺满（两者都是 16:9，不变形）
+/// 外层容器：跟随播放区域大小，把固定尺寸的 MPVRenderView 拉伸铺满。
+/// mpv 设了 keepaspect=no，画面铺满 16:9 画布；外层画框已经是画面的真实比例，拉伸后比例正好还原
 final class MPVView: UIView {
     let render = MPVRenderView(frame: .zero)
     var metalLayer: MPVMetalLayer { render.metalLayer }
@@ -153,14 +154,19 @@ final class MPVEngine {
             // 隔行信号（1080i）自动去隔行；逐行不处理
             ("deinterlace", "auto"),
             ("video-sync", "audio"),
+            // 2.3.1：画面比例交给外层画框（VideoHost 已按画面 / 强制比例摆好），mpv 把画面铺满自己固定 16:9 的画布。
+            // 以前 mpv 自己保持比例，在 16:9 画布里给 2.39:1 的电影加上下黑边，外层再把画布拉成 2.39:1，
+            // 画面被压扁（人脸变宽）。现在：mpv 铺满画布 → 外层按真实比例拉回来，比例正确、不裁画面
+            ("keepaspect", "no"),
         ]
         guard let c = MPVCore(layer: v.metalLayer, options: opts) else { return nil }
         view = v
         core = c
         c.observe(1, "time-pos", .double)
         c.observe(2, "paused-for-cache", .flag)
-        c.observe(3, "video-params/w", .int64)
-        c.observe(4, "video-params/h", .int64)
+        // 显示尺寸（已按像素宽高比换算）：变形片源（SAR ≠ 1）也能拿到正确的画面比例
+        c.observe(3, "video-params/dw", .int64)
+        c.observe(4, "video-params/dh", .int64)
         c.observe(5, "video-format", .string)
         c.observe(6, "vo-configured", .flag)
         c.observe(7, "estimated-vf-fps", .double)

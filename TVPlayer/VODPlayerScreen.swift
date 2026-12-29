@@ -480,6 +480,10 @@ struct VODPlayerScreen: View {
     @State private var dragStartValue: CGFloat = 0
     @State private var dragSeekFrom: Double = 0
     @State private var hud: (icon: String, value: CGFloat, text: String?)?
+    /// 2.3.1：亮度 / 音量 / 进度提示松手（或手势被系统打断）后自动消失，不会一直停在画面上
+    @State private var hudHide: Task<Void, Never>?
+    /// 手势被系统打断（来电、控制中心、边缘手势抢走）时 onEnded 不会被调用，靠它复位
+    @GestureState private var dragging = false
     /// 进播放页前的屏幕亮度：退出播放页 / 回到后台时恢复，回到前台再用播放页里调过的亮度
     @State private var origBrightness: CGFloat?
     @State private var userBrightness: CGFloat?
@@ -543,8 +547,10 @@ struct VODPlayerScreen: View {
             bump()
         }
         .onChange(of: store.aspect) { _ in player.applyAspect() }
+        .onChange(of: dragging) { d in if !d { endDrag() } }
         .onDisappear {
             hideTask?.cancel()
+            hudHide?.cancel()
             restoreBrightness()
             session.close()
             Orientation.unlock()
@@ -598,7 +604,7 @@ struct VODPlayerScreen: View {
         HStack(spacing: 12) {
             // 1.9.6 横屏左上角：和直播、主流播放器一样先退出全屏回到竖屏（播放不停）；竖屏时才是关闭播放页。
             // 以前横屏点它会同时“转回竖屏 + 关闭全屏页”，关闭动画和转屏动画叠在一起，页面跳一下、详情页还可能被转成横屏
-            circleButton(land ? "chevron.left" : "chevron.down") {
+            circleButton("chevron.left") {
                 if land { Orientation.set(landscape: false); bump() } else { close() }
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -889,6 +895,7 @@ struct VODPlayerScreen: View {
 
     private func swipe(_ size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 12)
+            .updating($dragging) { _, st, _ in st = true }
             .onChanged { v in
                 if dragKind == nil {
                     // 离屏幕左右边缘 20pt 以内起手不算（留给系统边缘手势）
@@ -920,11 +927,11 @@ struct VODPlayerScreen: View {
                     let b = min(max(dragStartValue - v.translation.height / max(size.height * 0.7, 1), 0), 1)
                     UIScreen.main.brightness = b
                     userBrightness = b
-                    hud = ("sun.max.fill", b, nil)
+                    showHUD(("sun.max.fill", b, nil))
                 case .volume:
                     let vol = min(max(dragStartValue - v.translation.height / max(size.height * 0.7, 1), 0), 1)
                     SystemVolume.set(Float(vol))
-                    hud = (vol <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill", vol, nil)
+                    showHUD((vol <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill", vol, nil))
                 case .seek:
                     // 整屏宽度 = 3 分钟（短片按片长），只改预览，松手才跳一次
                     let span = min(180, player.duration)
@@ -938,21 +945,48 @@ struct VODPlayerScreen: View {
                     }
                     let icon: String = d < 0 ? "gobackward" : "goforward"
                     let frac: CGFloat = CGFloat(t / max(player.duration, 1))
-                    hud = (icon, frac, text)
+                    showHUD((icon, frac, text))
                 case nil: break
                 }
             }
-            .onEnded { _ in
-                let k = dragKind
-                dragKind = nil
-                if k == .seek {
-                    player.seek(to: scrub)
-                    scrubbing = false
-                    player.scrubbing = false
-                    bump()
-                }
-                if hud != nil { withAnimation(.easeOut(duration: 0.3)) { hud = nil } }
+            .onEnded { _ in endDrag() }
+    }
+
+    /// 松手或手势被打断：进度拖动照样跳过去，提示条马上淡出（可以重复调用）
+    private func endDrag() {
+        let k = dragKind
+        dragKind = nil
+        if k == .seek {
+            player.seek(to: scrub)
+            scrubbing = false
+            player.scrubbing = false
+            bump()
+        }
+        hideHUD(after: 0)
+    }
+
+    private func showHUD(_ h: (icon: String, value: CGFloat, text: String?)) {
+        hud = h
+        // 兜底：1.5 秒没有新变化就自动消失（不管手势有没有正常结束）
+        hideHUD(after: 1.5)
+    }
+
+    private func hideHUD(after secs: Double) {
+        hudHide?.cancel()
+        if secs <= 0 {
+            if hud != nil { withAnimation(.easeOut(duration: 0.3)) { hud = nil } }
+            return
+        }
+        hudHide = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if dragKind != nil {
+                // 手指还按在屏幕上：继续显示，过一会再看；手势其实已经没了（被系统吞掉）就直接收尾
+                if dragging { hideHUD(after: 1.5) } else { endDrag() }
+                return
             }
+            withAnimation(.easeOut(duration: 0.3)) { hud = nil }
+        }
     }
 
     private func hudView(_ icon: String, _ value: CGFloat, _ text: String?) -> some View {

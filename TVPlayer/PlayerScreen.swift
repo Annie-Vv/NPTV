@@ -147,6 +147,9 @@ struct PlayerBody: View {
     @State private var dragZone: SwipeAction?
     @State private var dragStartValue: CGFloat = 0
     @State private var hud: (icon: String, value: CGFloat)?
+    /// 2.3.1：亮度 / 音量提示松手（或手势被系统打断）后自动消失
+    @State private var hudHide: Task<Void, Never>?
+    @GestureState private var dragging = false
     @State private var isLand = Orientation.isLandscape
     /// 频道列表里选中的分组（nil = 打开播放页时所在的列表）
     @State private var listTab: String?
@@ -247,6 +250,11 @@ struct PlayerBody: View {
         .onChange(of: panel) { p in back.panelOpen = p != nil }
         // 总开关关掉：立即停止增强
         .onChange(of: store.aspect) { _ in player.applyAspect() }
+        .onChange(of: dragging) { d in
+            // 手势被系统打断时 onEnded 不会来：在这里复位，提示条不会停在画面上
+            //（稍等一下再复位：正常松手时 onEnded 还要用 dragZone 判断换台）
+            if !d { hideHUD(after: 0.25) }
+        }
         .onChange(of: store.enhanceOn) { on in
             if !on {
                 player.setEnhance(superRes: false, frameInterp: false)
@@ -303,6 +311,7 @@ struct PlayerBody: View {
 
     private func swipe(size: CGSize, land: Bool) -> some Gesture {
         DragGesture(minimumDistance: 12)
+            .updating($dragging) { _, st, _ in st = true }
             .onChanged { v in
                 if back.active == true { return }
                 if dragZone == nil {
@@ -321,18 +330,18 @@ struct PlayerBody: View {
                 case .brightness:
                     let b = min(max(dragStartValue + delta, 0), 1)
                     UIScreen.main.brightness = b
-                    hud = ("sun.max.fill", b)
+                    showHUD(("sun.max.fill", b))
                 case .volume:
                     let vol = min(max(dragStartValue + delta, 0), 1)
                     SystemVolume.set(Float(vol))
-                    hud = ("speaker.wave.2.fill", vol)
+                    showHUD(("speaker.wave.2.fill", vol))
                 default: break
                 }
             }
             .onEnded { v in
                 let zone = dragZone
                 dragZone = nil
-                if hud != nil { withAnimation(.easeOut(duration: 0.3)) { hud = nil } }
+                hideHUD(after: 0)
                 if zone == .zap, abs(v.translation.height) > 50 {
                     var d = v.translation.height < 0 ? 1 : -1      // 上滑下一台
                     if store.reverseZap { d = -d }
@@ -341,6 +350,26 @@ struct PlayerBody: View {
                     withAnimation { showList = v.translation.width > 0 }   // 横屏右滑打开频道列表（从左边滑出），左滑收起
                 }
             }
+    }
+
+    private func showHUD(_ h: (icon: String, value: CGFloat)) {
+        hud = h
+        hideHUD(after: 1.5)
+    }
+
+    private func hideHUD(after secs: Double) {
+        hudHide?.cancel()
+        if secs <= 0 {
+            if hud != nil { withAnimation(.easeOut(duration: 0.3)) { hud = nil } }
+            return
+        }
+        hudHide = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            if dragZone != nil && dragging { hideHUD(after: 1.5); return }
+            dragZone = nil
+            withAnimation(.easeOut(duration: 0.3)) { hud = nil }
+        }
     }
 
     private func hudView(_ icon: String, _ value: CGFloat) -> some View {
@@ -971,8 +1000,6 @@ struct EnhancePanel: View {
                 }
             }
             .padding(.bottom, 6)
-            row(L("画质增强（超分）"), L("低分辨率画面放大到更高分辨率"), on: sr, action: onSR)
-            Divider().background(Color.white.opacity(0.15))
             row(L("帧率增强（补帧）"), L("25 / 30 帧补到 50 / 60 帧"), on: fi, action: onFI)
             if !status.isEmpty {
                 HStack(spacing: 6) {

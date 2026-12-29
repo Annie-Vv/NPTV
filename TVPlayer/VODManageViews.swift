@@ -121,23 +121,8 @@ struct VODSourcesView: View {
                                        onDelete: { confirmDeleteSources = true })
                     }
                 } header: {
-                    HStack {
-                        Text(L("影视源"))
-                        Spacer()
-                        if !vod.sources.isEmpty {
-                            Button(selectingSources ? L("完成") : L("多选")) {
-                                selectingSources.toggle()
-                                if !selectingSources { selectedSources = [] }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.borderless)
-                            Button { vod.checkAll() } label: {
-                                Label(vod.checking ? "\(vod.checkPhase) \(vod.checkDone)/\(vod.checkTotal) · 可用 \(vod.checkOK)" : L("一键检测"), systemImage: "stethoscope").font(.caption.weight(.semibold).monospacedDigit())
-                            }
-                            .buttonStyle(.borderless)
-                            .disabled(vod.checking || !vod.testing.isEmpty || selectingSources)
-                        }
-                    }
+                    // 2.3.1：多选 / 一键检测只放在顶部固定操作区，这里不再重复一份
+                    Text(L("影视源"))
                 } footer: {
                     Text(L("支持苹果CMS v10 采集接口（JSON 和 XML，例如 …/api.php/provide/vod/ 或 …/provide/vod/at/xml/）。左滑删除，右滑测速，点按编辑；点“多选”可全选批量删除。贴入 TVBox 配置地址会自动识别并导入可用部分。"))
                 }
@@ -188,18 +173,7 @@ struct VODSourcesView: View {
                     }
                     Button { showParseAdd = true } label: { SettingRow(L("添加解析接口"), "plus", .green) }
                 } header: {
-                    HStack {
-                        Text(L("解析接口"))
-                        Spacer()
-                        if !vod.parses.isEmpty {
-                            Button(selectingParses ? L("完成") : L("多选")) {
-                                selectingParses.toggle()
-                                if !selectingParses { selectedParses = [] }
-                            }
-                            .font(.caption.weight(.semibold))
-                            .buttonStyle(.borderless)
-                        }
-                    }
+                    Text(L("解析接口"))
                 } footer: {
                     Text(L("剧集地址不是直接的视频地址（网页播放页）时，按顺序把“解析接口 + 剧集地址”请求一遍，取返回里的视频地址。直链总是优先直接播放。"))
                 }
@@ -353,7 +327,7 @@ struct VODSourcesView: View {
                 Spacer()
                 Button { vod.checkAll() } label: {
                     Label(vod.checking ? "\(vod.checkPhase) \(vod.checkDone)/\(vod.checkTotal) · 可用 \(vod.checkOK)" : L("一键检测"), systemImage: "stethoscope")
-                }.buttonStyle(.borderless).disabled(vod.checking || selectingSources)
+                }.buttonStyle(.borderless).disabled(vod.checking || !vod.testing.isEmpty || selectingSources)
             }
             .font(.subheadline.weight(.semibold))
         } else if tab == 1 {

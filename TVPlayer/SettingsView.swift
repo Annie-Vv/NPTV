@@ -582,8 +582,6 @@ struct EnhanceSettingsView: View {
                 Text(L("打开后，换台后继续使用当前频道选择的画面增强状态。关闭后，退出播放或换台都需要重新开启。"))
             }
             GlassSection {
-                row(L("画质增强"), L("将较低分辨率的画面放大到更高分辨率后再显示（Apple 机器学习实时超分）。"),
-                    icon: "sparkles.tv", ok: srOK, note: srNote)
                 row(L("帧率增强"), L("为 25 / 29.97 / 30 FPS 视频提供低延迟补帧，画面更流畅（Apple 机器学习实时补帧）。"),
                     icon: "film.stack", ok: fiOK, note: fiNote)
             } header: { Text(L("可用功能")) } footer: {

@@ -342,7 +342,11 @@ extension KSCore: MediaPlayerDelegate {
         if let e = error {
             let ns = e as NSError
             var t = ns.localizedDescription
-            if let u = ns.userInfo[NSUnderlyingErrorKey] as? NSError { t += " / " + u.localizedDescription }
+            // 2.3.1：FFmpeg 的真实原因（例如 Invalid data found / Server returned 403 / Connection refused），
+            // 以前这里只显示“AVError 错误 1”，看不出为什么打不开
+            if let av = ns.userInfo[NSUnderlyingErrorKey] as? AVError {
+                t += " / " + (av.message.isEmpty ? "FFmpeg \(av.code)" : av.message + "（FFmpeg \(av.code)）")
+            } else if let u = ns.userInfo[NSUnderlyingErrorKey] as? NSError { t += " / " + u.localizedDescription }
             lastErrorText = t + "（\(ns.domain) \(ns.code)）"
         } else {
             lastErrorText = ""
