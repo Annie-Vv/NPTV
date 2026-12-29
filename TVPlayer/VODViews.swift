@@ -1197,7 +1197,7 @@ struct SourcePickerSheet: View {
             }
         }
         .navigationViewStyle(.stack)
-        .presentationDetents([.medium, .large])
+        .modifier(PickerDetents())
         .onAppear { vod.refreshLatencies() }
     }
 
@@ -1244,6 +1244,17 @@ struct SourcePickerSheet: View {
                 }
                 .buttonStyle(.plain)
             }
+        }
+    }
+}
+
+/// presentationDetents 是 iOS 16+，App 部署目标 iOS 15，低版本全屏 sheet
+struct PickerDetents: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 16.0, *) {
+            content.presentationDetents([.medium, .large])
+        } else {
+            content
         }
     }
 }
