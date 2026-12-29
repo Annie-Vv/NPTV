@@ -266,6 +266,7 @@ final class VODStore: ObservableObject {
                 let scheme = u.scheme?.lowercased() ?? "https"
                 return (h, scheme, u.port ?? (scheme == "https" ? 443 : 80))
             }
+            VODDoH.warmRelay()
             let pre = await VODDoH.prewarm(preTargets)
             VODLog.i("检测", "DoH 预解析 \(pre.ok)/\(pre.total) 个主机成功 · \(pre.ms) ms（阿里/腾讯/360 竞速）")
             // 流水线：并发 6 条单源链（第一轮5s→备用5s→网页6s，HTML 直达网页），

@@ -205,15 +205,65 @@ enum VODDoH {
         return v.isEmpty ? presetRelay : v
     }
 
+    /// 隧道已连上（CONNECTED）却一个字节没收到就被关：Worker 连不上目标。
+    /// 典型是目标站托管在 Cloudflare（Worker 出站 TCP 不能连回 Cloudflare 自家 IP），换端点也一样，直接放弃。
+    static let relayRefused = "目标站拒绝中转（多为 Cloudflare 托管站，Worker 无法转发）"
+    private static var relayRefusedHosts: [String: Date] = [:]   // 30 分钟内不再走中转
+    private static var backupDeadUntil = Date.distantPast        // 备用端点不可达时 10 分钟内跳过
+
+    static func isRelayRefused(_ e: Error) -> Bool {
+        if case VODError.network(let m) = e { return m == relayRefused }
+        return false
+    }
+
+    private static func relayRefusedRecently(_ host: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let t = relayRefusedHosts[host] else { return false }
+        if Date().timeIntervalSince(t) < 1800 { return true }
+        relayRefusedHosts[host] = nil
+        return false
+    }
+
+    /// 中转端点域名提前 DoH 解析进缓存（首次中转省掉 2 秒左右的解析）
+    static func warmRelay() {
+        guard let ep = relayEndpoint else { return }
+        var hosts: [String] = []
+        if let h = URL(string: ep.contains("://") ? ep : "wss://" + ep)?.host { hosts.append(h) }
+        if ep == presetRelay, Date() >= backupDeadUntil, let b = URL(string: backupRelay)?.host { hosts.append(b) }
+        for h in hosts { Task.detached(priority: .utility) { _ = await resolve(h) } }
+    }
+
+    /// 能确定换一路也没用的失败：不再等另一路
+    private static func isDefinitive(_ e: Error) -> Bool {
+        if isRelayRefused(e) { return true }
+        if case VODError.http(_) = e { return true }
+        return false
+    }
+
+    private final class Flag: @unchecked Sendable {
+        private let l = NSLock()
+        private var v = false
+        func set() { l.lock(); v = true; l.unlock() }
+        var isSet: Bool { l.lock(); defer { l.unlock() }; return v }
+    }
+
     /// 竞速：a 先跑，delay 秒没成功 b 并行加入，先成功者胜（失败快速切换，不串行等满）
     private static func hedged(delay: TimeInterval, label: String = "竞速",
                                _ a: @escaping () async throws -> Data,
                                _ b: @escaping () async throws -> Data) async throws -> Data {
-        try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
-            g.addTask { do { return .success(try await a()) } catch { return .failure(error) } }
+        let aFailed = Flag()
+        return try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
+            g.addTask {
+                do { return .success(try await a()) } catch { aFailed.set(); return .failure(error) }
+            }
             g.addTask {
                 do {
-                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                    // 第一路一失败就立刻起第二路，不再傻等满 delay
+                    var waited: TimeInterval = 0
+                    while waited < delay, !aFailed.isSet {
+                        try await Task.sleep(nanoseconds: 50_000_000)
+                        waited += 0.05
+                    }
                     return .success(try await b())
                 } catch { return .failure(error) }
             }
@@ -224,6 +274,11 @@ enum VODDoH {
                 case .failure(let e):
                     if !(e is CancellationError) {
                         last = e
+                        if isDefinitive(e) {
+                            g.cancelAll()
+                            VODLog.w("网络", "\(label)：\(VODService.describe(e))，换一路结果相同，不再等")
+                            throw e
+                        }
                         VODLog.w("网络", "\(label)：一路失败（\(VODService.describe(e))），等另一路")
                     }
                 }
@@ -236,15 +291,42 @@ enum VODDoH {
     static func relayFetch(_ url: URL, timeout: TimeInterval = 8,
                            onStage: (@Sendable (String) -> Void)? = nil) async throws -> Data {
         guard let ep = relayEndpoint else { throw VODError.network("未配置中转端点") }
+        let host = url.host?.lowercased() ?? ""
+        if !host.isEmpty, relayRefusedRecently(host) {
+            VODLog.w("网络", "中转跳过 \(host)：30 分钟内已确认 Worker 无法转发该站")
+            throw VODError.network(relayRefused)
+        }
+        do {
+            return try await relayFetchInner(ep: ep, url: url, timeout: timeout, onStage: onStage)
+        } catch {
+            if isRelayRefused(error), !host.isEmpty {
+                lock.lock(); relayRefusedHosts[host] = Date(); lock.unlock()
+                VODLog.w("网络", "\(host)：\(relayRefused)，30 分钟内不再走中转")
+            }
+            throw error
+        }
+    }
+
+    private static func relayFetchInner(ep: String, url: URL, timeout: TimeInterval,
+                                        onStage: (@Sendable (String) -> Void)?) async throws -> Data {
         let t0 = Date()
         if ep.hasPrefix("ws://") || ep.hasPrefix("wss://") {
             let d: Data
-            if ep == presetRelay {
-                // 主端点先跑，2 秒没成备用 workers.dev 并行竞速
+            if ep == presetRelay, Date() >= backupDeadUntil {
+                // 主端点先跑，2 秒没成（或主端点先失败）备用 workers.dev 并行竞速。
+                // workers.dev 在国内常被 DNS 污染 / 阻断：备用最多等 4 秒，不可达就 10 分钟内跳过
                 d = try await hedged(delay: 2, label: "中转主备端点",
                     { try await echWKFetch(endpoint: ep, url: url, timeout: timeout, onStage: onStage) },
-                    { VODLog.w("网络", "ech-wk 主端点 2 秒未成，备用 workers.dev 并行竞速")
-                      return try await echWKFetch(endpoint: backupRelay, url: url, timeout: timeout, onStage: onStage) })
+                    { VODLog.w("网络", "ech-wk 备用 workers.dev 并行竞速（最多 4 秒）")
+                      do {
+                          return try await echWKFetch(endpoint: backupRelay, url: url, timeout: min(timeout, 4), onStage: onStage)
+                      } catch {
+                          if !(error is CancellationError), !isDefinitive(error) {
+                              lock.lock(); backupDeadUntil = Date().addingTimeInterval(600); lock.unlock()
+                              VODLog.w("网络", "备用 workers.dev 不可达（\(VODService.describe(error))），10 分钟内只用主端点")
+                          }
+                          throw error
+                      } })
             } else {
                 d = try await echWKFetch(endpoint: ep, url: url, timeout: timeout, onStage: onStage)
             }
@@ -316,7 +398,7 @@ enum VODDoH {
             switch msg {
             case .string(let s):
                 if s == "CONNECTED" { connected = true }
-                else if s == "CLOSE" { throw VODError.network("ech-wk 隧道关闭") }
+                else if s == "CLOSE" { throw VODError.network(connected && buf.isEmpty ? relayRefused : "ech-wk 隧道关闭") }
                 else if s.hasPrefix("ERROR:") { throw VODError.network("ech-wk \(s)") }
                 else { buf.append(Data(s.utf8)) }
             case .data(let d):
@@ -339,13 +421,14 @@ enum VODDoH {
     /// 测试中转端点：15 秒硬超时、阶段回调、可取消，绝不无限转圈。
     static func testRelay(onStage: @escaping @Sendable (String) -> Void) async -> String {
         guard let ep = relayEndpoint else { VODLog.w("网络", "中转测试：已关闭"); return "中转已关闭" }
-        VODLog.i("网络", "中转测试开始：端点 \(ep)，目标 example.com:80")
+        // 测试目标不能放在 Cloudflare 上（example.com 就在 Cloudflare，Worker 连不回去，永远显示失败）
+        VODLog.i("网络", "中转测试开始：端点 \(ep)，目标 www.baidu.com:80")
         let t0 = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
         do {
             onStage("解析中转地址")
             _ = try await withTimeout(15) {
-                try await relayFetch(URL(string: "http://example.com/")!, timeout: 12, onStage: onStage)
+                try await relayFetch(URL(string: "http://www.baidu.com/")!, timeout: 12, onStage: onStage)
             }
             VODLog.i("网络", "中转测试成功 · \(ms()) ms")
             return "连接成功 · \(ms()) ms"
@@ -448,7 +531,7 @@ enum VODDoH {
                 if opcode == 1 {
                     let s = String(data: payload, encoding: .utf8) ?? ""
                     if s == "CONNECTED" { connected = true; VODLog.i("网络", "ech-wk 隧道已连接 \(epHost) → \(ip)") }
-                    else if s == "CLOSE" { fail(VODError.network("ech-wk 隧道关闭")) }
+                    else if s == "CLOSE" { fail(VODError.network(connected && body.isEmpty ? relayRefused : "ech-wk 隧道关闭")) }
                     else if s.hasPrefix("ERROR:") { fail(VODError.network("ech-wk \(s)")) }
                     else { body.append(payload) }
                 } else if opcode == 2 {
@@ -498,7 +581,7 @@ enum VODDoH {
                         if fin { handleMessage(opcode: opcode, payload: payload) }
                         else { fragOpcode = opcode; frag = payload }
                     case 8:
-                        fail(VODError.network("ech-wk 隧道关闭")); return
+                        fail(VODError.network(connected && body.isEmpty ? relayRefused : "ech-wk 隧道关闭")); return
                     case 9:
                         conn.send(content: wsFrame(opcode: 10, payload: payload), completion: .contentProcessed { _ in })
                     default:
