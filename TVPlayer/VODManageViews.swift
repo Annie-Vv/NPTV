@@ -24,38 +24,42 @@ struct VODSourcesView: View {
     @State private var relayResult: String?
     @State private var relayStage = ""
     @State private var relayTask: Task<Void, Never>?
+    @State private var tab = 0
+    @State private var expandedGroups: Set<String> = ["available"]
+
+    private var filteredSources: [VODSource] {
+        vod.sources.sorted { (vod.latency[$0.id] ?? Int.max) < (vod.latency[$1.id] ?? Int.max) }
+    }
+    private var filteredParses: [VODParse] { vod.parses }
 
     var body: some View {
         ZStack {
             AppBackground()
+            VStack(spacing: 0) {
+                VStack(spacing: 10) {
+                    Picker("", selection: $tab) {
+                        Text(L("影视源")).tag(0)
+                        Text(L("解析接口")).tag(1)
+                        Text(L("中转")).tag(2)
+                    }
+                    .pickerStyle(.segmented)
+                    actionBar
+                }
+                .padding(.horizontal, 16).padding(.top, 10).padding(.bottom, 4)
             List {
-                GlassSection {
+                if tab == 0 { GlassSection {
                     if vod.sources.isEmpty {
                         Text(L("还没有影视源。点右上角“+”添加苹果CMS接口，或导入 TVBox 配置。"))
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    ForEach(vod.sources) { s in
-                        sourceRow(s)
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                if selectingSources {
-                                    if selectedSources.contains(s.id) { selectedSources.remove(s.id) }
-                                    else { selectedSources.insert(s.id) }
-                                } else {
-                                    editing = s
-                                }
-                            }
-                            .swipeActions(edge: .leading) {
-                                Button { vod.test([s]) } label: { Label(L("测速"), systemImage: "speedometer") }.tint(.blue)
-                            }
-                    }
-                    .onDelete { vod.removeSources(at: $0) }
-                    .onMove { vod.moveSources(from: $0, to: $1) }
+                    sourceGroup("available", L("可用 · 按延迟排序"), filteredSources.filter { vod.latency[$0.id] != nil && !vod.latencyFailed.contains($0.id) })
+                    sourceGroup("untested", L("未测"), filteredSources.filter { vod.latency[$0.id] == nil && !vod.latencyFailed.contains($0.id) })
+                    sourceGroup("failed", L("失效"), filteredSources.filter { vod.latencyFailed.contains($0.id) })
                     if selectingSources && !vod.sources.isEmpty {
                         MultiSelectBar(total: vod.sources.count, selected: selectedSources.count,
                                        onToggleAll: {
-                                           selectedSources = selectedSources.count >= vod.sources.count
-                                               ? [] : Set(vod.sources.map { $0.id })
+                                           selectedSources = selectedSources.count >= filteredSources.count
+                                               ? [] : Set(filteredSources.map { $0.id })
                                        },
                                        onDelete: { confirmDeleteSources = true })
                     }
@@ -84,15 +88,16 @@ struct VODSourcesView: View {
                 if !vod.status.isEmpty && !vod.checking {
                     healthSection
                 }
+                }
 
-                GlassSection {
+                if tab == 0 { GlassSection {
                     Button { showImport = true } label: { SettingRow(L("导入 TVBox 配置"), "square.and.arrow.down.fill", .indigo) }
                 } footer: {
                     Text(L("导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"))
-                }
+                } }
 
-                GlassSection {
-                    ForEach(vod.parses) { p in
+                if tab == 1 { GlassSection {
+                    ForEach(filteredParses) { p in
                         HStack(spacing: 10) {
                             if selectingParses { SelectCircle(on: selectedParses.contains(p.id)) }
                             VStack(alignment: .leading, spacing: 2) {
@@ -113,13 +118,13 @@ struct VODSourcesView: View {
                             else { selectedParses.insert(p.id) }
                         }
                     }
-                    .onDelete { vod.parses.remove(atOffsets: $0) }
+                    .onDelete { idx in vod.removeParses(ids: Set(idx.map { filteredParses[$0].id })) }
                     .onMove { vod.parses.move(fromOffsets: $0, toOffset: $1) }
                     if selectingParses && !vod.parses.isEmpty {
                         MultiSelectBar(total: vod.parses.count, selected: selectedParses.count,
                                        onToggleAll: {
-                                           selectedParses = selectedParses.count >= vod.parses.count
-                                               ? [] : Set(vod.parses.map { $0.id })
+                                           selectedParses = selectedParses.count >= filteredParses.count
+                                               ? [] : Set(filteredParses.map { $0.id })
                                        },
                                        onDelete: { confirmDeleteParses = true })
                     }
@@ -139,9 +144,9 @@ struct VODSourcesView: View {
                     }
                 } footer: {
                     Text(L("剧集地址不是直接的视频地址（网页播放页）时，按顺序把“解析接口 + 剧集地址”请求一遍，取返回里的视频地址。直链总是优先直接播放。"))
-                }
+                } }
 
-                GlassSection {
+                if tab == 2 { GlassSection {
                     Toggle(isOn: $vod.autoNext) { SettingRow(L("自动播放下一集"), "forward.end.fill", .orange) }
                     Toggle(isOn: $vod.skipAds) { SettingRow(L("自动跳过插播广告"), "scissors", .pink) }
                     Button(role: .destructive) { confirmHistory = true } label: { Text(L("清空播放记录")) }
@@ -227,10 +232,11 @@ struct VODSourcesView: View {
                     }
                 } header: { Text(L("中转通道")) } footer: {
                     Text(L("直连和加密 DNS 通道都连不上时，经你自己的 Cloudflare Worker 中转。默认已预置，不用填；改地址后点保存，填 off 或点关闭可停用。"))
-                }
+                } }
             }
             .listStyle(.insetGrouped)
             .modifier(ClearList())
+            }
         }
         .navigationTitle(L("影视源"))
         .navigationBarTitleDisplayMode(.inline)
@@ -276,6 +282,88 @@ struct VODSourcesView: View {
             relayText = VODDoH.relayEndpoint ?? "off"
             let v = await Task.detached(priority: .utility) { PosterCache.diskSize() }.value
             posterSize = v
+        }
+    }
+
+    /// 可折叠分组行：点标题收起/展开，默认只展开可用组
+    @ViewBuilder
+    private func sourceGroup(_ key: String, _ title: String, _ list: [VODSource]) -> some View {
+        if !list.isEmpty {
+            Button {
+                if expandedGroups.contains(key) { expandedGroups.remove(key) } else { expandedGroups.insert(key) }
+            } label: {
+                HStack {
+                    Text(title).font(.subheadline.weight(.bold)).foregroundColor(.primary)
+                    Text("\(list.count)").font(.caption).foregroundColor(.secondary)
+                    Spacer()
+                    Image(systemName: expandedGroups.contains(key) ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.bold)).foregroundColor(.secondary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if expandedGroups.contains(key) || selectingSources {
+                ForEach(list) { s in
+                    sourceRow(s)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            if selectingSources {
+                                if selectedSources.contains(s.id) { selectedSources.remove(s.id) }
+                                else { selectedSources.insert(s.id) }
+                            } else { editing = s }
+                        }
+                        .swipeActions(edge: .leading) {
+                            Button { vod.test([s]) } label: { Label(L("测速"), systemImage: "speedometer") }.tint(.blue)
+                        }
+                        .swipeActions(edge: .trailing) {
+                            Button(role: .destructive) { vod.removeSources(ids: [s.id]) } label: { Label(L("删除"), systemImage: "trash") }
+                        }
+                }
+            }
+        }
+    }
+
+    /// 顶部固定操作区：不用滑到底
+    @ViewBuilder
+    private var actionBar: some View {
+        if tab == 0 {
+            HStack(spacing: 14) {
+                Button(selectingSources ? L("完成") : L("多选")) {
+                    selectingSources.toggle()
+                    if !selectingSources { selectedSources = [] }
+                }.buttonStyle(.borderless)
+                if selectingSources {
+                    Button(selectedSources.count >= filteredSources.count && !filteredSources.isEmpty ? L("取消全选") : L("全选")) {
+                        selectedSources = selectedSources.count >= filteredSources.count ? [] : Set(filteredSources.map { $0.id })
+                    }.buttonStyle(.borderless)
+                    Button(role: .destructive) { confirmDeleteSources = true } label: {
+                        Label(LF("删除所选（%@）", "\(selectedSources.count)"), systemImage: "trash")
+                    }.buttonStyle(.borderless).disabled(selectedSources.isEmpty)
+                }
+                Spacer()
+                Button { vod.checkAll() } label: {
+                    Label(vod.checking ? "\(vod.checkPhase) \(vod.checkDone)/\(vod.checkTotal) · 可用 \(vod.checkOK)" : L("一键检测"), systemImage: "stethoscope")
+                }.buttonStyle(.borderless).disabled(vod.checking || selectingSources)
+            }
+            .font(.subheadline.weight(.semibold))
+        } else if tab == 1 {
+            HStack(spacing: 14) {
+                Button(selectingParses ? L("完成") : L("多选")) {
+                    selectingParses.toggle()
+                    if !selectingParses { selectedParses = [] }
+                }.buttonStyle(.borderless)
+                if selectingParses {
+                    Button(selectedParses.count >= filteredParses.count && !filteredParses.isEmpty ? L("取消全选") : L("全选")) {
+                        selectedParses = selectedParses.count >= filteredParses.count ? [] : Set(filteredParses.map { $0.id })
+                    }.buttonStyle(.borderless)
+                    Button(role: .destructive) { confirmDeleteParses = true } label: {
+                        Label(LF("删除所选（%@）", "\(selectedParses.count)"), systemImage: "trash")
+                    }.buttonStyle(.borderless).disabled(selectedParses.isEmpty)
+                }
+                Spacer()
+                Button { showParseAdd = true } label: { Label(L("添加"), systemImage: "plus") }.buttonStyle(.borderless)
+            }
+            .font(.subheadline.weight(.semibold))
         }
     }
 
@@ -339,16 +427,7 @@ struct VODSourcesView: View {
                 Text(s.api).font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
-            if let p = vod.status[s.id] {
-                if vod.testing.contains(s.id) { ProgressView().scaleEffect(0.7) }
-                VStack(alignment: .trailing, spacing: 1) {
-                    Text(VODErrorText.ping(p)).font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundColor(p.ok ? (p.ms < 1500 ? .green : .orange) : .red)
-                    if p.ok && p.total > 0 { Text(LF("%@ 部", "\(p.total)")).font(.caption2).foregroundColor(.secondary) }
-                }
-            } else if vod.testing.contains(s.id) {
-                ProgressView().scaleEffect(0.8)
-            }
+            LatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
             Toggle("", isOn: Binding(get: { s.enabled }, set: { _ in vod.toggle(s) })).labelsHidden()
                 .disabled(selectingSources)
         }

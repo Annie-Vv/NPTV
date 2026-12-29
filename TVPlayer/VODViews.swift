@@ -354,6 +354,7 @@ struct VODHomeView: View {
     @State private var showManage = false
     @State private var showImport = false
     @State private var showAdd = false
+    @State private var showSourcePicker = false
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -438,23 +439,18 @@ struct VODHomeView: View {
     // 源切换：点一下弹出菜单
     private func sourceBar(_ s: VODSource) -> some View {
         HStack(spacing: 8) {
-            Menu {
-                ForEach(vod.enabledSources) { x in
-                    Button { vod.currentSourceID = x.id } label: {
-                        if x.id == s.id { Label(x.name, systemImage: "checkmark") } else { Text(x.name) }
-                    }
-                }
-                Divider()
-                Button { showAdd = true } label: { Label(L("添加影视源"), systemImage: "plus") }
-                Button { showImport = true } label: { Label(L("导入 TVBox 配置"), systemImage: "square.and.arrow.down") }
-            } label: {
+            Button { showSourcePicker = true } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "server.rack").font(.caption.weight(.bold)).foregroundColor(.red)
                     Text(s.name).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
+                    LatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
                     Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundColor(.secondary)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
                 .glassBG(.capsule)
+            }
+            .sheet(isPresented: $showSourcePicker) {
+                SourcePickerSheet(showAdd: $showAdd, showImport: $showImport).environmentObject(vod)
             }
             if let p = vod.status[s.id] {
                 Text(VODErrorText.ping(p)).font(.caption2.weight(.semibold).monospacedDigit())
@@ -1149,5 +1145,106 @@ struct WarmPressStyle: ButtonStyle {
             .onChange(of: configuration.isPressed) { pressed in
                 if pressed { onPress() }
             }
+    }
+}
+
+
+// MARK: 源选择（底部 sheet：搜索 + 实际延迟排序 + 分组，不再长菜单滑动）
+struct SourcePickerSheet: View {
+    @EnvironmentObject var vod: VODStore
+    @Environment(\.dismiss) private var dismiss
+    @Binding var showAdd: Bool
+    @Binding var showImport: Bool
+    @State private var expanded: Set<String> = ["recent", "available"]
+
+    private func match(_ s: VODSource) -> Bool { true }
+    private var recent: [VODSource] {
+        vod.recentSourceIDs.compactMap { id in vod.enabledSources.first { $0.id == id } }.filter(match)
+    }
+    private var available: [VODSource] {
+        vod.enabledSources.filter { match($0) && vod.latency[$0.id] != nil && !vod.latencyFailed.contains($0.id) }
+            .sorted { (vod.latency[$0.id] ?? .max) < (vod.latency[$1.id] ?? .max) }
+    }
+    private var untested: [VODSource] {
+        vod.enabledSources.filter { match($0) && vod.latency[$0.id] == nil && !vod.latencyFailed.contains($0.id) }
+    }
+    private var failed: [VODSource] {
+        vod.enabledSources.filter { match($0) && vod.latencyFailed.contains($0.id) }
+    }
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                List {
+                    section("recent", L("最近使用"), recent)
+                    section("available", L("可用 · 按延迟排序"), available)
+                    section("untested", L("未测"), untested)
+                    section("failed", L("失效"), failed)
+                    GlassSection {
+                        Button { dismiss(); showAdd = true } label: { SettingRow(L("添加影视源"), "plus", .green) }
+                        Button { dismiss(); showImport = true } label: { SettingRow(L("导入 TVBox 配置"), "square.and.arrow.down.fill", .indigo) }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .modifier(ClearList())
+            }
+            .background(AppBackground())
+            .navigationTitle(L("选择影视源"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button(L("完成")) { dismiss() }
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .presentationDetents([.medium, .large])
+        .onAppear { vod.refreshLatencies() }
+    }
+
+    @ViewBuilder
+    private func section(_ key: String, _ title: String, _ list: [VODSource]) -> some View {
+        if !list.isEmpty {
+            GlassSection {
+                if expanded.contains(key) {
+                ForEach(list) { s in
+                    Button {
+                        vod.selectSource(s.id)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark")
+                                .font(.subheadline.weight(.bold)).foregroundColor(.red)
+                                .opacity(s.id == vod.currentSource?.id ? 1 : 0)
+                                .frame(width: 18)
+                            Text(s.name).font(.subheadline.weight(s.id == vod.currentSource?.id ? .bold : .medium))
+                                .foregroundColor(.primary).lineLimit(1)
+                            Spacer()
+                            LatencyBadge(ms: vod.latency[s.id],
+                                         failed: vod.latencyFailed.contains(s.id),
+                                         testing: vod.testing.contains(s.id))
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                }
+            } header: {
+                Button {
+                    if expanded.contains(key) { expanded.remove(key) } else { expanded.insert(key) }
+                } label: {
+                    HStack {
+                        Text(title)
+                        Text("\(list.count)").foregroundColor(.secondary)
+                        Spacer()
+                        Image(systemName: expanded.contains(key) ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.bold)).foregroundColor(.secondary)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 }

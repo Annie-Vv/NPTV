@@ -204,3 +204,24 @@ extension View {
 #endif
     }
 }
+
+/// 实际延迟徽标：绿 <800ms / 橙 <2000ms / 红 ≥2000ms；未测「—」，失效「失效」
+struct LatencyBadge: View {
+    let ms: Int?
+    var failed = false
+    var testing = false
+    var body: some View {
+        Group {
+            if testing { ProgressView().scaleEffect(0.65).frame(width: 44) }
+            else if failed { badge(L("失效"), .red) }
+            else if let ms { badge("\(ms) ms", ms < 800 ? .green : (ms < 2000 ? .orange : .red)) }
+            else { badge("—", .secondary) }
+        }
+    }
+    private func badge(_ t: String, _ c: Color) -> some View {
+        Text(t).font(.caption2.weight(.bold).monospacedDigit()).foregroundColor(c)
+            .padding(.horizontal, 7).padding(.vertical, 2)
+            .background(Capsule().fill(c.opacity(0.14)))
+            .frame(minWidth: 44)
+    }
+}

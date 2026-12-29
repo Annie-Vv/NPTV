@@ -33,6 +33,16 @@ enum VODDoH {
         return URLSession(configuration: c)
     }()
 
+    /// WebSocket 专用 session：绝不能共用上面 4 秒资源超时的 DoH session，
+    /// 否则隧道还没建好就被系统掐掉（测试连接失败且无日志的根因之一）。
+    private static let wsSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 30
+        c.timeoutIntervalForResource = 60
+        c.waitsForConnectivity = false
+        return URLSession(configuration: c)
+    }()
+
     /// 三家 DoH 并行竞速合并 IP 池（去重保序），单家 2.5 秒超时。
     static func resolve(_ host: String, force: Bool = false) async -> [String] {
         let h = host.lowercased()
@@ -196,7 +206,7 @@ enum VODDoH {
     }
 
     /// 竞速：a 先跑，delay 秒没成功 b 并行加入，先成功者胜（失败快速切换，不串行等满）
-    private static func hedged(delay: TimeInterval,
+    private static func hedged(delay: TimeInterval, label: String = "竞速",
                                _ a: @escaping () async throws -> Data,
                                _ b: @escaping () async throws -> Data) async throws -> Data {
         try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
@@ -211,9 +221,14 @@ enum VODDoH {
             for try await r in g {
                 switch r {
                 case .success(let d): g.cancelAll(); return d
-                case .failure(let e): if !(e is CancellationError) { last = e }
+                case .failure(let e):
+                    if !(e is CancellationError) {
+                        last = e
+                        VODLog.w("网络", "\(label)：一路失败（\(VODService.describe(e))），等另一路")
+                    }
                 }
             }
+            VODLog.w("网络", "\(label)：全部失败（\(VODService.describe(last))）")
             throw last
         }
     }
@@ -226,7 +241,7 @@ enum VODDoH {
             let d: Data
             if ep == presetRelay {
                 // 主端点先跑，2 秒没成备用 workers.dev 并行竞速
-                d = try await hedged(delay: 2,
+                d = try await hedged(delay: 2, label: "中转主备端点",
                     { try await echWKFetch(endpoint: ep, url: url, timeout: timeout, onStage: onStage) },
                     { VODLog.w("网络", "ech-wk 主端点 2 秒未成，备用 workers.dev 并行竞速")
                       return try await echWKFetch(endpoint: backupRelay, url: url, timeout: timeout, onStage: onStage) })
@@ -272,7 +287,7 @@ enum VODDoH {
             + "Accept: */*\r\nAccept-Language: zh-CN,zh-Hans;q=0.9\r\n"
             + "Accept-Encoding: gzip, identity\r\nConnection: close\r\n\r\n"
         // DoH-IP 直连先跑，2.5 秒没成 URLSession 并行竞速（不再串行等满超时）
-        return try await hedged(delay: 2.5,
+        return try await hedged(delay: 2.5, label: "中转直连/URLSession \(endpoint)",
             { try await echWKRaw(endpoint: endpoint, host: host, httpReq: httpReq, timeout: timeout, onStage: onStage) },
             { try await echWKURLSession(endpoint: endpoint, host: host, httpReq: httpReq, timeout: timeout, onStage: onStage) })
     }
@@ -284,9 +299,9 @@ enum VODDoH {
         let token = UserDefaults.standard.string(forKey: "vodRelayToken")?.trimmingCharacters(in: .whitespaces) ?? ""
         let task: URLSessionWebSocketTask
         if token.isEmpty {
-            task = session.webSocketTask(with: wsURL)
+            task = wsSession.webSocketTask(with: wsURL)
         } else {
-            task = session.webSocketTask(with: wsURL, protocols: [token])
+            task = wsSession.webSocketTask(with: wsURL, protocols: [token])
         }
         task.resume()
         defer { task.cancel(with: .normalClosure, reason: nil) }
@@ -323,7 +338,8 @@ enum VODDoH {
 
     /// 测试中转端点：15 秒硬超时、阶段回调、可取消，绝不无限转圈。
     static func testRelay(onStage: @escaping @Sendable (String) -> Void) async -> String {
-        guard relayEndpoint != nil else { return "中转已关闭" }
+        guard let ep = relayEndpoint else { VODLog.w("网络", "中转测试：已关闭"); return "中转已关闭" }
+        VODLog.i("网络", "中转测试开始：端点 \(ep)，目标 example.com:80")
         let t0 = Date()
         func ms() -> Int { Int(Date().timeIntervalSince(t0) * 1000) }
         do {
@@ -331,11 +347,14 @@ enum VODDoH {
             _ = try await withTimeout(15) {
                 try await relayFetch(URL(string: "http://example.com/")!, timeout: 12, onStage: onStage)
             }
+            VODLog.i("网络", "中转测试成功 · \(ms()) ms")
             return "连接成功 · \(ms()) ms"
         } catch is CancellationError {
+            VODLog.w("网络", "中转测试已取消 · \(ms()) ms")
             return "已取消 · \(ms()) ms"
         } catch {
-            if Task.isCancelled { return "已取消 · \(ms()) ms" }
+            if Task.isCancelled { VODLog.w("网络", "中转测试已取消 · \(ms()) ms"); return "已取消 · \(ms()) ms" }
+            VODLog.w("网络", "中转测试失败：\(VODService.describe(error)) · \(ms()) ms")
             return "连接失败：\(VODService.describe(error)) · \(ms()) ms"
         }
     }
@@ -365,7 +384,12 @@ enum VODDoH {
                                                      timeout: timeout, onStage: onStage)
                         VODLog.i("网络", "ech-wk DoH-IP 直连救回 \(host)（端点 \(epHost) → \(ip)）· \(d.count) 字节 · \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
                         return .success(d)
-                    } catch { return .failure(error) }
+                    } catch {
+                        if !(error is CancellationError) {
+                            VODLog.w("网络", "ech-wk IP \(ip) 失败（\(VODService.describe(error))）· \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
+                        }
+                        return .failure(error)
+                    }
                 }
             }
             var last: Error = VODError.timeout
@@ -375,6 +399,7 @@ enum VODDoH {
                 case .failure(let e): if !(e is CancellationError) { last = e }
                 }
             }
+            VODLog.w("网络", "ech-wk 全部 IP 失败（端点 \(epHost)：\(VODService.describe(last))）")
             throw last
         }
     }
@@ -422,7 +447,7 @@ enum VODDoH {
             func handleMessage(opcode: UInt8, payload: Data) {
                 if opcode == 1 {
                     let s = String(data: payload, encoding: .utf8) ?? ""
-                    if s == "CONNECTED" { connected = true }
+                    if s == "CONNECTED" { connected = true; VODLog.i("网络", "ech-wk 隧道已连接 \(epHost) → \(ip)") }
                     else if s == "CLOSE" { fail(VODError.network("ech-wk 隧道关闭")) }
                     else if s.hasPrefix("ERROR:") { fail(VODError.network("ech-wk \(s)")) }
                     else { body.append(payload) }
@@ -491,6 +516,7 @@ enum VODDoH {
                                 fail(VODError.network("ech-wk 握手失败 \(head.components(separatedBy: "\r\n").first ?? "")")); return
                             }
                             upgraded = true
+                            VODLog.i("网络", "ech-wk 握手成功 \(epHost) → \(ip)")
                             onStage?("发送测试请求")
                             buf = Data(buf[r.upperBound...])
                             conn.send(content: wsFrame(opcode: 1, payload: Data(connectFrame.utf8)),
