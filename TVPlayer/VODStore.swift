@@ -16,6 +16,10 @@ final class VODStore: ObservableObject {
     @Published var skipAds = true { didSet { save() } }
     /// 测速结果（不保存）
     @Published var status: [UUID: VODService.Ping] = [:]
+    /// 实际延迟（ms）持久化，源选择按它排序；失效集合与最近使用同样持久化
+    @Published var latency: [UUID: Int] = [:]
+    @Published var latencyFailed = Set<UUID>()
+    @Published var recentSourceIDs: [UUID] = []
     @Published var testing = Set<UUID>()
     /// 一键检测进行中
     @Published var checking = false
@@ -40,6 +44,11 @@ final class VODStore: ObservableObject {
         if let d = ud.data(forKey: "vodFav"), let s = try? dec.decode([VODRecord].self, from: d) { favorites = s }
         if let d = ud.data(forKey: "vodHist"), let s = try? dec.decode([VODRecord].self, from: d) { history = s }
         if let s = ud.string(forKey: "vodCur"), let id = UUID(uuidString: s) { currentSourceID = id }
+        if let d = ud.data(forKey: "vodLatency"), let m = try? dec.decode([String: Int].self, from: d) {
+            latency = Dictionary(uniqueKeysWithValues: m.compactMap { k, v in UUID(uuidString: k).map { ($0, v) } })
+        }
+        latencyFailed = Set((ud.stringArray(forKey: "vodLatencyFail") ?? []).compactMap(UUID.init(uuidString:)))
+        recentSourceIDs = (ud.stringArray(forKey: "vodRecent") ?? []).compactMap(UUID.init(uuidString:))
         autoNext = ud.object(forKey: "vodAutoNext") as? Bool ?? true
         skipAds = ud.object(forKey: "vodSkipAds") as? Bool ?? true
         if currentSourceID == nil || !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
@@ -106,6 +115,44 @@ final class VODStore: ObservableObject {
     var currentSource: VODSource? { sources.first { $0.id == currentSourceID && $0.enabled } ?? enabledSources.first }
     func source(_ id: UUID) -> VODSource? { sources.first { $0.id == id } }
 
+    func selectSource(_ id: UUID) {
+        currentSourceID = id
+        recentSourceIDs = [id] + recentSourceIDs.filter { $0 != id }
+        recentSourceIDs = Array(recentSourceIDs.prefix(8))
+        ud.set(recentSourceIDs.map(\.uuidString), forKey: "vodRecent")
+    }
+
+    func recordLatency(_ id: UUID, _ p: VODService.Ping) {
+        if p.ok { latency[id] = p.ms; latencyFailed.remove(id) }
+        else { latencyFailed.insert(id) }
+        if let d = try? JSONEncoder().encode(Dictionary(uniqueKeysWithValues: latency.map { ($0.key.uuidString, $0.value) })) {
+            ud.set(d, forKey: "vodLatency")
+        }
+        ud.set(Array(latencyFailed).map(\.uuidString), forKey: "vodLatencyFail")
+    }
+
+    /// 打开源选择时后台刷新没测过的源延迟（并发上限 6，不阻塞界面）
+    func refreshLatencies() {
+        let targets = enabledSources.filter { status[$0.id] == nil && !testing.contains($0.id) }
+        guard !targets.isEmpty, !checking else { return }
+        for s in targets { testing.insert(s.id) }
+        Task {
+            var it = targets.makeIterator()
+            await withTaskGroup(of: Void.self) { g in
+                func add(_ s: VODSource) {
+                    g.addTask {
+                        let p = await VODService.ping(s, checkSearch: false)
+                        await MainActor.run {
+                            self.status[s.id] = p; self.recordLatency(s.id, p); self.testing.remove(s.id)
+                        }
+                    }
+                }
+                for _ in 0..<6 { if let s = it.next() { add(s) } }
+                for await _ in g { if let s = it.next() { add(s) } }
+            }
+        }
+    }
+
     /// 添加源；同一地址不重复添加。返回是否新加
     @discardableResult
     func addSource(name: String, api: String, format: VODSource.Format = .auto, searchable: Bool = true) -> Bool {
@@ -164,6 +211,7 @@ final class VODStore: ObservableObject {
             Task {
                 let p = await VODService.ping(s, checkSearch: true)
                 self.status[s.id] = p
+                self.recordLatency(s.id, p)
                 self.testing.remove(s.id)
             }
         }
@@ -176,6 +224,7 @@ final class VODStore: ObservableObject {
     /// 渐进显示：每源一有结果立刻写状态（重复源同步），界面马上去掉转圈显示结果
     private func publish(_ s: VODSource, _ p: VODService.Ping, groups: [String: [VODSource]], final: Bool) {
         status[s.id] = p
+        recordLatency(s.id, p)
         if final { testing.remove(s.id) }
         for d in groups[CMSAPI.dedupeKey(s)] ?? [] where d.id != s.id {
             status[d.id] = p
