@@ -214,7 +214,7 @@ struct LatencyBadge: View {
         Group {
             if testing { ProgressView().scaleEffect(0.65).frame(width: 44) }
             else if failed { badge(L("失效"), .red) }
-            else if let ms { badge("\(ms) ms", ms < 800 ? .green : (ms < 2000 ? .orange : .red)) }
+            else if let ms = ms { badge("\(ms) ms", ms < 800 ? .green : (ms < 2000 ? .orange : .red)) }
             else { badge("—", .secondary) }
         }
     }
