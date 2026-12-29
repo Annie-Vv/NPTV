@@ -1,13 +1,13 @@
 {
-  "version": "2.3.0",
-  "build": 74,
-  "minBuild": 73,
-  "force": false,
-  "notes": "2.3.0 中转提速",
+  "version": "2.3.1",
+  "build": 75,
+  "minBuild": 75,
+  "force": true,
+  "notes": "2.3.1 修复提示条、MPV 比例、重复按钮，移除画质增强",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-80/NPTV-unsigned.ipa",
-  "size": 48827377,
-  "sha256": "26673c7d3ec2d3f0e656c691c64cf0c3119fab86536013eea5649f90a11fd8d5",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-82/NPTV-unsigned.ipa",
+  "size": 48827171,
+  "sha256": "ed3c0a657c7e5dadcf60a8757dea68a1f3f6b9fc451a91dfa14a671e471f6fe2",
   "mirrors": [],
   "date": "2026-12-29"
 }
