@@ -1157,19 +1157,18 @@ struct SourcePickerSheet: View {
     @Binding var showImport: Bool
     @State private var expanded: Set<String> = ["recent", "available"]
 
-    private func match(_ s: VODSource) -> Bool { true }
     private var recent: [VODSource] {
-        vod.recentSourceIDs.compactMap { id in vod.enabledSources.first { $0.id == id } }.filter(match)
+        vod.recentSourceIDs.compactMap { id in vod.enabledSources.first { $0.id == id } }
     }
     private var available: [VODSource] {
-        vod.enabledSources.filter { match($0) && vod.latency[$0.id] != nil && !vod.latencyFailed.contains($0.id) }
+        vod.enabledSources.filter { vod.latency[$0.id] != nil && !vod.latencyFailed.contains($0.id) }
             .sorted { (vod.latency[$0.id] ?? Int.max) < (vod.latency[$1.id] ?? Int.max) }
     }
     private var untested: [VODSource] {
-        vod.enabledSources.filter { match($0) && vod.latency[$0.id] == nil && !vod.latencyFailed.contains($0.id) }
+        vod.enabledSources.filter { vod.latency[$0.id] == nil && !vod.latencyFailed.contains($0.id) }
     }
-    private var failed: [VODSource] {
-        vod.enabledSources.filter { match($0) && vod.latencyFailed.contains($0.id) }
+    private var failedList: [VODSource] {
+        vod.enabledSources.filter { vod.latencyFailed.contains($0.id) }
     }
 
     var body: some View {
@@ -1179,7 +1178,7 @@ struct SourcePickerSheet: View {
                     section("recent", L("最近使用"), recent)
                     section("available", L("可用 · 按延迟排序"), available)
                     section("untested", L("未测"), untested)
-                    section("failed", L("失效"), failed)
+                    section("failed", L("失效"), failedList)
                     GlassSection {
                         Button { dismiss(); showAdd = true } label: { SettingRow(L("添加影视源"), "plus", .green) }
                         Button { dismiss(); showImport = true } label: { SettingRow(L("导入 TVBox 配置"), "square.and.arrow.down.fill", .indigo) }
