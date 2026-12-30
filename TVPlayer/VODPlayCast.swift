@@ -133,7 +133,7 @@ struct VODCastPanel: View {
                        in: 0...max(dur, 1), onEditingChanged: { e in
                     if e { scrub = dlna.remotePosition; scrubbing = true } else { dlna.seek(to: scrub); scrubbing = false }
                 })
-                .tint(Color(red: 1, green: 0.3, blue: 0.42))
+                .tint(PlayerTheme.current.color)
                 .disabled(dur <= 0)
                 Text(dur > 0 ? VODPlayer.timeText(dur) : "--:--").font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.7))
             }

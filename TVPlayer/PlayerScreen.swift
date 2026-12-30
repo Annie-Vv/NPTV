@@ -148,7 +148,7 @@ struct PlayerBody: View {
     @State private var hideTask: Task<Void, Never>?
     @State private var toast: String?
     @State private var tab = 1            // 竖屏下方：0 分组 1 频道 2 节目 3 线路
-    @State private var panel: Panel?      // 线路 / 投屏 / 数字 / 更多 / 音轨 面板
+    @State private var panel: Panel?      // 线路 / 投屏 / 数字 / 更多 面板
     // 滑动手势
     @State private var dragZone: SwipeAction?
     @State private var dragStartValue: CGFloat = 0
@@ -166,8 +166,14 @@ struct PlayerBody: View {
     @State private var showLog = false
     /// 多画面关闭后要接着播的频道（多画面里没选“单独看”时回到原来的台）
     @State private var multiBack: Channel?
+    // 2.6.0：手势自定义 + 截图 / GIF
+    @AppStorage("gLiveH") private var gLiveH = LiveHSwipe.list.rawValue
+    @AppStorage("gLiveDouble") private var gLiveDouble = LiveDoubleTap.off.rawValue
+    @AppStorage("gLiveLong") private var gLiveLong = LiveLongPress.off.rawValue
+    @StateObject private var capture = CaptureSession()
+    @State private var longAt = Date.distantPast
 
-    enum Panel { case lines, cast, numpad, more, tracks }
+    enum Panel { case lines, cast, numpad, more }
 
     /// 横屏布局（iPad 不转屏：按“全屏”开关）
     private var landNow: Bool { Orientation.isPad ? padFull : isLand }
@@ -198,7 +204,7 @@ struct PlayerBody: View {
                                 .font(.caption.weight(on ? .bold : .medium))
                                 .foregroundColor(on ? .white : .white.opacity(0.75))
                                 .padding(.horizontal, 12).padding(.vertical, 6)
-                                .background(Capsule().fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.white.opacity(0.1)))
+                                .background(Capsule().fill(on ? PlayerTheme.current.color : Color.white.opacity(0.1)))
                         }
                         .buttonStyle(.plain)
                         .id(t)
@@ -270,6 +276,8 @@ struct PlayerBody: View {
         }
         .onChange(of: panel) { p in back.panelOpen = p != nil }
         .onChange(of: store.aspect) { _ in player.applyAspect() }
+        // 2.6.0：自动换线提示条
+        .onChange(of: player.lineNoticeSeq) { _ in flash(player.lineNotice, seconds: 3) }
         .onChange(of: dragging) { d in
             // 手势被系统打断时 onEnded 不会来：在这里复位，提示条不会停在画面上
             //（稍等一下再复位：正常松手时 onEnded 还要用 dragZone 判断换台）
@@ -304,6 +312,12 @@ struct PlayerBody: View {
             .environmentObject(store)
         }
         .sheet(isPresented: $showLog) { LiveLogSheet() }
+        .sheet(item: $capture.result) { r in CaptureResultSheet(result: r) }
+        .onChange(of: capture.message) { m in
+            guard let m else { return }
+            capture.message = nil
+            flash(m, seconds: 2.5)
+        }
     }
 
     // MARK: 视频区域（竖屏在上方 16:9，横屏铺满整个屏幕）
@@ -316,11 +330,13 @@ struct PlayerBody: View {
 
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture {
+                    .modifier(TapGestures(doubleOn: (LiveDoubleTap(rawValue: gLiveDouble) ?? .off) != .off, single: {
+                        if Date().timeIntervalSince(longAt) < 0.8 { return }   // 长按松手不算单击
                         if showList { withAnimation { showList = false } }
                         else { withAnimation { showControls.toggle() }; if showControls { scheduleHide() } }
-                    }
+                    }, double: { liveDoubleTap() }))
                     .gesture(swipe(size: g.size, land: land))
+                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.5, maximumDistance: 10).onEnded { _ in liveLongPress() })
 
                 if player.isBuffering {
                     VStack(spacing: 10) {
@@ -350,6 +366,7 @@ struct PlayerBody: View {
                 }
                 if land && showList { channelPanel.transition(.move(edge: .leading)) }
                 if let h = hud { hudView(h.icon, h.value) }
+                VStack { CaptureRecordingBadge(session: capture).padding(.top, land ? 18 : 10); Spacer() }
                 if let t = toast {
                     Text(t).font(.headline).padding(.horizontal, 18).padding(.vertical, 10)
                         .glassBG(.capsule).allowsHitTesting(false)
@@ -404,9 +421,50 @@ struct PlayerBody: View {
                     if store.reverseZap { d = -d }
                     zap(d)
                 } else if zone == nil, land, abs(v.translation.width) > 60, abs(v.translation.width) > abs(v.translation.height) {
-                    withAnimation { showList = v.translation.width > 0 }   // 横屏右滑打开频道列表（从左边滑出），左滑收起
+                    switch LiveHSwipe(rawValue: gLiveH) ?? .list {
+                    case .list: withAnimation { showList = v.translation.width > 0 }   // 横屏右滑打开频道列表（从左边滑出），左滑收起
+                    case .zap: if !showList { zap(v.translation.width < 0 ? 1 : -1) }
+                    case .off: break
+                    }
                 }
             }
+    }
+
+    // MARK: 2.6.0 双击 / 长按 / 截图
+
+    private func liveDoubleTap() {
+        guard let c = player.channel else { return }
+        switch LiveDoubleTap(rawValue: gLiveDouble) ?? .off {
+        case .off: break
+        case .pause: player.togglePause()
+        case .fav:
+            store.toggleFav(c)
+            flash(store.isFav(c) ? L("已收藏") : L("已取消收藏"))
+        case .line:
+            if c.urls.count > 1 { player.switchLine(); flash(player.lineLabel) } else { flash(L("只有一条线路")) }
+        case .list:
+            if landNow { withAnimation { showList.toggle() } } else { openPanel(.lines) }
+        }
+    }
+
+    private func liveLongPress() {
+        guard dragZone == nil, panel == nil else { return }
+        switch LiveLongPress(rawValue: gLiveLong) ?? .off {
+        case .off: return
+        case .lines: openPanel(.lines)
+        case .more: openPanel(.more)
+        case .snapshot: snapshot()
+        }
+        longAt = Date()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func snapshot() {
+        capture.snapshot(grab: { w, done in player.grabFrame(maxWidth: w, done) }, unsupported: player.captureUnsupported)
+    }
+
+    private func recordGIF() {
+        capture.recordGIF(seconds: 5, grab: { w, done in player.grabFrame(maxWidth: w, done) }, unsupported: player.captureUnsupported)
     }
 
     private func showHUD(_ h: (icon: String, value: CGFloat)) {
@@ -626,7 +684,7 @@ struct PlayerBody: View {
                         } else if let n = store.nowNext(c).now {
                             Text(n.title).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
                             HStack(spacing: 6) {
-                                ProgressView(value: progress(n)).tint(.red)
+                                ProgressView(value: progress(n)).tint(PlayerTheme.current.color)
                                 Text("\(time(n.start))–\(time(n.stop))").font(.caption2.monospacedDigit()).foregroundColor(.secondary)
                             }
                         } else {
@@ -747,6 +805,7 @@ struct PlayerBody: View {
                         }
                         Spacer()
                         LatencyBadge(url: item.element)
+                                LineHealthMark(url: item.element)
                     }
                     .padding(.vertical, 4)
                     .listRowBackground(Color.clear)
@@ -936,12 +995,11 @@ struct PlayerBody: View {
                 case .more:
                     LiveMorePanel(player: player,
                                   onPrevious: { closePanel(); backToPrevious() },
-                                  onTracks: { withAnimation(.easeOut(duration: 0.15)) { panel = .tracks } },
                                   onMultiView: { openMulti() },
                                   onLog: { closePanel(); showLog = true },
-                                  onClose: { closePanel() })
-                case .tracks:
-                    LiveTracksPanel(player: player, onClose: { closePanel() })
+                                  onClose: { closePanel() },
+                                  onSnapshot: { closePanel(); snapshot() },
+                                  onGIF: { closePanel(); recordGIF() })
                 }
             }
             .frame(maxWidth: land ? 420 : 360)
@@ -1032,10 +1090,10 @@ struct PlayerBody: View {
         if let c = player.zap(d) { flash(c.name) }
     }
 
-    private func flash(_ s: String) {
+    private func flash(_ s: String, seconds: Double = 1.5) {
         withAnimation { toast = s }
         Task {
-            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
             await MainActor.run { withAnimation { if toast == s { toast = nil } } }
         }
     }
@@ -1102,6 +1160,7 @@ struct LinesPanel: View {
                                 }
                                 Spacer(minLength: 6)
                                 LatencyBadge(url: item.element)
+                                LineHealthMark(url: item.element)
                             }
                             .padding(.horizontal, 12).padding(.vertical, 10)
                             .background(RoundedRectangle(cornerRadius: 12, style: .continuous)

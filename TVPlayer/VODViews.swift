@@ -126,7 +126,7 @@ struct PosterCard: View {
                 .overlay(alignment: .bottom) {
                     if let p = progress, p > 0 {
                         GeometryReader { g in
-                            Capsule().fill(LinearGradient(colors: [.red, .pink], startPoint: .leading, endPoint: .trailing))
+                            Capsule().fill(PlayerTheme.current.gradient)
                                 .frame(width: max(g.size.width * p, 3), height: 3)
                                 .frame(maxHeight: .infinity, alignment: .bottom)
                         }
@@ -767,6 +767,7 @@ struct VODDetailView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     header
+                    VODDoubanCard(item: item)
                     playButton
                     if !item.content.isEmpty { description }
                     if loading && lines.isEmpty {
@@ -977,7 +978,7 @@ struct VODDetailView: View {
                             .foregroundColor(on ? .white : .primary)
                             .padding(.horizontal, 12).padding(.vertical, 7)
                             .background(Group {
-                                if on { Capsule().fill(Color(red: 0.95, green: 0.25, blue: 0.4)) }
+                                if on { Capsule().fill(PlayerTheme.current.color) }
                                 else { Color.clear.glassBG(.capsule) }
                             })
                         }
@@ -1002,7 +1003,7 @@ struct VODDetailView: View {
                         .opacity(gone ? 0.4 : 1)
                         .frame(maxWidth: .infinity).padding(.vertical, 10).padding(.horizontal, 4)
                         .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.primary.opacity(0.07)))
+                            .fill(on ? PlayerTheme.current.color : Color.primary.opacity(0.07)))
                 }
                 // 按下（还没松手）就预解析这一集：松手时地址多半已经准备好
                 .buttonStyle(WarmPressStyle { warm(line: line, episode: i) })

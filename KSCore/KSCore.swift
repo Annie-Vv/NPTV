@@ -184,21 +184,6 @@ public final class KSCore: NSObject {
     public enum Fill { case fit, fill, stretch }
     public var fill: Fill = .fit { didSet { layoutVideo() } }
 
-    /// 2.5.0 音轨列表（id = trackID）。只在主线程读
-    public var audioTracks: [(id: Int, name: String, language: String?, selected: Bool)] {
-        guard let p = player else { return [] }
-        return p.tracks(mediaType: .audio).map { t in
-            (id: Int(t.trackID), name: t.name, language: t.languageCode, selected: t.isEnabled)
-        }
-    }
-
-    /// 2.5.0 切换音轨
-    public func selectAudioTrack(_ id: Int) {
-        guard let p = player,
-              let t = p.tracks(mediaType: .audio).first(where: { Int($0.trackID) == id }) else { return }
-        p.select(track: t)
-    }
-
     /// 当前画面截图（列表预览图用）
     public func snapshot(_ done: @escaping (UIImage?) -> Void) {
         // 当前显示的那一帧（主线程取帧，转图片在后台做）
