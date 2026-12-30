@@ -62,6 +62,12 @@ final class KSEngine {
         onEvent?(ev)
     }
 
+    /// 2.6.2 音量均衡（直播用；点播 load 前设回 false）
+    var normalizeAudio: Bool {
+        get { core.normalizeAudio }
+        set { core.normalizeAudio = newValue }
+    }
+
     func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?,
               start: Double = 0, vod: Bool = false, speed: Double = 1, headers: [String: String] = [:]) {
         apply(aspect)
@@ -115,6 +121,7 @@ final class KSEngine {
     var duration: Double { 0 }
     var position: Double { 0 }
     var lastErrorText: String { "" }
+    var normalizeAudio = false
     private init() {}
     func load(_ url: String, muted: Bool, hwDecode: Bool, maxHeight: Int, aspect: AspectMode?,
               start: Double = 0, vod: Bool = false, speed: Double = 1, headers: [String: String] = [:]) {}

@@ -31,6 +31,12 @@ final class VODStore: ObservableObject {
     @Published var syncing = Set<UUID>()
     /// 2.5.0：追剧更新提醒
     @Published var updateAlerts = false { didSet { ud.set(updateAlerts, forKey: "vodUpdateAlerts") } }
+    /// 2.6.2：片单（想看 / 在追 / 看完 + 自建）。键以 vod 开头，自动进备份
+    @Published var lists = VODListsData() { didSet { if loaded, let d = lists.encoded() { ud.set(d, forKey: "vodLists") } } }
+    /// 2.6.2：所有线路都失败时自动到其他源找同名同集
+    @Published var autoSwitchSource = true { didSet { ud.set(autoSwitchSource, forKey: "vodAutoSwitch") } }
+    /// 2.6.2：影视搜索历史
+    @Published var searchHistory = SearchHistory() { didSet { if loaded { searchHistory.save("vodSearchHist") } } }
     /// 测速结果（不保存）
     @Published var status: [UUID: VODService.Ping] = [:]
     /// 实际延迟（ms）持久化，源选择按它排序；失效集合与最近使用同样持久化
@@ -81,6 +87,9 @@ final class VODStore: ObservableObject {
         autoNext = ud.object(forKey: "vodAutoNext") as? Bool ?? true
         skipAds = ud.object(forKey: "vodSkipAds") as? Bool ?? true
         updateAlerts = ud.object(forKey: "vodUpdateAlerts") as? Bool ?? false
+        if let d = ud.data(forKey: "vodLists"), let l = VODListsData.decode(d) { lists = l }
+        autoSwitchSource = ud.object(forKey: "vodAutoSwitch") as? Bool ?? true
+        searchHistory = SearchHistory.load("vodSearchHist")
         if currentSourceID == nil || !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
             currentSourceID = enabledSources.first?.id
         }

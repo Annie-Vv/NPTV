@@ -813,6 +813,8 @@ struct VODDetailView: View {
                         .foregroundColor(vod.isFav(item.sourceID, item.vodID) ? .yellow : .primary)
                 }
             }
+            // 2.6.2 片单：想看 / 在追 / 看完 / 自建
+            ToolbarItem(placement: .navigationBarTrailing) { VODListMenu(item: item) }
         }
         .task {
             await load()
@@ -845,8 +847,7 @@ struct VODDetailView: View {
         if let c = await VODService.cachedDetail(s, id: item.vodID) {
             if !item.hasDetail || c.item.lines.count >= item.lines.count {
                 item = c.item
-                if let r = record, let i = lines.firstIndex(where: { $0.name == r.lineName }) { line = i }
-                else if line >= lines.count { line = 0 }
+                pickRememberedLine()
             }
             if c.age < VODPageCache.ttl { return }
         }
@@ -857,14 +858,21 @@ struct VODDetailView: View {
             if let d = try await VODService.detail(s, id: item.vodID) {
                 item = d
                 // 默认选上次看的线路
-                if let r = record, let i = lines.firstIndex(where: { $0.name == r.lineName }) { line = i }
-                else if line >= lines.count { line = 0 }
+                pickRememberedLine()
             } else if !item.hasDetail {
                 error = L("没有找到这部影片")
             }
         } catch {
             if !item.hasDetail { self.error = VODErrorText.text(error) }
         }
+    }
+
+    /// 默认线路：上次看的线路 → 2.6.2 剧集记忆里这部剧用的线路（换了源也按线路名找）→ 第一条
+    private func pickRememberedLine() {
+        if let r = record, let i = lines.firstIndex(where: { $0.name == r.lineName }) { line = i; return }
+        let mem = VODMemoryStore.load(source: item.sourceID.uuidString, vodID: item.vodID, title: item.name)
+        if let i = VODMemoryStore.lineIndex(mem, lineNames: lines.map(\.name)) { line = i; return }
+        if line >= lines.count { line = 0 }
     }
 
     private var header: some View {
@@ -1173,9 +1181,9 @@ struct VODSearchView: View {
                         .focused($focused)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.search)
-                        .onSubmit { model.search(q, sources: sources) }
+                        .onSubmit { run(q) }
                     if !q.isEmpty {
-                        Button { q = ""; model.cancel(); model.groups = [] } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
+                        Button { q = ""; model.cancel(); model.groups = []; model.total = 0 } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
                     }
                 }
                 .padding(.horizontal, 14).padding(.vertical, 11)
@@ -1197,12 +1205,21 @@ struct VODSearchView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             if q.isEmpty, !initialQuery.isEmpty {
-                q = initialQuery
-                model.search(initialQuery, sources: sources)
+                run(initialQuery)
             }
             focused = q.isEmpty
         }
         .onDisappear { model.cancel() }
+    }
+
+    /// 2.6.2：搜索并记入历史
+    private func run(_ text: String) {
+        let k = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty else { return }
+        q = k
+        focused = false
+        vod.searchHistory.add(k)
+        model.search(k, sources: sources)
     }
 
     @ViewBuilder private var results: some View {
@@ -1210,6 +1227,9 @@ struct VODSearchView: View {
             Spacer()
             Text(L("没有可搜索的影视源")).foregroundColor(.secondary)
             Spacer()
+        } else if model.groups.isEmpty && !model.searching && model.total == 0 {
+            // 2.6.2：还没搜：显示搜索历史和豆瓣热搜，点一下就搜
+            VODSearchSuggestions { run($0) }
         } else if model.groups.isEmpty {
             Spacer()
             if !model.searching && model.total > 0 { Text(LF("没有找到“%@”", q)).foregroundColor(.secondary) }
@@ -1265,6 +1285,8 @@ struct VODLibraryView: View {
     @ObservedObject private var dl = VODDownloads.shared
     @State private var tab = 0
     @State private var confirmClear = false
+    /// 2.6.2：海报墙 / 列表（默认海报墙）
+    @AppStorage("vodLibGrid") private var grid = true
 
     private var list: [VODRecord] { tab == 0 ? vod.history : vod.favorites }
 
@@ -1275,9 +1297,13 @@ struct VODLibraryView: View {
                 Picker("", selection: $tab) {
                     Text(L("播放记录")).tag(0)
                     Text(L("收藏")).tag(1)
+                    Text(L("片单")).tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16).padding(.vertical, 8)
+                if tab == 2 {
+                    VODListsView()
+                } else {
                 // 2.5.0：离线下载入口 + 追剧更新提醒
                 HStack(spacing: 10) {
                     NavigationLink { VODDownloadsView() } label: {
@@ -1300,6 +1326,14 @@ struct VODLibraryView: View {
                     Spacer()
                     Text(tab == 0 ? L("还没有播放记录") : L("还没有收藏")).foregroundColor(.secondary)
                     Spacer()
+                } else if grid {
+                    // 2.6.2 海报墙：同一部剧只显示一张（不同源的同名影片合并成最近的一条）
+                    VODPosterWall(items: VODPosterWall.from(list, history: tab == 0), onRemove: { w in
+                        let name = VODMatch.normalize(w.item.name)
+                        for r in list where r.id == w.id || (!name.isEmpty && VODMatch.normalize(r.name) == name) {
+                            if tab == 0 { vod.removeHistory(r) } else { vod.removeFav(r) }
+                        }
+                    }, removeTitle: tab == 0 ? L("删除记录") : L("取消收藏"))
                 } else {
                     List {
                         ForEach(list) { r in
@@ -1313,12 +1347,17 @@ struct VODLibraryView: View {
                     .listStyle(.plain)
                     .modifier(ClearList())
                 }
+                }
             }
         }
         .navigationTitle(L("历史与收藏"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                if tab != 2 {
+                    Button { grid.toggle() } label: { Image(systemName: grid ? "list.bullet" : "square.grid.2x2") }
+                        .accessibilityLabel(grid ? L("列表") : L("海报墙"))
+                }
                 if tab == 0 && !vod.history.isEmpty {
                     Button(L("清空")) { confirmClear = true }
                 }

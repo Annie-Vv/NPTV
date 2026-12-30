@@ -799,6 +799,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         attach(e.view)
         e.onEvent = { [weak self] ev in self?.mpvEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
+        e.normalizeAudio = false   // 2.6.2 音量均衡只用于直播（单例和直播共用，点播关掉）
         e.load(load, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
                aspect: nil, start: pendingStart, vod: true, speed: effectiveRate, headers: headers)
     }
@@ -823,6 +824,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         attach(e.view)
         e.onEvent = { [weak self] ev in self?.ksEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
+        e.normalizeAudio = false   // 2.6.2 音量均衡只用于直播（单例和直播共用，点播关掉）
         e.load(load, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
                aspect: nil, start: pendingStart, vod: true, speed: effectiveRate, headers: headers)
     }

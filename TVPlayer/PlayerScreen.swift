@@ -172,6 +172,10 @@ struct PlayerBody: View {
     @AppStorage("gLiveLong") private var gLiveLong = LiveLongPress.off.rawValue
     @StateObject private var capture = CaptureSession()
     @State private var longAt = Date.distantPast
+    // 2.6.2：画面锁（防误触）+ 键盘 / 手柄数字选台
+    @State private var locked = false
+    @AppStorage("playerLockBtn") private var lockBtn = true
+    @StateObject private var digits = DigitEntry()
 
     enum Panel { case lines, cast, numpad, more }
 
@@ -257,11 +261,32 @@ struct PlayerBody: View {
                     }
                 }
                 if let p = panel { panelView(p, land: land).transition(.opacity) }
+                // 2.6.2 画面锁：盖住整个播放页，所有手势都无效，只留一个小锁按钮
+                if locked {
+                    PlayerLockOverlay(locked: $locked, land: land)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
         .statusBarHidden(landNow)
+        .playerInput { handleKey($0) }
+        .onChange(of: locked) { l in
+            back.panelOpen = l || panel != nil   // 锁定时不响应返回手势
+            if l {
+                hideTask?.cancel()
+                withAnimation(.easeOut(duration: 0.2)) { showControls = false; showList = false; panel = nil }
+                Orientation.freeze()             // 锁定时不转屏
+                LiveLog.i("画面锁", "锁定")
+            } else {
+                Orientation.thaw()
+                withAnimation { showControls = true }
+                scheduleHide()
+                LiveLog.i("画面锁", "解锁")
+            }
+        }
         // 横屏：底部 / 边缘的系统手势让位给控制栏（点按钮不会被系统先拦一下），并隐藏底部横条
         .modifier(LandscapeSystemGestures(on: landNow))
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
@@ -274,7 +299,7 @@ struct PlayerBody: View {
             player.zapList = channels
             scheduleHide()
         }
-        .onChange(of: panel) { p in back.panelOpen = p != nil }
+        .onChange(of: panel) { p in back.panelOpen = p != nil || locked }
         .onChange(of: store.aspect) { _ in player.applyAspect() }
         // 2.6.0：自动换线提示条
         .onChange(of: player.lineNoticeSeq) { _ in flash(player.lineNotice, seconds: 3) }
@@ -284,6 +309,7 @@ struct PlayerBody: View {
             if !d { hideHUD(after: 0.25) }
         }
         .onDisappear {
+            Orientation.thaw()
             restoreBrightness()
             Orientation.set(landscape: false)
             Orientation.unlock()
@@ -348,7 +374,10 @@ struct PlayerBody: View {
                 }
 
                 if showControls { (land ? AnyView(landControls) : AnyView(portraitControls)).transition(.opacity) }
-                else if let cu = player.catchup {
+                if showControls && lockBtn && !locked && panel == nil && !(land && showList) {
+                    PlayerLockButton(land: land) { locked = true }.transition(.opacity)
+                }
+                if !showControls, let cu = player.catchup {
                     // 控制栏收起时也看得出在回看 / 时移
                     VStack {
                         HStack {
@@ -1088,6 +1117,45 @@ struct PlayerBody: View {
 
     private func zap(_ d: Int) {
         if let c = player.zap(d) { flash(c.name) }
+    }
+
+    /// 2.6.2 键盘 / 手柄：↑↓ 换台，←→ 回看 / 时移里快退快进 10 秒，空格暂停，回车显示 / 隐藏控制栏，
+    /// 数字键选台（当前列表第 n 个），Esc / B 返回，肩键 / PageUp / PageDown 换台。画面锁定时全部忽略
+    private func handleKey(_ e: PlayerInputEvent) {
+        guard !locked, !showMulti else { return }
+        switch e {
+        case .up, .previousItem: zap(-1)
+        case .down, .nextItem: zap(1)
+        case .left, .right:
+            if player.catchup != nil {
+                let t = player.catchupPos + (e == .left ? -10 : 10)
+                player.seekCatchup(to: t)
+                flash(e == .left ? L("后退 10 秒") : L("前进 10 秒"))
+            } else if landNow {
+                withAnimation { showList = e == .left }
+            }
+        case .playPause:
+            player.togglePause()
+            withAnimation { showControls = true }
+            scheduleHide()
+        case .select:
+            withAnimation { showControls.toggle() }
+            if showControls { scheduleHide() }
+        case .back:
+            if panel != nil { closePanel() }
+            else if showList { withAnimation { showList = false } }
+            else if landNow { exitFull() }
+            else { dismiss() }
+        case .digit(let d):
+            digits.add(d) { n in
+                let list = shownChannels
+                guard list.indices.contains(n - 1) else { flash(LF("没有第 %@ 个频道", "\(n)")); return }
+                let c = list[n - 1]
+                pick(c)
+                flash("\(n)  " + c.name)
+            }
+            flash(digits.text, seconds: 1.6)
+        }
     }
 
     private func flash(_ s: String, seconds: Double = 1.5) {
