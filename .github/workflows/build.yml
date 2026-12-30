@@ -52,8 +52,18 @@ jobs:
           grep -c "warning:" build.log || true
       - name: Package unsigned IPA
         run: |
+          set -euo pipefail
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/NPTV.app Payload/
+          chmod -R u+w Payload
+          RO=$(find Payload ! -perm -u+w | head -20)
+          if [ -n "$RO" ]; then echo "error: read-only files in Payload:"; echo "$RO"; exit 1; fi
+          echo "read-only files: 0"
+          echo "Frameworks:"
+          ls -1 Payload/NPTV.app/Frameworks 2>/dev/null || true
+          echo "PlugIns:"
+          ls -1 Payload/NPTV.app/PlugIns 2>/dev/null || true
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" -c "Print :CFBundleVersion" Payload/NPTV.app/Info.plist || true
           zip -qry NPTV-unsigned.ipa Payload
           ls -lh NPTV-unsigned.ipa
           shasum -a 256 NPTV-unsigned.ipa
@@ -110,6 +120,7 @@ jobs:
               "size": int(os.environ["SIZE"]),
               "sha256": os.environ["SHA"],
               "mirrors": old.get("mirrors", []),
+              "seq": int(datetime.datetime.now(datetime.timezone.utc).timestamp()),
               "date": datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).strftime("%Y-%m-%d"),
           }
           os.makedirs("docs", exist_ok=True)
