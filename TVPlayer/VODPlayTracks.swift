@@ -223,7 +223,7 @@ extension VODPlayer {
     func applySystemSubtitleStyle() {
         guard let item = sys?.currentItem else { return }
         if abs(subScale - 1) < 0.01 {
-            if !item.textStyleRules.isEmpty { item.textStyleRules = [] }
+            if !(item.textStyleRules ?? []).isEmpty { item.textStyleRules = nil }
             return
         }
         let attrs: [String: Any] = [kCMTextMarkupAttribute_RelativeFontSize as String: subScale * 100]
