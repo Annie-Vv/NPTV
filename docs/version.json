@@ -1,13 +1,14 @@
 {
-  "version": "2.3.2",
-  "build": 76,
-  "minBuild": 76,
+  "version": "2.5.0",
+  "build": 84,
+  "minBuild": 84,
   "force": true,
-  "notes": "• 2.3.2 (76) 竖屏播放页改成上方画面、下方详情/线路/选集（边看边选）；中转通道进入页面自动测试连接；设置里的画面增强整体移除",
+  "notes": "• NPTV 2.5.0 (84): 全部 bug 修复 + 订阅适配 + 新功能",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-83/NPTV-unsigned.ipa",
-  "size": 48864150,
-  "sha256": "a920485cfd6513aed0b7fed1c24399c6795b7cdc31ec211e273860a604ea5b54",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-95/NPTV-unsigned.ipa",
+  "size": 50203494,
+  "sha256": "03b3307dc3c51e3855b27d5885c67cd63dd18999e5ea4e95b24524669f74a0c6",
   "mirrors": [],
-  "date": "2026-12-29"
+  "seq": 1798640063,
+  "date": "2026-12-30"
 }
