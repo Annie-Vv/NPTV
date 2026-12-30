@@ -101,6 +101,31 @@ final class ReminderCenter: ObservableObject {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ids)
     }
 
+    /// 2.6.2：某个频道的节目单偏移改了（delta 分钟）：已预约的节目跟着平移、重新排通知
+    func shift(channel: String, minutes delta: Int) {
+        guard delta != 0 else { return }
+        let d = Double(delta) * 60
+        var moved: [LiveReminder] = []
+        var oldIDs: [String] = []
+        for i in items.indices where items[i].channel == channel {
+            oldIDs.append(items[i].id)
+            items[i].start = items[i].start.addingTimeInterval(d)
+            items[i].stop = items[i].stop.addingTimeInterval(d)
+            items[i].id = Self.makeID(channel: channel, start: items[i].start)
+            moved.append(items[i])
+        }
+        guard !moved.isEmpty else { return }
+        UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: oldIDs)
+        items.sort { $0.start < $1.start }
+        save()
+        prune()
+        let now = Date()
+        Self.requestPermission { ok in
+            guard ok else { return }
+            for r in moved where r.start > now { Self.schedule(r) }
+        }
+    }
+
     /// 恢复备份后：重新读取并重新排通知
     func reloadFromDefaults() {
         let old = items.map { $0.id }

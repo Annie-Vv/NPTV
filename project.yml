@@ -9,8 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.6.1"
-    CURRENT_PROJECT_VERSION: "86"
+    MARKETING_VERSION: "2.6.2"
+    CURRENT_PROJECT_VERSION: "87"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
@@ -32,6 +32,15 @@ targets:
         embed: true
       - target: NPTVMPV
         embed: true
+    preBuildScripts:
+      - name: Decode alternate app icons
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          for n in AppIconDark AppIconLight AppIconMono; do
+            out="$SRCROOT/TVPlayer/Assets.xcassets/$n.appiconset/icon.png"
+            if [ ! -s "$out" ]; then base64 -d -i "$SRCROOT/AppIcons/$n.png.b64" -o "$out"; fi
+          done
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.anniev.tvplayer
@@ -39,6 +48,10 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: TVPlayer/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # 2.6.2：备用图标（设置里换图标）。actool 按这几个图标集自动生成 iPhone / iPad 的 CFBundleAlternateIcons
+        ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES: "AppIconDark AppIconLight AppIconMono"
+        # 备用图标的 PNG 在仓库里以 base64 文本保存，编译前由下面的脚本解码进图标集（脚本要写源码目录）
+        ENABLE_USER_SCRIPT_SANDBOXING: "NO"
         # 2.5.0：App Group（桌面小组件读收藏）。CI 是未签名构建，这个文件只在用证书签名时生效；
         # 自签工具是否保留 App Group 取决于工具本身，没有时小组件显示固定入口
         CODE_SIGN_ENTITLEMENTS: Entitlements/NPTV.entitlements

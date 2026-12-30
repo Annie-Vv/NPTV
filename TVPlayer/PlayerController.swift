@@ -155,6 +155,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var catchupSegEnd = Date()      // 这段请求到哪个时间点为止
     private var catchupTried = Set<Int>()   // 回看失败过的线路
     private var lastTick = Date()
+    // 2.6.2 本机时移（暂停续看）：暂停时才开始缓存
+    private var tsRec: LiveTimeshiftRecorder?
+    private var tsSnapEnd: Double = 0
 
     override init() {
         super.init()
@@ -203,13 +206,26 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         return h
     }
 
+    /// 2.6.2 音量均衡（VLC）：VLC 的音频滤镜是播放器实例级的，不能按单个媒体设置。
+    /// 开关打开时，新播放器挂在一个带 normvol（音量归一）滤镜的 VLCLibrary 上；这个库只建一次、一直保留，
+    /// 播放器照常每次起播新建、在后台回收（VLCReaper），库本身不随播放器释放。只调响度，不选音轨。
+    private static var loudLibrary: VLCLibrary?
+    private static func makeVLCPlayer(loudNorm: Bool) -> VLCMediaPlayer {
+        guard loudNorm else { return VLCMediaPlayer() }
+        if loudLibrary == nil {
+            loudLibrary = VLCLibrary(options: ["--audio-filter=normvol", "--norm-buff-size=20", "--norm-max-level=2.0"])
+        }
+        guard let lib = loudLibrary else { return VLCMediaPlayer() }
+        return VLCMediaPlayer(library: lib)
+    }
+
     /// 换下当前播放器：主线程不等待，stop/销毁都在后台
     private func retirePlayer() {
         var keep: [AnyObject] = []
         if let t = tap { t.onFrame = nil; keep.append(t) }
         let old = player, oldHolder = holder
         oldHolder.isHidden = true
-        player = VLCMediaPlayer()
+        player = Self.makeVLCPlayer(loudNorm: store?.loudNorm ?? false)
         holder = makeHolder()
         retiring += 1
         retireStarted = Date()
@@ -319,7 +335,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         // 记住上一个台（“回上一台”来回切）
         if isNewChannel, let old = channel { previousChannel = old }
         if channel != c { channel = c }
-        // play 一律是看直播：退出回看 / 时移
+        // play 一律是看直播：退出回看 / 时移（2.6.2 本机时移缓存一起删掉）
+        endLocalTimeshift()
         if catchup != nil {
             catchup = nil
             catchupClock.reset()
@@ -411,7 +428,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func wantsSystem(_ s: String) -> Bool {
-        if pipTap { return false }   // VLC 画中画需要 VLC 交出画面
+        if pipTap { return false }
+        if s.lowercased().hasPrefix("file://") { return false }   // 2.6.2 本机时移列表：系统播放器不播本机 m3u8   // VLC 画中画需要 VLC 交出画面
         // 画中画进行中：小窗是哪个内核的就尽量留在哪个内核，避免小窗画面和声音对不上
         if pipActive && core == .vlc { return false }
         if vlcOnly.contains(s) { return false }
@@ -650,6 +668,12 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         let mh = store?.maxRes.height ?? -1
         opts["preferred-resolution"] = mh
         if mh > 0 { opts["adaptive-maxheight"] = mh }
+        // 2.6.2 暂停续看：非 HLS 的直播流（HTTP-TS / RTSP / RTMP / UDP…）用 VLC 自带的 timeshift——
+        // 暂停时 VLC 把收到的数据写进临时目录，继续时从暂停处接着播（只在暂停时写盘）。HLS 线路由 LiveTimeshiftRecorder 缓存
+        if UserDefaults.standard.object(forKey: "timeshiftLocal") as? Bool ?? true, !StreamProto.isHLS(s) {
+            opts["input-timeshift-path"] = NSTemporaryDirectory()
+            opts["input-timeshift-granularity"] = 50 * 1024 * 1024
+        }
         m.addOptions(opts)
         player.audio?.isMuted = !audioGateOpen
         player.audio?.volume = 100
@@ -680,6 +704,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         mpvVideoOK = false
         mpvLastTime = -1
         e.setVideoEnabled(!inBackground)
+        e.normalizeAudio = store?.loudNorm ?? false   // 2.6.2 音量均衡
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true,
                maxHeight: store?.maxRes.height ?? -1, aspect: store?.aspect.vlc, headers: lineHeaders(raw))
         setStatus(lineLabel + " " + L("连接中…"))
@@ -784,6 +809,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         ksVideoOK = false
         ksLastTime = -1
         e.setVideoEnabled(!inBackground)
+        e.normalizeAudio = store?.loudNorm ?? false   // 2.6.2 音量均衡
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true,
                maxHeight: store?.maxRes.height ?? -1, aspect: store?.aspect, headers: lineHeaders(raw))
         setStatus(lineLabel + " " + L("连接中…"))
@@ -1351,6 +1377,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         wasPlayingBeforeInterrupt = false
         resumeOnForeground = false
         playingURL = nil
+        endLocalTimeshift()
         if catchup != nil { catchup = nil }
         catchupClock.reset()
         LiveNow.end()
@@ -1396,6 +1423,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             pausedAt = Date()
             pauseEngine()
             setPlaying(false)
+            beginLocalTimeshiftIfNeeded()
         } else {
             resume()
         }
@@ -1407,8 +1435,24 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         let pausedFor = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
         let from = pausedAt
         pausedAt = nil
+        // 2.6.2 本机时移：暂停时开始缓存的，继续播放时从暂停处播本机缓存
+        if catchup == nil, pausedFor > 3, let t = from, let r = tsRec {
+            if r.hasContent {
+                catchup = CatchupPlay(title: L("时移"), start: t, end: .distantFuture, timeshift: true)
+                catchupTried = []
+                LiveLog.i("时移", "\(channel?.name ?? "")：从暂停处接着播（本机缓存 \(Int(r.endOffset)) 秒）")
+                if startLocalTimeshift(offset: 0) { return }
+                catchup = nil
+            }
+            endLocalTimeshift()
+        } else if catchup == nil, tsRec != nil {
+            endLocalTimeshift()   // 只暂停了一下：直接接着播，不用缓存
+        }
+        // 2.6.2：VLC 播非 HLS 直播流时暂停期间由 VLC 自带 timeshift 缓存，直接接着播（不再走服务器回看）
+        let vlcNativeTS = core == .vlc && !(playingURL.map(StreamProto.isHLS) ?? true)
+            && (UserDefaults.standard.object(forKey: "timeshiftLocal") as? Bool ?? true)
         // 时移：能回看的频道在直播里暂停超过 10 秒，继续播放时从暂停的那一刻接着看（APTV 同款）
-        if catchup == nil, pausedFor > 10, let t = from, channel?.supportsCatchup == true {
+        if catchup == nil, !vlcNativeTS, pausedFor > 10, let t = from, channel?.supportsCatchup == true {
             startTimeshift(from: t)
             return
         }
@@ -1662,6 +1706,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 回看的总长：节目 = 节目时长；时移 = 起点到现在
     var catchupDuration: Double {
         guard let cu = catchup else { return 0 }
+        if cu.timeshift, let r = tsRec { return r.endOffset }
         return cu.timeshift ? max(Date().timeIntervalSince(cu.start), 0) : max(cu.end.timeIntervalSince(cu.start), 0)
     }
 
@@ -1730,6 +1775,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 从节目开头第 offset 秒起播一段回看；结束时间 = 节目结束和现在里早的那个（服务器一般不接受未来的结束时间）
     private func startCatchup(offset: Double) -> Bool {
         guard let cu = catchup else { return false }
+        if cu.timeshift, tsRec != nil { return startLocalTimeshift(offset: offset) }
         let now = Date()
         let segStart = cu.start.addingTimeInterval(max(0, offset))
         let segEnd = min(cu.end, now)
@@ -1754,6 +1800,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 回看出问题 / 播到段尾
     private func catchupRecover(_ reason: String, eof: Bool) {
         guard let cu = catchup else { return }
+        if cu.timeshift, tsRec != nil { localTimeshiftRecover(reason, eof: eof); return }
         if eof && linePlayed {
             if catchupSegEnd < cu.end.addingTimeInterval(-5) {
                 // 这段请求只到“当时的现在”（正在播的节目 / 时移）：还落后直播 10 秒以上就接着请求下一段，否则回直播
@@ -1905,6 +1952,75 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case .stopped: break
         default: break
         }
+    }
+
+    // MARK: 2.6.2 本机时移（暂停续看）
+
+    /// 用户在直播里按暂停：HLS 线路 + VLC / MPV / KSPlayer 内核开始把直播片段缓存到临时目录。
+    /// 平时不缓存（不耗电不耗流量）；系统内核用 AVPlayer 自己的暂停缓冲；AetherEngine 不支持，继续时回到直播。
+    private func beginLocalTimeshiftIfNeeded() {
+        guard catchup == nil, tsRec == nil, let c = channel, let u = playingURL else { return }
+        guard UserDefaults.standard.object(forKey: "timeshiftLocal") as? Bool ?? true else { return }
+        guard [.vlc, .mpv, .ks].contains(core), StreamProto.isHLS(u) else {
+            if core == .aether { LiveLog.i("时移", "AetherEngine 内核不支持本机暂停续看，继续播放时回到直播") }
+            return
+        }
+        let r = LiveTimeshiftRecorder(source: u, headers: lineHeaders(u), maxHeight: store?.maxRes.height ?? -1)
+        tsRec = r
+        LiveLog.i("时移", "\(c.name)：暂停，开始本机缓存")
+        r.start()
+    }
+
+    /// 结束本机时移：停止下载、删除缓存
+    private func endLocalTimeshift() {
+        guard let r = tsRec else { return }
+        tsRec = nil
+        tsSnapEnd = 0
+        r.stop()
+        LiveLog.i("时移", "删除本机缓存")
+    }
+
+    /// 从时间轴第 offset 秒播本机缓存（写一份到当前缓存末尾的列表）；已追到缓存末尾就回直播
+    private func startLocalTimeshift(offset: Double) -> Bool {
+        guard let r = tsRec else { return false }
+        if r.failed && !r.hasContent { return false }
+        let o = min(max(offset, r.startOffset), r.endOffset)
+        if r.endOffset - o < 2 {
+            backToLive()
+            return true
+        }
+        guard let snap = r.snapshot(from: o) else { return false }
+        catchupBase = snap.base
+        tsSnapEnd = snap.end
+        keepPref = true
+        userPaused = false
+        pausedAt = nil
+        startPlayable(snap.url.absoluteString)
+        catchupPlayed = 0
+        updateCatchupClock()
+        return true
+    }
+
+    /// 本机时移播到这份列表末尾 / 出错
+    private func localTimeshiftRecover(_ reason: String, eof: Bool) {
+        guard let r = tsRec else { backToLive(); return }
+        if eof && linePlayed {
+            // 缓存在继续：后面还有新片段就接着播，否则已追上直播
+            if r.endOffset - tsSnapEnd > 2 {
+                _ = startLocalTimeshift(offset: tsSnapEnd)
+            } else {
+                LiveLog.i("时移", "已追上直播")
+                backToLive()
+            }
+            return
+        }
+        LiveLog.w("时移", "本机缓存播放出错（\(reason)）")
+        if linePlayed, Date().timeIntervalSince(lastReconnect) > 45 {
+            lastReconnect = Date()
+            if startLocalTimeshift(offset: catchupPos) { return }
+        }
+        setStatus(L("暂停续看失败，回到直播"))
+        backToLive()
     }
 }
 

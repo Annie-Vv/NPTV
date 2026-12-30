@@ -517,6 +517,17 @@ struct SearchView: View {
     @FocusState private var focused: Bool
     /// 2.6.0：0 = 频道，1 = 节目单（全局搜节目）
     @State private var mode = 0
+    /// 2.6.2：直播搜索历史
+    @State private var history = SearchHistory.load("liveSearchHist")
+
+    private func addHistory() {
+        history.add(q)
+        history.save("liveSearchHist")
+    }
+    private func openAndRemember(_ c: Channel, _ l: [Channel]) {
+        if !q.trimmingCharacters(in: .whitespaces).isEmpty { addHistory() }
+        open(c, l)
+    }
 
     private var results: [Channel] {
         let k = q.trimmingCharacters(in: .whitespaces)
@@ -537,6 +548,7 @@ struct SearchView: View {
                         .focused($focused)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.search)
+                        .onSubmit { addHistory() }
                     if !q.isEmpty {
                         Button { q = "" } label: { Image(systemName: "xmark.circle.fill").foregroundColor(.secondary) }
                     }
@@ -550,18 +562,31 @@ struct SearchView: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 14).padding(.bottom, 6)
+                // 2.6.2：搜索历史（点一下就搜，可单删 / 清空）
+                if q.isEmpty && !history.items.isEmpty && !store.channels.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text(L("搜索历史")).font(.subheadline.weight(.semibold))
+                            Spacer()
+                            Button(L("清空")) { history.clear(); history.save("liveSearchHist") }.font(.footnote)
+                        }
+                        SearchChips(items: Array(history.items.prefix(12)), onPick: { q = $0; focused = false },
+                                    onRemove: { history.remove($0); history.save("liveSearchHist") })
+                    }
+                    .padding(.horizontal, 16).padding(.bottom, 6)
+                }
                 if store.channels.isEmpty {
                     Spacer()
                     Text(L("还没有订阅")).foregroundColor(.secondary)
                     Spacer()
                 } else if mode == 1 {
-                    EPGSearchList(query: q, open: open, catchup: catchup)
+                    EPGSearchList(query: q, open: openAndRemember, catchup: catchup.map { cb in { c, p in addHistory(); cb(c, p) } })
                 } else if results.isEmpty {
                     Spacer()
                     Text(LF("没有找到“%@”", q)).foregroundColor(.secondary)
                     Spacer()
                 } else {
-                    ChannelGrid(list: results, open: open, catchup: catchup)
+                    ChannelGrid(list: results, open: openAndRemember, catchup: catchup)
                 }
             }
         }
@@ -947,6 +972,8 @@ struct AppBackground: View {
                            center: .topTrailing, startRadius: 10, endRadius: 420)
             RadialGradient(colors: [Color(red: 0.5, green: 0.2, blue: 0.8).opacity(0.22), .clear],
                            center: .bottom, startRadius: 10, endRadius: 500)
+            // 2.6.2：自定义壁纸（有就盖在默认渐变上面，带模糊和遮罩）
+            WallpaperLayer()
         }
         // 背景铺满整个屏幕（状态栏、灵动岛、底部横条下面都有），不留黑边 / 白边。
         // 不能用 drawingGroup：它会把画面裁到安全区里面，顶部露出一条黑边。

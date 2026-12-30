@@ -99,6 +99,9 @@ struct LiveSchedule: View {
                                         .font(.caption2).foregroundColor(.secondary)
                                         .padding(.horizontal, 16).padding(.vertical, 6)
                                 }
+                                // 2.6.2：单频道节目单时间微调
+                                EPGOffsetBar(channel: c, dark: land)
+                                    .padding(.horizontal, land ? 12 : 16).padding(.vertical, 4)
                                 ForEach(list) { r in
                                     if let h = r.dayHeader {
                                         Text(h)
@@ -160,6 +163,8 @@ struct LiveSchedule: View {
                     if live {
                         Text(L("直播中")).font(.caption2.weight(.bold)).foregroundColor(Self.hot)
                     }
+                    // 2.6.2：节目类型颜色标签
+                    EPGGenreTag(title: p.title, channel: c.name, dark: land)
                     if replaying {
                         Text(L("回看中")).font(.caption2.weight(.bold))
                             .padding(.horizontal, 5).padding(.vertical, 1)

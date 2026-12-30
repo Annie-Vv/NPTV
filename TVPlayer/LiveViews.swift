@@ -249,6 +249,10 @@ struct LiveEPGSheet: View {
                         if days.isEmpty {
                             Text(L("没有这个频道的节目单。可以在“配置 › 编辑订阅”里填写节目单地址。")).foregroundColor(.secondary)
                         }
+                        // 2.6.2：单频道节目单时间微调
+                        if !store.programmes(for: channel).isEmpty || store.epgOffsets[channel.name] != nil {
+                            EPGOffsetBar(channel: channel)
+                        }
                         let ds = days
                         ForEach(0..<ds.count, id: \.self) { di in
                             let day = ds[di]
@@ -290,8 +294,11 @@ struct LiveEPGSheet: View {
                 .foregroundColor(live ? .red : .secondary)
                 .frame(width: 48, alignment: .leading)
             VStack(alignment: .leading, spacing: 4) {
-                Text(p.title).font(.body.weight(live ? .semibold : .regular))
-                    .foregroundColor(past ? .secondary : .primary).lineLimit(2)
+                HStack(spacing: 6) {
+                    Text(p.title).font(.body.weight(live ? .semibold : .regular))
+                        .foregroundColor(past ? .secondary : .primary).lineLimit(2)
+                    EPGGenreTag(title: p.title, channel: channel.name)
+                }
                 if live {
                     GeometryReader { g in
                         ZStack(alignment: .leading) {

@@ -29,6 +29,8 @@ public final class KSCore: NSObject {
     public private(set) var lastErrorText = ""
     /// 本次起播的请求头（点播：Referer / User-Agent 等；直播为空）
     private var headers: [String: String] = [:]
+    /// 2.6.2 音量均衡（直播换台响度拉平）：下次 load 起生效，FFmpeg dynaudnorm 音频滤镜
+    public var normalizeAudio = false
 
     private var player: KSMEPlayer?
     private var muted = false
@@ -214,6 +216,8 @@ public final class KSCore: NSObject {
         o.isAccurateSeek = vod
         o.startPlayTime = vod ? startAt : 0
         o.autoSelectEmbedSubtitle = false
+        // 2.6.2 音量均衡：只调响度（dynaudnorm 动态响度归一），不涉及音轨选择
+        if normalizeAudio { o.audioFilters = ["dynaudnorm=f=250:g=15:m=8"] }
         o.registerRemoteControll = false         // 锁屏 / 控制中心由 NPTV 自己管
         o.canStartPictureInPictureAutomaticallyFromInline = false
         o.videoAdaptable = maxHeight <= 0        // 有分辨率上限时不自动升档

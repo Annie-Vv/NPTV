@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject var vod262: VODStore
     @State private var confirmClearRecents = false
     @State private var confirmResetLines = false
     @AppStorage("hotNow") private var hotNow = true
@@ -28,6 +29,10 @@ struct SettingsView: View {
                     }
                     NavigationLink { GestureSettingsView().environmentObject(store) } label: {
                         SettingRow(L("手势与主题色"), "hand.draw.fill", .orange)
+                    }
+                    // 2.6.2：暂停续看、音量均衡、锁屏 / 键盘手柄、节目单颜色、自动换源、壁纸、App 图标
+                    NavigationLink { NPTV262SettingsView().environmentObject(store).environmentObject(vod262) } label: {
+                        SettingRow(L("暂停续看、壁纸与图标"), "sparkles", .purple)
                     }
                     NavigationLink { LiveHealthSettingsView().environmentObject(store) } label: {
                         SettingRow(L("线路自动体检"), "stethoscope", .mint, value: LiveHealth.shared.enabled ? L("开") : L("关"))

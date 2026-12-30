@@ -7,8 +7,9 @@ import UIKit
 @MainActor
 final class VODPlayback: ObservableObject, Identifiable {
     let id = UUID()
-    let item: VODItem
-    let lines: [VODLine]
+    /// 2.6.2：自动换源后会换成另一个源的同一部影片
+    @Published private(set) var item: VODItem
+    @Published private(set) var lines: [VODLine]
     @Published var line: Int
     @Published var episode: Int
     @Published var resolving = false
@@ -50,6 +51,10 @@ final class VODPlayback: ObservableObject, Identifiable {
     private var nextReady: (episode: Int, line: Int, media: VODPlayable, plan: VODHLSPlan?, at: Date)?
     private var prefetchFor = -1
     private var prefetchTask: Task<Void, Never>?
+    /// 2.6.2 自动换源：进行中的搜索、这一集已经试过的源（不来回换）
+    fileprivate var autoTask: Task<Void, Never>?
+    fileprivate var autoTried = Set<UUID>()
+    fileprivate var autoEpisodeKey = ""
 
     init(item: VODItem, lines: [VODLine], line: Int, episode: Int, vod: VODStore, player: VODPlayer) {
         self.item = item
@@ -78,6 +83,9 @@ final class VODPlayback: ObservableObject, Identifiable {
         hasStarted = true
         closed = false
         skip = VODSkip.load(source: item.sourceID.uuidString, vodID: item.vodID, title: item.name)
+        // 2.6.2 剧集记忆：这部剧上次用的倍速（没记过就是 1 倍）
+        let mem = VODMemoryStore.load(source: item.sourceID.uuidString, vodID: item.vodID, title: item.name)
+        if abs(p.rate - mem.rate) > 0.01 { p.setRate(mem.rate) }
         bind(p)
         let pic = item.pic
         Task { [weak p] in
@@ -128,6 +136,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         let src = v.source(item.sourceID)
         let flag = lineName
         let curLine = line
+        rememberLine()
         VODLog.i("选集", "\(item.name) · \(lineName) · \(ep.name)" + (start > 1 ? " · 上次看到 \(VODPlayer.timeText(start))" : ""))
         task?.cancel()
         raceTask?.cancel()
@@ -156,7 +165,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         if allLinesDead(name: ep.name, index: e) {
             resolving = false
             VODLog.e("换线", "\(item.name) · \(ep.name)：所有线路都已知失效（源站 404），不再请求")
-            p.showError(allFailedText("HTTP 404"), title: title, subtitle: sub)
+            giveUp("HTTP 404", title: title, sub: sub)
             return
         }
         // 先记一条历史（还没开始播也能在“继续观看”里找到）
@@ -217,7 +226,7 @@ final class VODPlayback: ObservableObject, Identifiable {
                 }
             case .failed(let why):
                 self.resolving = false
-                if !self.switchLine(why) { p.showError(self.allFailedText(why), title: title, subtitle: sub) }
+                if !self.switchLine(why) { self.giveUp(why, title: title, sub: sub) }
             }
         }
     }
@@ -264,7 +273,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         case .bad(let why):
             VODService.forgetResolved(ep.url, source: vod?.source(item.sourceID), flag: flag)
             if VODDead.isGone(why) { VODDead.shared.mark(ep.url, source: vod?.source(item.sourceID), flag: flag, why: Self.goneCode(why)) }
-            if !switchLine(why) { p.showError(allFailedText(why), title: title, subtitle: sub) }
+            if !switchLine(why) { giveUp(why, title: title, sub: sub) }
         case .passthrough:
             p.play(m.url, title: title, subtitle: sub, start: start, headers: m.headers, verified: m.verified)
         }
@@ -446,7 +455,7 @@ final class VODPlayback: ObservableObject, Identifiable {
                 Task { [weak self] in
                     guard let self = self, !self.closed else { return }
                     VODLog.e("换线", "\(self.item.name) · \(ep.name)：所有线路都已知失效（源站 404）")
-                    self.player?.showError(self.allFailedText(why), title: t, subtitle: sub)
+                    self.giveUp(why, title: t, sub: sub)
                 }
                 return true
             }
@@ -457,7 +466,7 @@ final class VODPlayback: ObservableObject, Identifiable {
             Task { [weak self] in
                 guard let self = self, !self.closed else { return }
                 VODLog.e("换线", "\(self.item.name) · \(self.current?.name ?? "")：所有线路都无法播放（\(why)）")
-                self.player?.showError(self.allFailedText(why), title: t, subtitle: sub)
+                self.giveUp(why, title: t, sub: sub)
             }
             return true
         }
@@ -611,6 +620,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         closed = true
         if Self.detached === self { Self.detached = nil }
         task?.cancel()
+        autoTask?.cancel()
         raceTask?.cancel()
         noticeTask?.cancel()
         prefetchTask?.cancel()
@@ -629,6 +639,126 @@ final class VODPlayback: ObservableObject, Identifiable {
         p.screenVisible = false
         p.artwork = nil
         if stopPlayer { p.stop() }
+    }
+}
+
+// MARK: - 2.6.2 剧集记忆 + 自动换源
+
+extension VODPlayback {
+    /// 记住这部剧用的线路（自动换线后也记成能播的那条）
+    fileprivate func rememberLine() {
+        let n = lineName
+        guard !n.isEmpty else { return }
+        VODMemoryStore.update(source: item.sourceID.uuidString, vodID: item.vodID, title: item.name) { $0.lineName = n }
+    }
+
+    /// 记住这部剧的倍速（播放页选倍速时调用）
+    func rememberRate(_ r: Double) {
+        VODMemoryStore.update(source: item.sourceID.uuidString, vodID: item.vodID, title: item.name) { $0.rate = r }
+    }
+
+    /// 当前线路和本源其他线路都失败：开了“自动换源”就到其他可搜索的源找同名同集，找不到再显示错误
+    fileprivate func giveUp(_ why: String, title: String, sub: String) {
+        guard !closed else { return }
+        let text = allFailedText(why)
+        guard let v = vod, v.autoSwitchSource, !offline, let ep = current else {
+            player?.showError(text, title: title, subtitle: sub)
+            return
+        }
+        // 换了一集就重新计算已试过的源
+        let key = VODMatch.normalize(item.name) + "|" + ep.name
+        if key != autoEpisodeKey { autoEpisodeKey = key; autoTried = [] }
+        autoTried.insert(item.sourceID)
+        let candidates = VODSearchScope.change.filter(v.enabledSources).filter { !autoTried.contains($0.id) }
+        guard !candidates.isEmpty else {
+            player?.showError(text, title: title, subtitle: sub)
+            return
+        }
+        let name = item.name, epName = ep.name, epIndex = episode, epCount = episodes.count
+        let pos: Double = { if let p = player, p.active, p.position > 1 { return p.position } else { return startPos } }()
+        VODLog.w("换源", "\(name) · \(epName)：本源所有线路都失败（\(why)），到其他 \(candidates.count) 个源找同名同集")
+        resolving = true
+        player?.preparing(title: title, subtitle: sub)
+        showNotice(L("本源无法播放，正在其他源找同一集…"))
+        autoTask?.cancel()
+        autoTask = Task { [weak self] in
+            let found = await VODAutoSource.find(title: name, episodeName: epName, episodeIndex: epIndex, episodeCount: epCount,
+                                                 in: candidates) { id in
+                await MainActor.run { _ = self?.autoTried.insert(id) }
+            }
+            guard let self = self, !Task.isCancelled, !self.closed else { return }
+            self.resolving = false
+            guard let f = found else {
+                VODLog.e("换源", "\(name) · \(epName)：其他源也没有找到能播的同一集")
+                self.player?.showError(text + L("（其他源也没有找到同一集）"), title: title, subtitle: sub)
+                return
+            }
+            let srcName = v.source(f.item.sourceID)?.name ?? ""
+            VODLog.i("换源", "已自动切换到 \(srcName)：\(f.item.name) · \(f.lines[f.line].name) · \(f.lines[f.line].episodes[f.episode].name)")
+            self.adopt(f.item, lines: f.lines, line: f.line, episode: f.episode, at: pos)
+            self.showNotice(LF("已自动切换到 %@ 源", srcName))
+        }
+    }
+
+    /// 换成另一个源的同一部影片（自动换源），从原来的位置接着播
+    fileprivate func adopt(_ newItem: VODItem, lines newLines: [VODLine], line l: Int, episode e: Int, at pos: Double) {
+        item = newItem
+        lines = newLines
+        failedLines = []
+        nextReady = nil
+        warmedNextFor = -1
+        prefetchFor = -1
+        skip = VODSkip.load(source: item.sourceID.uuidString, vodID: item.vodID, title: item.name)
+        player?.outroSeconds = VODSkip.enabled ? skip.outro : 0
+        start(episode: e, line: l, resume: false, at: pos > 1 ? pos : nil)
+    }
+}
+
+/// 2.6.2：在其他源里找同名同集（只用能搜索、允许换源的苹果CMS 等源；插件不做）
+enum VODAutoSource {
+    struct Found {
+        var item: VODItem
+        var lines: [VODLine]
+        var line: Int
+        var episode: Int
+    }
+
+    /// 按源的延迟顺序搜；片名规范化后完全一致才算同一部，集按集名 / 集数匹配。找到第一个就停
+    static func find(title: String, episodeName: String, episodeIndex: Int, episodeCount: Int,
+                     in sources: [VODSource], tried: @escaping (UUID) async -> Void) async -> Found? {
+        let keyword = searchKeyword(title)
+        for await hit in VODService.searchAll(sources, keyword: keyword, timeout: 8, maxConcurrent: 8) {
+            if Task.isCancelled { return nil }
+            await tried(hit.source.id)
+            let same = hit.items.filter { VODMatch.sameTitle($0.name, title) }
+            for cand in same.prefix(3) {
+                guard let full = await detail(hit.source, cand) else { continue }
+                let ls = full.sortedLines
+                for (li, ln) in ls.enumerated() {
+                    let names = ln.episodes.map(\.name)
+                    if let ei = VODMatch.matchEpisode(name: episodeName, index: episodeIndex, sourceCount: episodeCount, in: names) {
+                        return Found(item: full, lines: ls, line: li, episode: ei)
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func detail(_ s: VODSource, _ it: VODItem) async -> VODItem? {
+        if it.hasDetail && !it.lines.isEmpty { return it }
+        if let c = await VODService.cachedDetail(s, id: it.vodID), !c.item.lines.isEmpty { return c.item }
+        return (try? await VODService.detail(s, id: it.vodID)) ?? nil
+    }
+
+    /// 搜索词：去掉括号里的标注（国语 / 1080P），保留季号（第二季）让源站自己匹配
+    static func searchKeyword(_ title: String) -> String {
+        var s = title
+        for (o, c) in [("(", ")"), ("（", "）"), ("[", "]"), ("【", "】")] {
+            while let a = s.range(of: o), let b = s.range(of: c, range: a.upperBound..<s.endIndex) { s.removeSubrange(a.lowerBound..<b.upperBound) }
+        }
+        let t = s.trimmingCharacters(in: .whitespaces)
+        return t.isEmpty ? title : t
     }
 }
 
@@ -715,6 +845,9 @@ struct VODPlayerScreen: View {
     // 2.5.0 iPad：不强制转屏（分屏 / 侧拉也能用），“全屏”只是把播放区铺满窗口
     @State private var padFull = false
     private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+    // 2.6.2 画面锁（防误触）
+    @State private var locked = false
+    @AppStorage("playerLockBtn") private var lockBtn = true
 
     private var land: Bool { vSize == .compact || padFull }
 
@@ -740,9 +873,28 @@ struct VODPlayerScreen: View {
                 }
                 if land && showEpisodes { episodePanel(geo) }
                 if let pn = panel { sidePanel(pn, geo) }
+                // 2.6.2 画面锁：盖住整个播放页，点击 / 滑动 / 双击 / 长按 / 捏合全部无效，只留小锁按钮
+                if locked {
+                    PlayerLockOverlay(locked: $locked, land: land)
+                        .ignoresSafeArea()
+                        .transition(.opacity)
+                }
             }
         }
         .preferredColorScheme(.dark)
+        .interactiveDismissDisabled(locked)
+        .playerInput { handleKey($0) }
+        .onChange(of: locked) { l in
+            if l {
+                hideTask?.cancel()
+                endHold()
+                withAnimation(.easeOut(duration: 0.2)) { controls = false; showEpisodes = false; panel = nil }
+                Orientation.freeze()   // 锁定时不转屏
+            } else {
+                Orientation.thaw()
+                bump()
+            }
+        }
         .statusBarHidden(land)
         .sheet(item: $capture.result) { r in CaptureResultSheet(result: r) }
         .onChange(of: capture.message) { m in
@@ -770,6 +922,7 @@ struct VODPlayerScreen: View {
             hideTask?.cancel()
             hudHide?.cancel()
             endHold()
+            Orientation.thaw()
             restoreBrightness()
             // 2.5.0（bug 11）画中画中关掉播放页：小窗继续播，会话留着；否则照旧停止
             if player.pipActive || player.pip.isActive { session.detach() } else { session.close() }
@@ -830,6 +983,9 @@ struct VODPlayerScreen: View {
                     .transition(.opacity)
                 }
                 if controls { overlay.transition(.opacity) }
+                if controls && lockBtn && !locked && panel == nil && !showEpisodes {
+                    PlayerLockButton(land: land) { locked = true }.transition(.opacity)
+                }
                 if let h = hud { hudView(h.icon, h.value, h.text) }
                 if let r = player.holdRate { holdHUD(r) }
                 VStack { CaptureRecordingBadge(session: capture).padding(.top, land ? 54 : 46); Spacer() }
@@ -1005,7 +1161,7 @@ struct VODPlayerScreen: View {
             }
             HStack(spacing: 10) {
                 StableMenu(key: "\(player.rate)|\(holdRateSetting)",
-                           items: VODPlayer.rates.map { r -> (String, Bool, () -> Void) in (Self.rateText(r), abs(r - player.rate) < 0.01, { player.setRate(r); bump() }) }
+                           items: VODPlayer.rates.map { r -> (String, Bool, () -> Void) in (Self.rateText(r), abs(r - player.rate) < 0.01, { player.setRate(r); session.rememberRate(r); bump() }) }
                             // 2.5.0 长按画面时的临时倍速
                             + [2.0, 3.0].map { r -> (String, Bool, () -> Void) in (LF("长按倍速 %@", Self.rateText(r)), abs(r - holdRateSetting) < 0.01, { holdRateSetting = r; bump() }) },
                            onOpen: { menuOpened() }) {
@@ -1173,6 +1329,31 @@ struct VODPlayerScreen: View {
             .glassControl(.capsule, opacity: 0.4)
     }
 
+    /// 2.6.2 键盘 / 手柄：←→ 快退快进（步长同双击设置，默认 10 秒），空格 / A 暂停，回车显示控制栏，
+    /// PageUp / PageDown / 肩键 上一集 / 下一集，↑↓ 不用，Esc / B 关闭播放页。画面锁定时全部忽略
+    private func handleKey(_ e: PlayerInputEvent) {
+        guard !locked else { return }
+        switch e {
+        case .left, .right:
+            guard player.duration > 0 else { return }
+            let step = Double(max(gVodSeekStep, 1))
+            player.skip(e == .left ? -step : step)
+            session.flash((e == .left ? "-" : "+") + LF("%@ 秒", "\(Int(step))"))
+            bump()
+        case .playPause:
+            player.togglePause()
+            bump()
+        case .select: toggleControls()
+        case .previousItem: session.previous(); bump()
+        case .nextItem: session.next(); bump()
+        case .back:
+            if panel != nil { closePanel() }
+            else if showEpisodes { withAnimation { showEpisodes = false } }
+            else { close() }
+        case .up, .down, .digit: break
+        }
+    }
+
     private func toggleControls() {
         withAnimation(.easeOut(duration: 0.2)) { controls.toggle() }
         if controls { bump() }
@@ -1190,6 +1371,7 @@ struct VODPlayerScreen: View {
 
     /// 显示控制层，3.5 秒没操作自动隐藏（暂停 / 出错 / 拖动时不隐藏）
     private func bump() {
+        if locked { return }   // 2.6.2 锁定时控制层不出来
         if !controls { withAnimation(.easeOut(duration: 0.2)) { controls = true } }
         hideTask?.cancel()
         hideTask = Task { @MainActor in

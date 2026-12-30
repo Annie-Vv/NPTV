@@ -118,6 +118,8 @@ final class MPVEngine {
     private(set) var position: Double = 0
     /// 最近一次出错结束时 mpv 给的错误文字（点播日志用）
     private(set) var lastErrorText = ""
+    /// 2.6.2 音量均衡（直播用；点播 load 前设回 false），下次 load 生效
+    var normalizeAudio = false
     /// 当前线路的轨道（mpv track-list 的 JSON）
 
     private init?() {
@@ -277,6 +279,8 @@ final class MPVEngine {
         set("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=" + (vod ? "5" : "2"))
         setMuted(m)
         set("volume", "100")
+        // 2.6.2 音量均衡：只调响度（FFmpeg dynaudnorm），不选音轨；关闭时清空音频滤镜
+        set("af", normalizeAudio ? "lavfi=[dynaudnorm=f=250:g=15:m=8]" : "")
         set("hwdec", hwDecode ? "videotoolbox" : "no")
         // 分辨率上限：mpv 只能按码率选 HLS 档位，这里按常见码率近似
         let br: String
@@ -384,6 +388,7 @@ final class MPVEngine {
     private(set) var duration: Double = 0
     private(set) var position: Double = 0
     var lastErrorText: String { "" }
+    var normalizeAudio = false
     private init() {}
     func load(_ url: String, muted m: Bool, hwDecode: Bool, maxHeight: Int, aspect: String?,
               start: Double = 0, vod: Bool = false, speed: Double = 1, headers: [String: String] = [:]) {}

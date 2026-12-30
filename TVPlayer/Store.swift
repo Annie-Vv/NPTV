@@ -60,6 +60,12 @@ final class Store: ObservableObject {
     @Published var parentalUnlocked = false
     /// 2.5.0：线路测速排序结果（频道名 → 线路顺序）。用户手选的首选线路永远排第一
     @Published var lineOrder: [String: [String]] = [:] { didSet { save() } }
+    /// 2.6.2：单频道节目单时间微调（频道名 → 分钟，正数 = 往后推）。节目单 / 正在热播 / 搜索 / 回看 / 预约都按偏移后的时间
+    @Published var epgOffsets: [String: Int] = [:] { didSet { epgCache = [:]; save() } }
+    /// 2.6.2：节目单按类型上色
+    @Published var epgGenreColors = true { didSet { save() } }
+    /// 2.6.2：音量均衡（换台时各台响度拉平；只调响度）
+    @Published var loudNorm = false { didSet { save() } }
     /// 2.5.0：深链 nptv://group 请求首页切到某个分组
     @Published var requestedGroup: String?
     /// 2.5.0：播放器正在用（含画中画）。期间测速排序先记下，关掉播放器后再改线路顺序（换台列表是打开时的快照）
@@ -126,6 +132,9 @@ final class Store: ObservableObject {
         hiddenGroups = ud.stringArray(forKey: "hiddenGroups") ?? []
         lockedGroups = ud.stringArray(forKey: "lockedGroups") ?? []
         lineOrder = (ud.dictionary(forKey: "lineOrder") as? [String: [String]]) ?? [:]
+        epgOffsets = (ud.dictionary(forKey: EPGOffset.key) as? [String: Int]) ?? [:]
+        epgGenreColors = ud.object(forKey: "epgGenre") as? Bool ?? true
+        loudNorm = ud.bool(forKey: "loudNorm")
     }
 
     /// 读某个订阅缓存的频道列表和节目单
@@ -193,13 +202,18 @@ final class Store: ObservableObject {
         ud.set(hiddenGroups, forKey: "hiddenGroups")
         ud.set(lockedGroups, forKey: "lockedGroups")
         ud.set(lineOrder, forKey: "lineOrder")
+        ud.set(epgOffsets, forKey: EPGOffset.key)
+        ud.set(epgGenreColors, forKey: "epgGenre")
+        ud.set(loudNorm, forKey: "loudNorm")
     }
 
     /// 2.5.0：备份时要带上的 UserDefaults 键（直播 + 影视 + 通用设置；不含更新缓存和中转 token）
     nonisolated static let backupKeys = ["subs", "cur", "fav", "recent", "pref", "look", "live", "enhKeep", "bgPlay", "lang", "kernel",
                              "hwDec", "autoPiP2", "aspect", "maxRes", "myGroups", "myGroupCh", "gL", "gM", "gR", "gRev",
                              "fit", "fitFit193", "fitFill192", "pv", "pvWifi", "hiddenGroups", "lockedGroups", "lineOrder",
-                             "liveReminders", "orientation", "updAuto"]
+                             "liveReminders", "orientation", "updAuto",
+                             "epgOffsetMin", "epgGenre", "loudNorm", "liveSearchHist", "timeshiftLocal", "playerLockBtn",
+                             "kbdEnabled", "wpBlur", "wpDim", "wpOn"]
 
     private func cacheFile(id: UUID?, kind: String) -> URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -823,10 +837,22 @@ final class Store: ObservableObject {
         if let p = epgCache[c.name] { return p }
         guard !epg.isEmpty else { return [] }
         let d = EPGData(programmes: epg, names: epgNames, icons: [:])
-        let list = LiveEPGShift.apply(d.lookup(tvgID: c.tvgID, name: c.name) ?? [], hours: c.tvgShift)
+        let shifted = LiveEPGShift.apply(d.lookup(tvgID: c.tvgID, name: c.name) ?? [], hours: c.tvgShift)
+        // 2.6.2：再按这个频道的微调分钟平移
+        let list = EPGOffset.apply(shifted, minutes: epgOffsets[c.name] ?? 0)
         epgCache[c.name] = list
         return list
     }
+
+    /// 2.6.2：设置某个频道的节目单偏移（分钟）
+    func setEPGOffset(_ c: Channel, minutes: Int) {
+        let m = EPGOffset.clamp(minutes)
+        let old = epgOffsets[c.name] ?? 0
+        if m != old { ReminderCenter.shared.shift(channel: c.name, minutes: m - old) }
+        if m == 0 { epgOffsets[c.name] = nil } else { epgOffsets[c.name] = m }
+        NotificationCenter.default.post(name: Self.epgOffsetChanged, object: c.name)
+    }
+    nonisolated static let epgOffsetChanged = Notification.Name("nptv.epgOffsetChanged")
 
     /// 从正在播的节目开始，往后的节目
     func upcoming(_ c: Channel, at d: Date = Date()) -> [Programme] {
