@@ -47,6 +47,11 @@ enum VODDoH {
     static func resolve(_ host: String, force: Bool = false) async -> [String] {
         let h = host.lowercased()
         if isIPv4(h) { return [h] }
+        // 2.5.0：配置 hosts 映射（a=IP 直接用；a=别的主机 → 解析那个主机）
+        if let mapped = VODConfigExtras.hostMap().lookup(h), mapped != h {
+            if isIPv4(mapped) { return [mapped] }
+            if VODConfigExtras.hostMap().lookup(mapped) == nil { return await resolve(mapped, force: force) }
+        }
         lock.lock()
         let hit = cache[h]
         lock.unlock()
@@ -69,6 +74,14 @@ enum VODDoH {
 
     private static func resolveFresh(_ h: String) async -> [String] {
         var pool: [String] = []
+        // 2.5.0：配置里的 doh 服务器（RFC 8484 报文格式）先查，结果排在内置三家前面
+        let custom = VODConfigExtras.dohServers()
+        if !custom.isEmpty {
+            await withTaskGroup(of: [String].self) { g in
+                for c in custom.prefix(4) { g.addTask { await queryWire(base: c.url, host: h) } }
+                for await ips in g { for ip in ips where !pool.contains(ip) { pool.append(ip) } }
+            }
+        }
         await withTaskGroup(of: [String].self) { g in
             for (_, base) in providers {
                 g.addTask { await query(base: base, host: h) }
@@ -97,6 +110,23 @@ enum VODDoH {
             guard (a["type"] as? Int) == 1, let ip = a["data"] as? String, isIPv4(ip) else { return nil }
             return ip
         }
+    }
+
+    /// 2.5.0：RFC 8484 GET（?dns=base64url 报文，application/dns-message）；有的服务器也认 JSON，失败再试 JSON
+    private static func queryWire(base: String, host: String) async -> [String] {
+        guard var comps = URLComponents(string: base) else { return [] }
+        var items = comps.queryItems ?? []
+        items.append(URLQueryItem(name: "dns", value: VODDNSWire.base64url(VODDNSWire.query(host))))
+        comps.queryItems = items
+        if let u = comps.url {
+            var req = URLRequest(url: u, timeoutInterval: 2.5)
+            req.setValue("application/dns-message", forHTTPHeaderField: "Accept")
+            if let (d, r) = try? await session.data(for: req), (r as? HTTPURLResponse)?.statusCode == 200 {
+                let ips = VODDNSWire.parseA(d).filter { isIPv4($0) }
+                if !ips.isEmpty { return ips }
+            }
+        }
+        return await query(base: base, host: host)
     }
 
     static func isIPv4(_ s: String) -> Bool {

@@ -47,18 +47,42 @@ final class DLNA: ObservableObject {
         }
     }
 
-    func cast(_ url: String, title: String, to d: DLNADevice) {
+    /// 正在投的是暂停状态（影视投屏控制面板用）
+    @Published private(set) var paused = false
+    /// 电视端的播放位置 / 总长（秒；影视投屏控制面板轮询，拿不到为 0）
+    @Published private(set) var remotePosition: Double = 0
+    @Published private(set) var remoteDuration: Double = 0
+    /// 投出去的标题（影视投屏控制面板显示）
+    @Published private(set) var castTitle = ""
+    private var pollTask: Task<Void, Never>?
+
+    /// 投屏。start：从第几秒开始（影视接着手机上的进度，电视不支持跳转时从头播）；mime：m3u8 等给电视的类型提示
+    func cast(_ url: String, title: String, to d: DLNADevice, start: Double = 0, mime: String? = nil) {
         busy = true
         message = nil
         Task {
             do {
                 try? await DLNA.soap(d.controlURL, action: "Stop", body: "")
-                let meta = DLNA.didl(title: title, url: url)
+                let meta = DLNA.didl(title: title, url: url, mime: mime ?? DLNA.mime(for: url))
                 try await DLNA.soap(d.controlURL, action: "SetAVTransportURI",
                                     body: "<CurrentURI>\(DLNA.esc(url))</CurrentURI><CurrentURIMetaData>\(DLNA.esc(meta))</CurrentURIMetaData>")
                 try await DLNA.soap(d.controlURL, action: "Play", body: "<Speed>1</Speed>")
                 current = d
+                paused = false
+                castTitle = title
+                remotePosition = 0
+                remoteDuration = 0
                 message = LF("已投到 %@", d.name)
+                if start > 5 {
+                    // 电视刚开始拉流时不一定接受跳转：等几秒再跳，失败就算了（从头播）
+                    let ctl = d.controlURL
+                    Task {
+                        for wait in [3.0, 3.0, 4.0] {
+                            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                            if (try? await DLNA.soap(ctl, action: "Seek", body: "<Unit>REL_TIME</Unit><Target>\(DLNA.hms(start))</Target>")) != nil { break }
+                        }
+                    }
+                }
             } catch {
                 message = LF("投屏失败：%@ 没有接受这个地址", d.name)
             }
@@ -70,7 +94,49 @@ final class DLNA: ObservableObject {
         guard let d = current else { return }
         current = nil
         message = nil
+        paused = false
+        pollTask?.cancel()
+        pollTask = nil
         Task { try? await DLNA.soap(d.controlURL, action: "Stop", body: "") }
+    }
+
+    /// 电视端暂停 / 继续
+    func setPaused(_ p: Bool) {
+        guard let d = current else { return }
+        paused = p
+        Task {
+            if p { try? await DLNA.soap(d.controlURL, action: "Pause", body: "") }
+            else { try? await DLNA.soap(d.controlURL, action: "Play", body: "<Speed>1</Speed>") }
+        }
+    }
+
+    /// 电视端跳转（秒）
+    func seek(to t: Double) {
+        guard let d = current else { return }
+        remotePosition = max(0, t)
+        Task { try? await DLNA.soap(d.controlURL, action: "Seek", body: "<Unit>REL_TIME</Unit><Target>\(DLNA.hms(max(0, t)))</Target>") }
+    }
+
+    /// 控制面板打开期间每 2 秒读一次电视的播放位置（GetPositionInfo）；面板关掉时 stopPolling
+    func startPolling() {
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self = self, let d = self.current else { return }
+                if let x = try? await DLNA.soapResponse(d.controlURL, action: "GetPositionInfo", body: "") {
+                    let rel = DLNA.tag("RelTime", in: x).flatMap(DLNA.seconds)
+                    let dur = DLNA.tag("TrackDuration", in: x).flatMap(DLNA.seconds)
+                    if let r = rel { self.remotePosition = r }
+                    if let u = dur, u > 0 { self.remoteDuration = u }
+                }
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    func stopPolling() {
+        pollTask?.cancel()
+        pollTask = nil
     }
 
     // MARK: 设备描述
@@ -94,6 +160,11 @@ final class DLNA: ObservableObject {
     // MARK: SOAP
 
     nonisolated static func soap(_ url: URL, action: String, body: String) async throws {
+        _ = try await soapResponse(url, action: action, body: body)
+    }
+
+    /// SOAP 调用并返回响应文字
+    nonisolated static func soapResponse(_ url: URL, action: String, body: String) async throws -> String {
         var req = URLRequest(url: url, timeoutInterval: 6)
         req.httpMethod = "POST"
         req.setValue("text/xml; charset=\"utf-8\"", forHTTPHeaderField: "Content-Type")
@@ -103,16 +174,47 @@ final class DLNA: ObservableObject {
             + "<s:Body><u:\(action) xmlns:u=\"urn:schemas-upnp-org:service:AVTransport:1\"><InstanceID>0</InstanceID>\(body)</u:\(action)></s:Body>"
             + "</s:Envelope>"
         req.httpBody = Data(env.utf8)
-        let (_, resp) = try await URLSession.shared.data(for: req)
+        let (data, resp) = try await URLSession.shared.data(for: req)
         if let h = resp as? HTTPURLResponse, h.statusCode >= 300 { throw URLError(.badServerResponse) }
+        return String(decoding: data, as: UTF8.self)
     }
 
-    nonisolated static func didl(title: String, url: String) -> String {
+    /// 取 XML 里某个标签的文字（不分命名空间前缀）
+    nonisolated static func tag(_ name: String, in x: String) -> String? {
+        guard let r = x.range(of: "<\(name)>") ?? x.range(of: ":\(name)>"),
+              let e = x.range(of: "</", range: r.upperBound..<x.endIndex) else { return nil }
+        return String(x[r.upperBound..<e.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// “01:02:03” / “0:02:03.500” → 秒；NOT_IMPLEMENTED 等返回 nil
+    nonisolated static func seconds(_ s: String) -> Double? {
+        let parts = s.split(separator: ":")
+        guard parts.count == 3, let h = Double(parts[0]), let m = Double(parts[1]), let sec = Double(parts[2]) else { return nil }
+        return h * 3600 + m * 60 + sec
+    }
+
+    /// 秒 → “H:MM:SS”（DLNA Seek 的 REL_TIME 格式）
+    nonisolated static func hms(_ t: Double) -> String {
+        let v = max(0, Int(t))
+        return String(format: "%d:%02d:%02d", v / 3600, (v % 3600) / 60, v % 60)
+    }
+
+    /// 按地址猜给电视的类型（m3u8 → HLS，mp4，flv；其他 video/*）
+    nonisolated static func mime(for url: String) -> String {
+        let l = (URL(string: url)?.path ?? url).lowercased()
+        if l.hasSuffix(".m3u8") || url.lowercased().contains(".m3u8") { return "application/vnd.apple.mpegurl" }
+        if l.hasSuffix(".mp4") || l.hasSuffix(".m4v") { return "video/mp4" }
+        if l.hasSuffix(".flv") { return "video/x-flv" }
+        if l.hasSuffix(".mkv") { return "video/x-matroska" }
+        return "video/*"
+    }
+
+    nonisolated static func didl(title: String, url: String, mime: String = "video/*") -> String {
         "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
             + "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
             + "<item id=\"0\" parentID=\"-1\" restricted=\"1\"><dc:title>\(esc(title))</dc:title>"
             + "<upnp:class>object.item.videoItem.videoBroadcast</upnp:class>"
-            + "<res protocolInfo=\"http-get:*:video/*:*\">\(esc(url))</res></item></DIDL-Lite>"
+            + "<res protocolInfo=\"http-get:*:\(mime):*\">\(esc(url))</res></item></DIDL-Lite>"
     }
 
     nonisolated static func esc(_ s: String) -> String {

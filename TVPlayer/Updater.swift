@@ -19,10 +19,16 @@ struct UpdateManifest: Codable, Equatable, Sendable {
     var sha256: String?
     /// 额外的下载加速前缀，可选
     var mirrors: [String]?
+    /// 2.5.0 起：发布序号（CI 写发布时的 Unix 秒数），单调递增；回滚到低 build 时 seq 照样变大。
+    /// 多个通道比新旧时先比 seq，旧清单没有这个字段时为 0，再按 build 比。
+    var seq: Int
+    /// 2.5.0 起：回滚清单。为 true 且 force 时，装着比它更高 build（被撤回版本）的设备也会被挡住，
+    /// 要求装回这个版本；不写或 false 时行为和以前一样（只挡比它低的 build）。
+    var rollback: Bool
 
-    enum CodingKeys: String, CodingKey { case version, build, minBuild, force, notes, url, date, ipa, size, sha256, mirrors }
+    enum CodingKeys: String, CodingKey { case version, build, minBuild, force, notes, url, date, ipa, size, sha256, mirrors, seq, rollback }
 
-    static let defaultURL = "https://github.com/Annie-Vv/tvplayer/releases/latest"
+    static let defaultURL = "https://github.com/Annie-Vv/NPTV/releases/latest"
 
     // 字段缺失 / 类型不对都不报错，按默认值处理
     init(from decoder: Decoder) throws {
@@ -44,6 +50,8 @@ struct UpdateManifest: Codable, Equatable, Sendable {
         }
         sha256 = (try? c.decodeIfPresent(String.self, forKey: .sha256)) ?? nil
         mirrors = (try? c.decodeIfPresent([String].self, forKey: .mirrors)) ?? nil
+        seq = Self.int(c, .seq)
+        rollback = (try? c.decode(Bool.self, forKey: .rollback)) ?? false
     }
 
     private static func int(_ c: KeyedDecodingContainer<CodingKeys>, _ k: CodingKeys) -> Int {
@@ -54,8 +62,25 @@ struct UpdateManifest: Codable, Equatable, Sendable {
 
     /// 这个版本对当前安装是不是强制更新
     func forced(for current: Int) -> Bool {
+        if isRollback(for: current) { return force }
         guard build > current else { return false }
         return current < minBuild || force
+    }
+
+    /// 回滚清单且当前装的是被撤回的更高 build
+    func isRollback(for current: Int) -> Bool {
+        rollback && build > 0 && current > build
+    }
+
+    /// 对当前安装来说这份清单是不是“有可装的版本”（更高 build，或回滚目标）
+    func offersUpdate(for current: Int) -> Bool {
+        build > current || isRollback(for: current)
+    }
+
+    /// 两份清单谁更新：先比发布序号 seq，seq 相同（都是旧清单 = 0）再比 build
+    func isNewer(than o: UpdateManifest) -> Bool {
+        if seq != o.seq { return seq > o.seq }
+        return build > o.build
     }
 
     var link: URL {
@@ -71,7 +96,7 @@ struct UpdateManifest: Codable, Equatable, Sendable {
 }
 
 private enum UpdFetch: Sendable {
-    case got(UpdateManifest?)
+    case got(UpdateManifest?, raw: Bool)
     case deadline
 }
 
@@ -141,7 +166,7 @@ final class Updater: ObservableObject {
             return
         }
         blocking = nil
-        if m.build > cur {
+        if m.offersUpdate(for: cur) {
             if manual || (autoCheck && m.build != skippedBuild && m.build != laterBuild) {
                 available = m
             }
@@ -177,38 +202,54 @@ final class Updater: ObservableObject {
         }
     }
 
-    // MARK: 下载清单：几个地址一起请求，第一个成功后再等最多 3 秒，取版本号最高的那份
-    // （jsDelivr 可能缓存旧版，raw 带时间戳不走缓存，但国内不一定连得上）
+    // MARK: 下载清单（2.5.0 规则，修 Bug 12）
+    //
+    // 三个通道同时请求：raw.githubusercontent（带时间戳、不走缓存，是仓库里的真实清单）、
+    // jsDelivr cdn / fastly（国内快，但 @main 缓存可能落后几个小时）。
+    // 1. raw 是权威：raw 只要成功返回，就直接用 raw，不管 CDN 上是不是 build 更高
+    //    （CDN 残留的更高 build 可能是已经撤回的版本，不能让它“取最高”胜出）。
+    // 2. raw 失败 / 超时（国内常见）才用 CDN：在 CDN 返回的清单里取“最新”的一份 ——
+    //    先比 seq（CI 写入的发布时间，回滚也会递增），seq 相同再比 build。
+    // 3. 等待：一直等 raw，直到它返回或者从开始算满 6 秒；6 秒时 raw 还没回来就用当时最好的 CDN 结果。
+    //    6 秒时一个通道都还没回来，就继续等第一个成功的（每个请求自身 8 秒超时）。
+    //    所有通道都结束了（成功或失败）就立即返回，不再空等。
+    nonisolated static let rawWait: UInt64 = 6_000_000_000
 
     nonisolated static func fetch() async -> UpdateManifest? {
         let t = Int(Date().timeIntervalSince1970)
-        let urls = [
-            "https://cdn.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json",
-            "https://fastly.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json",
-            "https://raw.githubusercontent.com/Annie-Vv/NPTV/main/docs/version.json?t=\(t)"
+        // 顺序即优先级：raw 第一个发出（不延迟），CDN 稍后
+        let urls: [(String, Bool)] = [
+            ("https://raw.githubusercontent.com/Annie-Vv/NPTV/main/docs/version.json?t=\(t)", true),
+            ("https://cdn.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json", false),
+            ("https://fastly.jsdelivr.net/gh/Annie-Vv/NPTV@main/docs/version.json", false)
         ]
         return await withTaskGroup(of: UpdFetch.self) { g in
-            for (i, s) in urls.enumerated() {
+            for (i, u) in urls.enumerated() {
                 g.addTask {
-                    let m = await Self.one(s, delay: i)
-                    return UpdFetch.got(m)
+                    let m = await Self.one(u.0, delay: i)
+                    return UpdFetch.got(m, raw: u.1)
                 }
+            }
+            g.addTask {
+                try? await Task.sleep(nanoseconds: Self.rawWait)
+                return UpdFetch.deadline
             }
             var pending = urls.count
             var best: UpdateManifest?
-            var timerStarted = false
+            var pastDeadline = false
             while let r = await g.next() {
                 switch r {
-                case .got(let m):
+                case .got(let m, let raw):
                     pending -= 1
                     if let m = m, m.build > 0 {
-                        if best == nil || m.build > (best?.build ?? 0) { best = m }
-                        if !timerStarted {
-                            timerStarted = true
-                            g.addTask {
-                                try? await Task.sleep(nanoseconds: 3_000_000_000)
-                                return UpdFetch.deadline
-                            }
+                        if raw {
+                            g.cancelAll()
+                            return m
+                        }
+                        if best == nil || m.isNewer(than: best!) { best = m }
+                        if pastDeadline {
+                            g.cancelAll()
+                            return best
                         }
                     }
                     if pending == 0 {
@@ -216,8 +257,11 @@ final class Updater: ObservableObject {
                         return best
                     }
                 case .deadline:
-                    g.cancelAll()
-                    return best
+                    pastDeadline = true
+                    if best != nil {
+                        g.cancelAll()
+                        return best
+                    }
                 }
             }
             return best

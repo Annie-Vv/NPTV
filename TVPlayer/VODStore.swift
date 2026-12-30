@@ -1,19 +1,36 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 /// 影视源的数据：源、解析接口、收藏、播放记录（UserDefaults），分类缓存（内存）。
 /// 新装没有任何影视源，需要自己添加或导入 TVBox 配置。
 @MainActor
 final class VODStore: ObservableObject {
-    @Published var sources: [VODSource] = [] { didSet { save() } }
-    @Published var parses: [VODParse] = [] { didSet { save() } }
-    @Published var favorites: [VODRecord] = [] { didSet { save() } }
-    @Published var history: [VODRecord] = [] { didSet { saveHistory() } }
-    @Published var currentSourceID: UUID? { didSet { save() } }
+    @Published var sources: [VODSource] = [] { didSet { scheduleSave() } }
+    @Published var parses: [VODParse] = [] { didSet { scheduleSave() } }
+    /// 2.5.0（Bug 10）：收藏 / 播放记录不再是 @Published：播放中每 5 秒的进度只改记录本身、不发变更通知，
+    /// 界面最多 60 秒刷新一次；结构变化（新增 / 删除 / 换集）立即刷新。存盘去抖 + 后台线程编码
+    private var _favorites: [VODRecord] = []
+    private var _history: [VODRecord] = []
+    var favorites: [VODRecord] {
+        get { _favorites }
+        set { objectWillChange.send(); _favorites = newValue; scheduleSave() }
+    }
+    var history: [VODRecord] {
+        get { _history }
+        set { objectWillChange.send(); _history = newValue; scheduleHistorySave(delay: 0.6) }
+    }
+    @Published var currentSourceID: UUID? { didSet { scheduleSave() } }
     /// 播完一集自动播下一集
-    @Published var autoNext = true { didSet { save() } }
+    @Published var autoNext = true { didSet { scheduleSave() } }
     /// 自动跳过插播广告
-    @Published var skipAds = true { didSet { save() } }
+    @Published var skipAds = true { didSet { scheduleSave() } }
+    /// 2.5.0：TVBox 配置订阅（启动时 / 每 12 小时自动同步）
+    @Published var configs: [VODConfigSubscription] = [] { didSet { saveConfigs() } }
+    /// 正在同步的配置订阅
+    @Published var syncing = Set<UUID>()
+    /// 2.5.0：追剧更新提醒
+    @Published var updateAlerts = false { didSet { ud.set(updateAlerts, forKey: "vodUpdateAlerts") } }
     /// 测速结果（不保存）
     @Published var status: [UUID: VODService.Ping] = [:]
     /// 实际延迟（ms）持久化，源选择按它排序；失效集合与最近使用同样持久化
@@ -29,6 +46,7 @@ final class VODStore: ObservableObject {
     @Published var checkTotal = 0
     @Published var checkOK = 0
     private var fixObserver: NSObjectProtocol?
+    private var lifeObservers: [NSObjectProtocol] = []
 
     /// 分类缓存（每次启动重新取）
     var categoryCache: [UUID: [VODCategory]] = [:]
@@ -37,12 +55,23 @@ final class VODStore: ObservableObject {
     private var loaded = false
     static let historyLimit = 200
 
+    // 存盘调度
+    private static let ioQueue = DispatchQueue(label: "nptv.vodstore.save", qos: .utility)
+    private var saveWork: DispatchWorkItem?
+    private var historyWork: DispatchWorkItem?
+    private var historyDueAt: Date?
+    private var lastProgressPublish = Date.distantPast
+    /// 直播 Store（同步配置订阅时导入直播用；RootView 出现时 attach）
+    private weak var live: Store?
+    private var syncTimer: Timer?
+
     init() {
         let dec = JSONDecoder()
         if let d = ud.data(forKey: "vodSources"), let s = try? dec.decode([VODSource].self, from: d) { sources = s }
         if let d = ud.data(forKey: "vodParses"), let s = try? dec.decode([VODParse].self, from: d) { parses = s }
-        if let d = ud.data(forKey: "vodFav"), let s = try? dec.decode([VODRecord].self, from: d) { favorites = s }
-        if let d = ud.data(forKey: "vodHist"), let s = try? dec.decode([VODRecord].self, from: d) { history = s }
+        if let d = ud.data(forKey: "vodFav"), let s = try? dec.decode([VODRecord].self, from: d) { _favorites = s }
+        if let d = ud.data(forKey: "vodHist"), let s = try? dec.decode([VODRecord].self, from: d) { _history = s }
+        if let d = ud.data(forKey: "vodConfigs"), let s = try? dec.decode([VODConfigSubscription].self, from: d) { configs = s }
         if let s = ud.string(forKey: "vodCur"), let id = UUID(uuidString: s) { currentSourceID = id }
         if let d = ud.data(forKey: "vodLatency"), let m = try? dec.decode([String: Int].self, from: d) {
             latency = Dictionary(uniqueKeysWithValues: m.compactMap { k, v in UUID(uuidString: k).map { ($0, v) } })
@@ -51,14 +80,34 @@ final class VODStore: ObservableObject {
         recentSourceIDs = (ud.stringArray(forKey: "vodRecent") ?? []).compactMap(UUID.init(uuidString:))
         autoNext = ud.object(forKey: "vodAutoNext") as? Bool ?? true
         skipAds = ud.object(forKey: "vodSkipAds") as? Bool ?? true
+        updateAlerts = ud.object(forKey: "vodUpdateAlerts") as? Bool ?? false
         if currentSourceID == nil || !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
             currentSourceID = enabledSources.first?.id
         }
+        VODConfigExtras.store(configs)
         loaded = true
+        VODStoreBridge.current = self
         // 网络层自动修正的源（https → http、接口不支持搜索）：改好并保存
         fixObserver = NotificationCenter.default.addObserver(forName: VODService.sourceFixed, object: nil, queue: .main) { [weak self] n in
             let info = n.userInfo ?? [:]
             MainActor.assumeIsolated { self?.applyFix(info) }
+        }
+        // 进后台 / 退出：把去抖中的数据立刻写盘
+        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
+            lifeObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.flushNow() }
+            })
+        }
+        lifeObservers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncDueConfigs() }
+        })
+        // 配置订阅：启动后稍等再同步（不和首页首屏抢网络），之后每小时看一次是否到 12 小时
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            self?.syncDueConfigs()
+        }
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.syncDueConfigs() }
         }
     }
 
@@ -91,22 +140,84 @@ final class VODStore: ObservableObject {
         if s != sources[i] { sources[i] = s }
     }
 
-    private func save() {
+    /// 去抖存盘（0.6 秒内的多次修改合成一次），编码和写入都在后台队列
+    private func scheduleSave() {
         guard loaded else { return }
-        let enc = JSONEncoder()
-        if let d = try? enc.encode(sources) { ud.set(d, forKey: "vodSources") }
-        if let d = try? enc.encode(parses) { ud.set(d, forKey: "vodParses") }
-        if let d = try? enc.encode(favorites) { ud.set(d, forKey: "vodFav") }
-        ud.set(currentSourceID?.uuidString, forKey: "vodCur")
-        ud.set(autoNext, forKey: "vodAutoNext")
-        ud.removeObject(forKey: "vodAccel")   // 1.8.2 的“秒播加速”开关已取消
-        ud.set(skipAds, forKey: "vodSkipAds")
+        saveWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.writeMain() }
+        }
+        saveWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: w)
     }
 
-    /// 播放进度每 5 秒写一次，单独存（不必每次把源列表也编码一遍）
-    private func saveHistory() {
+    private func writeMain(sync: Bool = false) {
+        saveWork = nil
+        let srcs = sources, ps = parses, favs = _favorites
+        let cur = currentSourceID?.uuidString, an = autoNext, sa = skipAds
+        let ud = self.ud
+        let job = {
+            let enc = JSONEncoder()
+            if let d = try? enc.encode(srcs) { ud.set(d, forKey: "vodSources") }
+            if let d = try? enc.encode(ps) { ud.set(d, forKey: "vodParses") }
+            if let d = try? enc.encode(favs) { ud.set(d, forKey: "vodFav") }
+            ud.set(cur, forKey: "vodCur")
+            ud.set(an, forKey: "vodAutoNext")
+            ud.removeObject(forKey: "vodAccel")   // 1.8.2 的“秒播加速”开关已取消
+            ud.set(sa, forKey: "vodSkipAds")
+        }
+        if sync { Self.ioQueue.sync(execute: job) } else { Self.ioQueue.async(execute: job) }
+    }
+
+    /// 播放记录单独存；delay 内再次修改不推迟已排定的写入（播放进度最迟 delay 秒落盘）
+    private func scheduleHistorySave(delay: TimeInterval) {
         guard loaded else { return }
-        if let d = try? JSONEncoder().encode(history) { ud.set(d, forKey: "vodHist") }
+        let due = Date().addingTimeInterval(delay)
+        if let d = historyDueAt, d <= due, historyWork != nil { return }
+        historyWork?.cancel()
+        historyDueAt = due
+        let w = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.writeHistory() }
+        }
+        historyWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: w)
+    }
+
+    private func writeHistory(sync: Bool = false) {
+        historyWork = nil
+        historyDueAt = nil
+        let h = _history, favs = _favorites
+        let ud = self.ud
+        let job = {
+            let enc = JSONEncoder()
+            if let d = try? enc.encode(h) { ud.set(d, forKey: "vodHist") }
+            if let d = try? enc.encode(favs) { ud.set(d, forKey: "vodFav") }
+        }
+        if sync { Self.ioQueue.sync(execute: job) } else { Self.ioQueue.async(execute: job) }
+    }
+
+    /// 立即写盘（进后台 / 退出时）
+    func flushNow() {
+        guard loaded else { return }
+        saveWork?.cancel(); historyWork?.cancel()
+        writeMain(sync: true)
+        writeHistory(sync: true)
+    }
+
+    /// 播放器关闭时调用：落盘进度并刷新界面（继续观看 / 记录里的进度）
+    func flushProgress() {
+        guard loaded else { return }
+        if historyWork != nil { historyWork?.cancel(); writeHistory() }
+        objectWillChange.send()
+        lastProgressPublish = Date()
+    }
+
+    private func saveConfigs() {
+        guard loaded else { return }
+        let c = configs
+        let ud = self.ud
+        Self.ioQueue.async { if let d = try? JSONEncoder().encode(c) { ud.set(d, forKey: "vodConfigs") } }
+        VODConfigExtras.store(c)
     }
 
     // MARK: 源
@@ -389,6 +500,9 @@ final class VODStore: ObservableObject {
         var parses = 0
         var skipped = 0
         var lives = 0
+        /// 2.5.0：同步配置订阅时更新 / 移除的源
+        var updated = 0
+        var removed = 0
     }
 
     /// 把解析好的 TVBox 配置写进来
@@ -410,6 +524,186 @@ final class VODStore: ObservableObject {
         }
         if currentSource == nil { currentSourceID = enabledSources.first?.id }
         return sum
+    }
+
+    // MARK: 配置订阅（2.5.0 V6）
+
+    /// 导入一个 TVBox 配置并记成配置订阅（同一地址再导入 = 同步一次）。url 为空 = 粘贴内容导入（不能自动同步）
+    @discardableResult
+    func importConfig(url: String, name: String, result r: TVBoxImport, includeParses: Bool, importLives: Bool) -> ImportSummary {
+        let key = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        var sub: VODConfigSubscription
+        if !key.isEmpty, let i = configs.firstIndex(where: { $0.url == key }) {
+            sub = configs[i]
+        } else {
+            let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            sub = VODConfigSubscription(url: key, name: n.isEmpty ? (URL(string: TVBoxConfig.splitKey(key).url)?.host ?? L("粘贴的配置")) : n)
+            sub.autoSync = !key.isEmpty
+        }
+        sub.importParses = includeParses
+        sub.importLives = importLives
+        let sum = applyConfig(r, to: &sub)
+        if let i = configs.firstIndex(where: { $0.id == sub.id }) { configs[i] = sub } else { configs.append(sub) }
+        return sum
+    }
+
+    /// 把一次解析结果按订阅合并进来（增 / 改 / 删只动这个订阅的源），返回摘要
+    private func applyConfig(_ r: TVBoxImport, to sub: inout VODConfigSubscription) -> ImportSummary {
+        var sum = ImportSummary()
+        sum.skipped = r.skippedSites
+        let cid = sub.id.uuidString
+        let m = VODConfigMerge.merge(existing: sources, incoming: r.sources, configID: cid)
+        sum.added = m.added
+        // 已属于这个订阅的（更新或没变）不算重复；和手动源同地址而没加进来的才算
+        let kept = m.sources.filter { $0.configID == cid }.count - m.added
+        sum.duplicate = max(r.sources.count - m.added - kept, 0)
+        sum.updated = m.updated
+        sum.removed = m.removed
+        let removedIDs = Set(sources.map { $0.id }).subtracting(m.sources.map { $0.id })
+        for id in removedIDs { categoryCache[id] = nil; status[id] = nil }
+        for s in m.sources where s.configID == cid {
+            if let old = sources.first(where: { $0.id == s.id }), old.api != s.api || old.ext != s.ext || old.categories != s.categories {
+                categoryCache[s.id] = nil
+            }
+        }
+        if m.sources != sources { sources = m.sources }
+        if sub.importParses {
+            for p in r.parses where !parses.contains(where: { CMSAPI.normalize($0.url) == CMSAPI.normalize(p.url) }) {
+                parses.append(p)
+                sum.parses += 1
+            }
+        }
+        if sub.importLives, let live { sum.lives = importLives(r.lives, into: live) }
+        VODAdRules.store(r.adRules)
+        sub.absorb(r)
+        sub.sourceCount = sources.filter { $0.configID == cid }.count
+        sub.lastSync = Date()
+        sub.lastError = ""
+        if !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) { currentSourceID = enabledSources.first?.id }
+        VODLog.i("配置订阅", "\(sub.name)：新增 \(sum.added) · 更新 \(sum.updated) · 移除 \(sum.removed) · 解析 +\(sum.parses) · 直播 +\(sum.lives)")
+        return sum
+    }
+
+    /// 立即同步一个配置订阅
+    func syncConfig(_ id: UUID) async {
+        guard let sub0 = configs.first(where: { $0.id == id }), sub0.canSync, !syncing.contains(id) else { return }
+        syncing.insert(id)
+        defer { syncing.remove(id) }
+        do {
+            let r = try await VODService.loadConfig(sub0.url)
+            guard var sub = configs.first(where: { $0.id == id }) else { return }
+            if r.isRepoList {
+                sub.lastError = L("这是多仓库列表，请导入其中一个仓库")
+            } else {
+                _ = applyConfig(r, to: &sub)
+            }
+            if let i = configs.firstIndex(where: { $0.id == id }) { configs[i] = sub }
+        } catch {
+            VODLog.w("配置订阅", "\(sub0.name)：同步失败（\(VODErrorText.text(error))）")
+            if let i = configs.firstIndex(where: { $0.id == id }) {
+                configs[i].lastError = VODErrorText.text(error)
+                // 失败也记时间（1 小时后再试，不是每次回前台都请求）
+                configs[i].lastSync = Date().addingTimeInterval(-VODConfigSubscription.interval + 3600)
+            }
+        }
+    }
+
+    /// 到时间的配置订阅（自动同步开着、超过 12 小时）逐个同步
+    func syncDueConfigs() {
+        let due = configs.filter { $0.due() && !syncing.contains($0.id) }
+        guard !due.isEmpty else { return }
+        Task {
+            for c in due { await self.syncConfig(c.id) }
+        }
+    }
+
+    func setAutoSync(_ id: UUID, _ on: Bool) {
+        guard let i = configs.firstIndex(where: { $0.id == id }) else { return }
+        configs[i].autoSync = on
+    }
+
+    /// 删除配置订阅：removeSources = true 一并删它带来的影视源，否则这些源变成手动源保留
+    func removeConfig(_ id: UUID, removeSources del: Bool) {
+        let cid = id.uuidString
+        if del {
+            removeSources(ids: Set(sources.filter { $0.configID == cid }.map { $0.id }))
+        } else {
+            var list = sources
+            for i in list.indices where list[i].configID == cid { list[i].configID = "" }
+            if list != sources { sources = list }
+        }
+        configs.removeAll { $0.id == id }
+    }
+
+    // MARK: 直播（配置 lives → 直播订阅）
+
+    /// RootView 出现时调用：同步配置订阅时可以把直播源加进直播订阅；顺便修正本地直播文件路径（App 更新后沙盒路径会变）
+    func attach(live store: Store) {
+        live = store
+        Self.rerootLiveFiles(store)
+    }
+
+    /// 本地直播文件目录（旧版 channels 结构转换出的 M3U）
+    static var livesFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("lives", isDirectory: true)
+    }
+
+    private static func rerootLiveFiles(_ store: Store) {
+        let folder = livesFolder
+        for i in store.subscriptions.indices {
+            let u = store.subscriptions[i].url
+            guard u.lowercased().hasPrefix("file://"), let r = u.range(of: "/Documents/lives/") else { continue }
+            let name = String(u[r.upperBound...])
+            let now = folder.appendingPathComponent(name).absoluteString
+            if now != u, FileManager.default.fileExists(atPath: folder.appendingPathComponent(name).path) {
+                store.subscriptions[i].url = now
+            }
+        }
+    }
+
+    /// 把配置里的直播源加到直播订阅（已有同地址的只补 UA / Referer / 节目单），返回新增数
+    @discardableResult
+    func importLives(_ lives: [TVBoxImport.Live], into store: Store) -> Int {
+        var added = 0
+        for l in lives {
+            var url = l.url
+            if url.isEmpty, let content = l.content {
+                guard let f = Self.saveLiveFile(content) else { continue }
+                url = f.absoluteString
+            }
+            guard !url.isEmpty else { continue }
+            if !store.subscriptions.contains(where: { $0.url == url || $0.url == CMSAPI.normalize(url) }) {
+                if url.lowercased().hasPrefix("http") {
+                    store.addSubscription(name: l.name, url: url)
+                } else {
+                    // 本地文件：addSubscription 只收 http(s)，直接加
+                    store.subscriptions.append(Subscription(name: l.name, url: url))
+                }
+                added += 1
+            }
+            if let i = store.subscriptions.firstIndex(where: { $0.url == url || $0.url == CMSAPI.normalize(url) }) {
+                if !l.ua.isEmpty, store.subscriptions[i].ua.isEmpty { store.subscriptions[i].ua = l.ua }
+                if !l.referer.isEmpty, store.subscriptions[i].referer.isEmpty { store.subscriptions[i].referer = l.referer }
+                if !l.epg.isEmpty, store.subscriptions[i].epgURL.isEmpty { store.subscriptions[i].epgURL = l.epg }
+            }
+        }
+        return added
+    }
+
+    /// 写到 Documents/lives/<内容哈希>.m3u；同内容同文件名
+    static func saveLiveFile(_ content: String) -> URL? {
+        var h: UInt64 = 0xcbf29ce484222325
+        for b in content.utf8 { h ^= UInt64(b); h = h &* 0x100000001b3 }
+        let folder = livesFolder
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let f = folder.appendingPathComponent(String(h, radix: 16) + ".m3u")
+            try Data(content.utf8).write(to: f, options: .atomic)
+            return f
+        } catch {
+            VODLog.w("配置", "直播列表写入本地文件失败：\(error.localizedDescription)")
+            return nil
+        }
     }
 
     // MARK: 收藏
@@ -434,9 +728,12 @@ final class VODStore: ObservableObject {
     func record(for item: VODItem) -> VODRecord? { history.first { $0.id == item.id } }
     func record(_ sourceID: UUID, _ vodID: String) -> VODRecord? { history.first { $0.sourceID == sourceID && $0.vodID == vodID } }
 
-    /// 保存进度（换集、每 5 秒、退出时）
+    /// 保存进度（换集、每 5 秒、退出时）。
+    /// 2.5.0（Bug 10）：只改这一条记录；同一集的位置更新不发界面变更（最多 60 秒刷新一次），15 秒内落盘一次
     func saveProgress(item: VODItem, line: Int, lineName: String, episode: Int, episodeName: String, position: Double, duration: Double) {
-        var r = record(for: item) ?? VODRecord(item: item, sourceName: source(item.sourceID)?.name ?? "")
+        let idx = _history.firstIndex { $0.id == item.id }
+        var r = idx.map { _history[$0] } ?? VODRecord(item: item, sourceName: source(item.sourceID)?.name ?? "")
+        let structural = idx != 0 || r.episode != episode || r.line != line || r.lineName != lineName
         r.name = item.name
         if !item.pic.isEmpty { r.pic = item.pic }
         r.remarks = item.remarks
@@ -447,17 +744,24 @@ final class VODStore: ObservableObject {
         r.position = position
         r.duration = duration
         r.updated = Date()
-        var h = history
-        h.removeAll { $0.id == r.id }
-        h.insert(r, at: 0)
-        if h.count > Self.historyLimit { h.removeLast(h.count - Self.historyLimit) }
-        history = h
-        // 收藏里的进度也跟着更新
-        if let i = favorites.firstIndex(where: { $0.id == r.id }) {
-            var f = r
-            f.updated = favorites[i].updated
-            if favorites[i] != f { favorites[i] = f }
+        if idx == 0 {
+            _history[0] = r
+        } else {
+            if let i = idx { _history.remove(at: i) }
+            _history.insert(r, at: 0)
+            if _history.count > Self.historyLimit { _history.removeLast(_history.count - Self.historyLimit) }
         }
+        // 收藏里的进度也跟着更新（不单独发通知）
+        if let i = _favorites.firstIndex(where: { $0.id == r.id }) {
+            var f = r
+            f.updated = _favorites[i].updated
+            _favorites[i] = f
+        }
+        if structural || Date().timeIntervalSince(lastProgressPublish) >= 60 {
+            lastProgressPublish = Date()
+            objectWillChange.send()
+        }
+        scheduleHistorySave(delay: structural ? 2 : 15)
     }
 
     /// 某一集上次看到的位置（看完 / 快看完的从头开始）

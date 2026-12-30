@@ -9,8 +9,8 @@ final class Store: ObservableObject {
     @Published var currentSubID: UUID? { didSet { save() } }
     @Published var channels: [Channel] = []
     @Published var groups: [String] = []
-    @Published var epg: [String: [Programme]] = [:]
-    @Published var favorites: [String] = [] { didSet { save() } }
+    @Published var epg: [String: [Programme]] = [:] { didSet { epgCache = [:] } }
+    @Published var favorites: [String] = [] { didSet { save(); publishWidgetFavorites() } }
     @Published var recents: [String] = [] { didSet { save() } }
     @Published var loading = false
     @Published var error: String?
@@ -27,10 +27,6 @@ final class Store: ObservableObject {
     @Published var previews = true { didSet { save(); Thumbs.shared.enabled = previews } }
     @Published var previewsWifiOnly = true { didSet { save(); Thumbs.shared.wifiOnly = previewsWifiOnly } }
     @Published var appearance: Appearance = .system { didSet { save() } }
-    // 画面增强：总开关、功能保持
-    /// 2.3.2：画面增强（超分 / 补帧）整体移除，永远关闭
-    @Published var enhanceOn = false { didSet { if enhanceOn { enhanceOn = false } } }
-    @Published var enhanceKeep = false { didSet { save() } }
     /// 最近播放的画面信息（设置页显示，不保存）
     @Published var nowVideo: VideoInfo?
     @Published var liveActivity = true { didSet { save(); if !liveActivity { LiveNow.end() } } }
@@ -51,17 +47,47 @@ final class Store: ObservableObject {
     @Published var myGroupChannels: [String: [String]] = [:] { didSet { save() } }
     /// 界面语言（"" = 跟随系统）
     @Published var language = "" { didSet { L10n.apply(language); save() } }
+    /// 2.5.0：隐藏的分组（首页 / 搜索 / 换台列表都不显示）
+    @Published var hiddenGroups: [String] = [] { didSet { save() } }
+    /// 2.5.0：家长锁：这些分组要先验证 Face ID / Touch ID / 密码
+    @Published var lockedGroups: [String] = [] { didSet { save() } }
+    /// 2.5.0：本次已解锁（切到后台自动重新上锁，不保存）
+    @Published var parentalUnlocked = false
+    /// 2.5.0：线路测速排序结果（频道名 → 线路顺序）。用户手选的首选线路永远排第一
+    @Published var lineOrder: [String: [String]] = [:] { didSet { save() } }
+    /// 2.5.0：深链 nptv://group 请求首页切到某个分组
+    @Published var requestedGroup: String?
+    /// 2.5.0：播放器正在用（含画中画）。期间测速排序先记下，关掉播放器后再改线路顺序（换台列表是打开时的快照）
+    var playerBusy = false { didSet { if !playerBusy { applyDeferredOrders() } } }
+    private var deferredOrders: [String: (order: [String], pref: String?)] = [:]
+    /// 2.5.0：节目单的频道名映射（归一化名 / display-name → 频道 id）
+    private var epgNames: [String: String] = [:]
+    /// 2.5.0：每个频道找到的节目（已按 tvg-shift 平移），节目单 / 频道变了就清空
+    private var epgCache: [String: [Programme]] = [:]
 
     private let ud = UserDefaults.standard
     private var loaded = false
 
     init() {
+        loadSettings()
+        L10n.apply(language)
+        Thumbs.shared.enabled = previews
+        Thumbs.shared.wifiOnly = previewsWifiOnly
+        loaded = true
+        // 先用上次缓存，打开就能看；节目单比较大，放到后台解析，不卡启动
+        if let id = currentSubID { loadCached(id) }
+        LiveNotificationDelegate.install()
+    }
+
+    /// 从 UserDefaults 读设置（启动、恢复备份时用）
+    private func loadSettings() {
         // 新装默认没有订阅，需要自己在「配置」里添加。
         if let d = ud.data(forKey: "subs"), let s = try? JSONDecoder().decode([Subscription].self, from: d) {
             subscriptions = s
         } else {
             subscriptions = []
         }
+        currentSubID = nil
         if let s = ud.string(forKey: "cur"), let id = UUID(uuidString: s) { currentSubID = id }
         if currentSubID == nil || !subscriptions.contains(where: { $0.id == currentSubID }) {
             currentSubID = subscriptions.first?.id
@@ -81,8 +107,6 @@ final class Store: ObservableObject {
         previewsWifiOnly = ud.object(forKey: "pvWifi") as? Bool ?? true
         appearance = Appearance(rawValue: ud.string(forKey: "look") ?? "") ?? .system
         liveActivity = ud.object(forKey: "live") as? Bool ?? true
-        enhanceOn = false
-        enhanceKeep = ud.bool(forKey: "enhKeep")
         backgroundPlay = ud.object(forKey: "bgPlay") as? Bool ?? true
         language = ud.string(forKey: "lang") ?? ""
         kernel = PlayKernel(rawValue: ud.string(forKey: "kernel") ?? "") ?? .auto
@@ -92,19 +116,43 @@ final class Store: ObservableObject {
         maxRes = MaxRes(rawValue: ud.string(forKey: "maxRes") ?? "") ?? .auto
         myGroups = ud.stringArray(forKey: "myGroups") ?? []
         myGroupChannels = (ud.dictionary(forKey: "myGroupCh") as? [String: [String]]) ?? [:]
+        hiddenGroups = ud.stringArray(forKey: "hiddenGroups") ?? []
+        lockedGroups = ud.stringArray(forKey: "lockedGroups") ?? []
+        lineOrder = (ud.dictionary(forKey: "lineOrder") as? [String: [String]]) ?? [:]
+    }
+
+    /// 读某个订阅缓存的频道列表和节目单
+    private func loadCached(_ id: UUID) {
+        if let d = try? Data(contentsOf: cacheFile(id: id, kind: "m3u")), let t = LiveText.decode(d) {
+            apply(t, sub: subscriptions.first { $0.id == id })
+        }
+        let datas = Self.epgKinds.compactMap { try? Data(contentsOf: cacheFile(id: id, kind: $0)) }
+        guard !datas.isEmpty else { return }
+        Task { [weak self] in
+            let e = await Task.detached(priority: .userInitiated) { Store.parseEPGs(datas) }.value
+            guard let self = self, self.currentSubID == id, self.epg.isEmpty, !e.isEmpty else { return }
+            self.setEPG(e)
+        }
+    }
+
+    /// 2.5.0：恢复备份后重新读取全部设置并刷新
+    func reloadFromDefaults() {
+        reloadTask?.cancel()
+        reloadTask = nil
+        reloadSubID = nil
+        loaded = false
+        loadSettings()
+        loaded = true
         L10n.apply(language)
         Thumbs.shared.enabled = previews
         Thumbs.shared.wifiOnly = previewsWifiOnly
-        loaded = true
-        // 先用上次缓存，打开就能看
-        if currentSubID != nil, let cached = try? String(contentsOf: cacheFile("m3u"), encoding: .utf8) { apply(cached) }
-        // 节目单比较大，放到后台解析，不卡启动
-        if let d = try? Data(contentsOf: cacheFile("epg")) {
-            Task { [weak self] in
-                let e = await Task.detached(priority: .userInitiated) { EPGParser.parse(d) }.value
-                if let self = self, self.epg.isEmpty { self.epg = e }
-            }
-        }
+        channels = []
+        groups = []
+        epg = [:]
+        error = nil
+        if let id = currentSubID { loadCached(id) }
+        publishWidgetFavorites()
+        Task { await self.reload() }
     }
 
     var currentSub: Subscription? { subscriptions.first { $0.id == currentSubID } }
@@ -118,8 +166,6 @@ final class Store: ObservableObject {
         ud.set(preferredLine, forKey: "pref")
         ud.set(appearance.rawValue, forKey: "look")
         ud.set(liveActivity, forKey: "live")
-        ud.set(enhanceOn, forKey: "enhOn")
-        ud.set(enhanceKeep, forKey: "enhKeep")
         ud.set(backgroundPlay, forKey: "bgPlay")
         ud.set(language, forKey: "lang")
         ud.set(kernel.rawValue, forKey: "kernel")
@@ -136,19 +182,27 @@ final class Store: ObservableObject {
         ud.set(fitMode.rawValue, forKey: "fit")
         ud.set(previews, forKey: "pv")
         ud.set(previewsWifiOnly, forKey: "pvWifi")
+        ud.set(hiddenGroups, forKey: "hiddenGroups")
+        ud.set(lockedGroups, forKey: "lockedGroups")
+        ud.set(lineOrder, forKey: "lineOrder")
     }
 
-    private func cacheFile(_ kind: String) -> URL {
-        cacheFile(id: currentSubID, kind: kind)
-    }
+    /// 2.5.0：备份时要带上的 UserDefaults 键（直播 + 影视 + 通用设置；不含更新缓存和中转 token）
+    nonisolated static let backupKeys = ["subs", "cur", "fav", "recent", "pref", "look", "live", "enhKeep", "bgPlay", "lang", "kernel",
+                             "hwDec", "autoPiP2", "aspect", "maxRes", "myGroups", "myGroupCh", "gL", "gM", "gR", "gRev",
+                             "fit", "fitFit193", "fitFill192", "pv", "pvWifi", "hiddenGroups", "lockedGroups", "lineOrder",
+                             "liveReminders", "orientation", "updAuto"]
 
     private func cacheFile(id: UUID?, kind: String) -> URL {
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         return dir.appendingPathComponent("\(id?.uuidString ?? "x").\(kind)")
     }
 
+    /// 节目单缓存文件（最多 5 个地址：uuid.epg、uuid.1.epg …）
+    nonisolated static let epgKinds = ["epg", "1.epg", "2.epg", "3.epg", "4.epg"]
+
     /// GitHub 上的文件在国内经常连不上：同一个文件同时走多个镜像，谁先拿到用谁
-    static func mirrors(_ s: String) -> [String] {
+    nonisolated static func mirrors(_ s: String) -> [String] {
         var o = "", r = "", b = "", path = ""
         if let m = s.range(of: #"^https?://raw\.githubusercontent\.com/([^/]+)/([^/]+)/(?:refs/heads/)?([^/]+)/(.+)$"#, options: .regularExpression) {
             let parts = s[m].replacingOccurrences(of: "refs/heads/", with: "").components(separatedBy: "/")
@@ -170,23 +224,44 @@ final class Store: ObservableObject {
         return list
     }
 
-    private nonisolated static func fetchOne(_ s: String, timeout: TimeInterval) async throws -> Data {
-        guard let u = URL(string: s) else { throw URLError(.badURL) }
+    /// 2.5.0：从“文件”导入的直播源放在这里（Documents/LiveImports）
+    nonisolated static var importsDir: URL {
+        let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("LiveImports")
+        try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
+        return d
+    }
+
+    /// file:// 订阅对应的本地文件。重装 / 更新后 App 容器路径会变，按文件名到 LiveImports 里再找一次
+    nonisolated static func localFile(_ s: String) -> URL? {
+        guard let u = URL(string: s), u.isFileURL else { return nil }
+        if FileManager.default.fileExists(atPath: u.path) { return u }
+        let alt = importsDir.appendingPathComponent(u.lastPathComponent)
+        return FileManager.default.fileExists(atPath: alt.path) ? alt : nil
+    }
+
+    private nonisolated static func fetchOne(_ s: String, timeout: TimeInterval, headers: [String: String] = [:]) async throws -> Data {
+        if s.lowercased().hasPrefix("file://") {
+            guard let f = localFile(s) else { throw URLError(.fileDoesNotExist) }
+            return try Data(contentsOf: f)
+        }
+        guard let u = URL(string: s) ?? URL(string: s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s) else { throw URLError(.badURL) }
         var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.setValue("Mozilla/5.0 (iPhone) TVPlayer", forHTTPHeaderField: "User-Agent")
+        for (k, v) in headers where !v.isEmpty { req.setValue(v, forHTTPHeaderField: k) }
         let (d, r) = try await URLSession.shared.data(for: req)
         if let h = r as? HTTPURLResponse, h.statusCode != 200 { throw URLError(.badServerResponse) }
         return d
     }
 
     /// 多个地址一起请求，第一个合格的结果胜出，其他的取消
-    private nonisolated static func race(_ urls: [String], timeout: TimeInterval, valid: @escaping @Sendable (Data) -> Bool) async -> (Data?, URLError.Code?) {
+    private nonisolated static func race(_ urls: [String], timeout: TimeInterval, headers: [String: String] = [:],
+                                         valid: @escaping @Sendable (Data) -> Bool) async -> (Data?, URLError.Code?) {
         await withTaskGroup(of: (Data?, URLError.Code?).self) { g in
             for (i, u) in urls.enumerated() {
                 g.addTask {
                     if i > 0 { try? await Task.sleep(nanoseconds: UInt64(i) * 150_000_000) }   // 稍微错开，首选地址优先
                     do {
-                        let d = try await fetchOne(u, timeout: timeout)
+                        let d = try await fetchOne(u, timeout: timeout, headers: headers)
                         return valid(d) ? (d, nil) : (nil, .cannotParseResponse)
                     } catch let e as URLError {
                         return (nil, e.code)
@@ -196,23 +271,43 @@ final class Store: ObservableObject {
                 }
             }
             var last: URLError.Code?
+            var invalid = false
             for await (d, e) in g {
                 if let d = d { g.cancelAll(); return (d, nil) }
+                if e == .cannotParseResponse { invalid = true }
                 if e != .cancelled { last = e }
             }
-            return (nil, last)
+            // 有地址拿到了内容但不是频道列表 / 节目单：优先报这个
+            return (nil, invalid ? .cannotParseResponse : last)
         }
     }
 
-    private var reloadTask: Task<Void, Never>?
+    /// 订阅请求头：订阅里设置的 UA / Referer
+    private nonisolated static func subHeaders(_ sub: Subscription) -> [String: String] {
+        var h: [String: String] = [:]
+        let ua = sub.ua.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ref = sub.referer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ua.isEmpty { h["User-Agent"] = ua }
+        if !ref.isEmpty { h["Referer"] = ref }
+        return h
+    }
 
-    /// 刷新频道和节目单。放在独立任务里跑：下拉刷新的手势结束、界面重绘都不会把请求取消掉
+    private var reloadTask: Task<Void, Never>?
+    /// 在途刷新属于哪个订阅：切换订阅时取消旧任务，旧数据不会再写进新订阅
+    private var reloadSubID: UUID?
+    private var reloadGen = 0
+
+    /// 刷新频道和节目单。放在独立任务里跑：下拉刷新的手势结束、界面重绘都不会把请求取消掉。
+    /// 同一个订阅正在刷新就等它；换了订阅就取消旧的、重新拉新订阅
     func reload() async {
-        if let t = reloadTask { await t.value; return }
+        let sid = currentSubID
+        if let t = reloadTask, reloadSubID == sid { await t.value; return }
+        reloadTask?.cancel()
         let t = Task { await self.doReload() }
         reloadTask = t
+        reloadSubID = sid
         await t.value
-        reloadTask = nil
+        if reloadTask == t { reloadTask = nil; reloadSubID = nil }
     }
 
     private func doReload() async {
@@ -224,17 +319,27 @@ final class Store: ObservableObject {
             epg = [:]
             return
         }
+        let sid = sub.id
+        reloadGen += 1
+        let gen = reloadGen
         loading = true
         error = nil
-        defer { loading = false }
-        var urls = Self.mirrors(sub.url)
-        let (data, err) = await Self.race(urls, timeout: 12) { d in
-            String(data: d.prefix(4096), encoding: .utf8)?.contains("#EXTM3U") == true
-                || (String(data: d, encoding: .utf8)?.contains("http") ?? false)
+        defer { if reloadGen == gen { loading = false } }
+        let urls = Self.mirrors(sub.url)
+        let (data, err) = await Self.race(urls, timeout: 12, headers: Self.subHeaders(sub)) { d in
+            guard let t = LiveText.decode(d) else { return false }
+            return LiveText.isChannelList(t)
         }
-        guard let d = data, let t = String(data: d, encoding: .utf8) else {
+        // 等待期间切换了订阅 / 被取消：丢掉结果，不动当前频道和缓存
+        guard !Task.isCancelled, currentSubID == sid else { return }
+        guard let d = data, let t = LiveText.decode(d), LiveText.isChannelList(t) else {
             let why: String
             switch err {
+            case .cannotParseResponse:
+                error = channels.isEmpty ? L("订阅内容不是频道列表（可能是网页或错误页），请检查订阅地址")
+                                         : L("订阅内容不是频道列表，正在使用上次的频道列表")
+                return
+            case .fileDoesNotExist: why = L("本地文件不存在")
             case .notConnectedToInternet: why = L("手机没有网络")
             case .networkConnectionLost: why = L("网络连接中断")
             case .timedOut: why = L("连接超时")
@@ -245,26 +350,81 @@ final class Store: ObservableObject {
             return
         }
         lastRefresh = Date()
-        try? t.write(to: cacheFile("m3u"), atomically: true, encoding: .utf8)
-        guard let epgURL = apply(t), !epgURL.isEmpty else { return }
-        let (ed, _) = await Self.race(Self.mirrors(epgURL), timeout: 30) { d in
-            String(data: d.prefix(2048), encoding: .utf8)?.contains("<tv") == true
-        }
-        if let ed = ed {
-            try? ed.write(to: cacheFile("epg"))
-            let parsed = await Task.detached(priority: .utility) { EPGParser.parse(ed) }.value
-            if !parsed.isEmpty { epg = parsed }
-        }
+        if let i = subscriptions.firstIndex(where: { $0.id == sid }) { subscriptions[i].lastFetched = Date() }
+        try? t.write(to: cacheFile(id: sid, kind: "m3u"), atomically: true, encoding: .utf8)
+        let epgURLs = apply(t, sub: currentSub)
+        await loadEPG(epgURLs, sid: sid)
     }
 
+    /// 下载所有节目单地址（并行），合并后使用；全部失败时保留旧缓存
+    private func loadEPG(_ urls: [String], sid: UUID) async {
+        let list = Array(urls.prefix(Self.epgKinds.count))
+        guard !list.isEmpty else { return }
+        let mirrorLists = list.map { Self.mirrors($0) }
+        let got: [(Int, Data)] = await withTaskGroup(of: (Int, Data?).self) { g in
+            for (i, m) in mirrorLists.enumerated() {
+                g.addTask {
+                    let (d, _) = await Store.race(m, timeout: 30) { LiveText.looksLikeEPG($0) }
+                    return (i, d)
+                }
+            }
+            var out: [(Int, Data)] = []
+            for await (i, d) in g { if let d = d { out.append((i, d)) } }
+            return out.sorted { $0.0 < $1.0 }
+        }
+        guard !Task.isCancelled, currentSubID == sid, !got.isEmpty else { return }
+        for k in Self.epgKinds { try? FileManager.default.removeItem(at: cacheFile(id: sid, kind: k)) }
+        for (n, item) in got.enumerated() { try? item.1.write(to: cacheFile(id: sid, kind: Self.epgKinds[n])) }
+        let datas = got.map { $0.1 }
+        let parsed = await Task.detached(priority: .utility) { Store.parseEPGs(datas) }.value
+        guard currentSubID == sid, !parsed.isEmpty else { return }
+        setEPG(parsed)
+    }
+
+    /// 解析并合并多份节目单（后台线程）
+    nonisolated static func parseEPGs(_ datas: [Data]) -> EPGData {
+        var m = EPGData()
+        for d in datas { m.merge(EPGParser.parseFull(d)) }
+        return m
+    }
+
+    private func setEPG(_ d: EPGData) {
+        epgNames = d.names
+        var logos: [String: String] = [:]
+        for (k, id) in d.names { if let icon = d.icons[id] { logos[k] = icon } }
+        for (id, icon) in d.icons where logos[id] == nil { logos[id] = icon }
+        LiveLogoIndex.shared.set(logos)
+        epg = d.programmes
+    }
+
+    /// 解析频道列表并应用；返回要下载的节目单地址（订阅里手动填的在前）
     @discardableResult
-    private func apply(_ text: String) -> String? {
-        let r = M3UParser.parse(text)
-        channels = r.channels
+    private func apply(_ text: String, sub: Subscription?) -> [String] {
+        let r = M3UParser.parseFull(text)
+        var list = r.channels
+        let sh = sub.map { Self.subHeaders($0) } ?? [:]
+        if !sh.isEmpty {
+            for i in list.indices {
+                for u in list[i].urls where StreamProto.isHTTP(u) {
+                    var h = list[i].headers[u] ?? [:]
+                    for (k, v) in sh where h[k] == nil { h[k] = v }
+                    list[i].headers[u] = h
+                }
+            }
+        }
+        for i in list.indices { list[i].urls = ordered(list[i].name, list[i].urls) }
+        channels = list
+        epgCache = [:]
         var g: [String] = []
-        for c in r.channels where !g.contains(c.group) { g.append(c.group) }
+        for c in list where !g.contains(c.group) { g.append(c.group) }
         groups = g
-        return r.epgURL
+        var hm: [String: [String: String]] = [:]
+        for c in list { for (u, h) in c.headers { hm[u] = h } }
+        Latency.shared.setHeaders(hm)
+        publishWidgetFavorites()
+        var epgs = sub?.manualEPGs ?? []
+        for e in r.epgURLs where !epgs.contains(e) { epgs.append(e) }
+        return epgs
     }
 
     // MARK: 缓存（频道列表 / 节目单）
@@ -284,15 +444,94 @@ final class Store: ObservableObject {
         for f in listCacheFiles() { try? FileManager.default.removeItem(at: f) }
     }
 
+    // MARK: 订阅
+
     /// 添加订阅：名称留空时用网址的域名；如果还没有正在用的订阅，直接切过去并加载
     func addSubscription(name: String, url: String) {
-        let u = CMSAPI.normalize(url)
-        guard u.hasPrefix("http") else { return }
+        let raw = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let u = raw.lowercased().hasPrefix("file://") ? raw : CMSAPI.normalize(raw)
+        guard u.lowercased().hasPrefix("http") || u.lowercased().hasPrefix("file://") else { return }
         var n = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if n.isEmpty { n = URL(string: u)?.host ?? LF("订阅 %@", "\(subscriptions.count + 1)") }
+        if n.isEmpty {
+            if let f = URL(string: u), f.isFileURL { n = f.deletingPathExtension().lastPathComponent }
+            else { n = URL(string: u)?.host ?? LF("订阅 %@", "\(subscriptions.count + 1)") }
+        }
+        if let existing = subscriptions.first(where: { $0.url == u }) {
+            // 同一个地址已经有了：直接切过去
+            if existing.id != currentSubID { Task { await self.select(existing) } }
+            return
+        }
         let sub = Subscription(name: n, url: u)
         subscriptions.append(sub)
         if currentSub == nil { Task { await self.select(sub) } }
+    }
+
+    /// 2.5.0：修改订阅（名称 / 地址 / UA / Referer / 节目单 / 自动刷新）。改的是正在用的订阅就重新加载
+    func updateSubscription(_ s: Subscription) {
+        guard let i = subscriptions.firstIndex(where: { $0.id == s.id }) else { return }
+        let old = subscriptions[i]
+        var n = s
+        n.name = n.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        n.url = n.url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if n.name.isEmpty { n.name = old.name }
+        if n.url.isEmpty { n.url = old.url }
+        subscriptions[i] = n
+        let changed = old.url != n.url || old.ua != n.ua || old.referer != n.referer || old.epgURL != n.epgURL
+        if changed, n.id == currentSubID {
+            reloadTask?.cancel()
+            reloadTask = nil
+            reloadSubID = nil
+            Task { await self.reload() }
+        }
+    }
+
+    /// 2.5.0：从“文件”导入 m3u / txt：复制到 App 的 Documents/LiveImports，再作为 file:// 订阅添加
+    @discardableResult
+    func importLocalSource(_ src: URL) -> String? {
+        let access = src.startAccessingSecurityScopedResource()
+        defer { if access { src.stopAccessingSecurityScopedResource() } }
+        guard let d = try? Data(contentsOf: src) else { return L("读取文件失败") }
+        guard let t = LiveText.decode(d), LiveText.isChannelList(t) else { return L("订阅内容不是频道列表") }
+        var name = src.lastPathComponent
+        if name.isEmpty { name = "import.m3u" }
+        var dst = Self.importsDir.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: dst.path) {
+            // 同名文件：内容一样直接用，否则换个名字
+            if (try? Data(contentsOf: dst)) != d {
+                let base = src.deletingPathExtension().lastPathComponent
+                let ext = src.pathExtension.isEmpty ? "m3u" : src.pathExtension
+                dst = Self.importsDir.appendingPathComponent("\(base)-\(Int(Date().timeIntervalSince1970)).\(ext)")
+            }
+        }
+        do { try d.write(to: dst, options: .atomic) } catch { return L("保存文件失败") }
+        let url = dst.absoluteString
+        if let existing = subscriptions.first(where: { $0.url == url }) {
+            Task { await self.select(existing) }
+        } else {
+            let sub = Subscription(name: src.deletingPathExtension().lastPathComponent, url: url, autoRefreshHours: 0)
+            subscriptions.append(sub)
+            Task { await self.select(sub) }
+        }
+        return nil
+    }
+
+    /// 2.5.0：启动 / 回到前台时按订阅的“自动刷新”设置刷新
+    func autoRefreshIfDue(launch: Bool) async {
+        guard let s = currentSub else {
+            if launch { await reload() }
+            return
+        }
+        let due: Bool
+        if channels.isEmpty {
+            due = launch || s.autoRefreshHours != 0
+        } else {
+            switch s.autoRefreshHours {
+            case -1: due = launch
+            case 0: due = false
+            default: due = s.lastFetched.map { Date().timeIntervalSince($0) >= Double(s.autoRefreshHours) * 3600 } ?? true
+            }
+        }
+        if due { await reload() }
     }
 
     /// 删除订阅；删掉正在用的就切到下一个，全删了就清空频道
@@ -300,12 +539,16 @@ final class Store: ObservableObject {
         removeSubscriptions(ids: Set(idx.map { subscriptions[$0].id }))
     }
 
-    /// 多选删除订阅：清掉被删订阅的频道 / 节目单缓存
+    /// 多选删除订阅：清掉被删订阅的频道 / 节目单缓存（本地导入的文件也删掉）
     func removeSubscriptions(ids: Set<UUID>) {
         guard !ids.isEmpty else { return }
         for id in ids {
-            for kind in ["m3u", "epg"] {
+            for kind in ["m3u"] + Self.epgKinds {
                 try? FileManager.default.removeItem(at: cacheFile(id: id, kind: kind))
+            }
+            if let s = subscriptions.first(where: { $0.id == id }), s.isLocalFile, let f = Self.localFile(s.url),
+               !subscriptions.contains(where: { $0.id != id && $0.url == s.url }) {
+                try? FileManager.default.removeItem(at: f)
             }
         }
         subscriptions.removeAll { ids.contains($0.id) }
@@ -316,16 +559,140 @@ final class Store: ObservableObject {
             epg = [:]
             error = nil
             if let s = currentSub { Task { await self.select(s) } }
+            else { reloadTask?.cancel(); reloadTask = nil; reloadSubID = nil; loading = false }
         }
     }
 
     func select(_ sub: Subscription) async {
+        // 切换订阅：旧订阅的刷新在 reload() 里被取消，结果也会因为订阅 ID 不同被丢弃
         currentSubID = sub.id
         channels = []
         groups = []
         epg = [:]
-        if let cached = try? String(contentsOf: cacheFile("m3u"), encoding: .utf8) { apply(cached) }
+        error = nil
+        LiveLogoIndex.shared.set([:])
+        loadCached(sub.id)
         await reload()
+    }
+
+    // MARK: 线路测速排序（M7）
+
+    /// 按测速结果排列线路（不改变解析结果，只改顺序）
+    private func ordered(_ name: String, _ urls: [String]) -> [String] {
+        guard let ord = lineOrder[name], !ord.isEmpty else { return urls }
+        let known = ord.filter { urls.contains($0) }
+        return known + urls.filter { !known.contains($0) }
+    }
+
+    /// 这个频道的线路有没有被测速排过序
+    func isSpeedSorted(_ c: Channel) -> Bool { lineOrder[c.name] != nil }
+
+    /// 测速并把快的线路排前面；用户手选（记住）的首选线路永远保持第一。
+    /// 播放器打开期间只记下结果，关掉播放器后再生效（换台列表是打开时的快照，序号要一致）
+    func sortLinesBySpeed(_ c: Channel) async {
+        guard let cur = channel(named: c.name), cur.urls.count > 1 else { return }
+        let res = await Latency.shared.measureAll(cur.urls, headers: cur.headers)
+        guard let now = channel(named: c.name) else { return }
+        let prefIdx = preferredLine[c.name]
+        let prefURL = prefIdx.flatMap { now.urls.indices.contains($0) ? now.urls[$0] : nil }
+        let idx = Dictionary(now.urls.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        let ok = now.urls.filter { (res[$0] ?? -1) > 0 }
+            .sorted { (res[$0] ?? 0, idx[$0] ?? 0) < (res[$1] ?? 0, idx[$1] ?? 0) }
+        let other = now.urls.filter { !StreamProto.isHTTP($0) }
+        let failed = now.urls.filter { StreamProto.isHTTP($0) && (res[$0] ?? -1) <= 0 }
+        var order = ok + other + failed
+        if let p = prefURL { order.removeAll { $0 == p }; order.insert(p, at: 0) }
+        setOrder(c.name, order, pref: prefURL)
+    }
+
+    /// 收藏 + 最近的频道一起测速排序
+    func sortFavoritesAndRecentsBySpeed() async {
+        var names: [String] = []
+        for n in favorites + recents where !names.contains(n) { names.append(n) }
+        for n in names.prefix(40) {
+            if let c = channel(named: n), c.urls.count > 1 { await sortLinesBySpeed(c) }
+        }
+    }
+
+    /// 恢复订阅里的原始线路顺序
+    func resetLineOrder(_ c: Channel) {
+        deferredOrders[c.name] = nil
+        guard lineOrder[c.name] != nil else { return }
+        let prefURL = preferredLine[c.name].flatMap { i in channel(named: c.name).flatMap { $0.urls.indices.contains(i) ? $0.urls[i] : nil } }
+        lineOrder[c.name] = nil
+        reapplyOrder(c.name, pref: prefURL)
+    }
+
+    private func setOrder(_ name: String, _ order: [String], pref: String?) {
+        if playerBusy { deferredOrders[name] = (order, pref); return }
+        lineOrder[name] = order
+        reapplyOrder(name, pref: pref)
+    }
+
+    private func reapplyOrder(_ name: String, pref: String?) {
+        guard let i = channels.firstIndex(where: { $0.name == name }) else { return }
+        var c = channels[i]
+        c.urls = ordered(name, c.urls)
+        channels[i] = c
+        if let p = pref, let ni = c.urls.firstIndex(of: p) { preferredLine[name] = ni }
+    }
+
+    private func applyDeferredOrders() {
+        let d = deferredOrders
+        deferredOrders = [:]
+        for (name, v) in d { setOrder(name, v.order, pref: v.pref) }
+    }
+
+    // MARK: 家长锁 / 隐藏分组（M5）
+
+    func isVisible(_ c: Channel) -> Bool {
+        if hiddenGroups.isEmpty && lockedGroups.isEmpty { return true }
+        if hiddenGroups.contains(c.group) { return false }
+        if !parentalUnlocked && lockedGroups.contains(c.group) { return false }
+        return true
+    }
+
+    /// 首页 / 搜索 / 换台用的频道（去掉隐藏分组和没解锁的上锁分组）
+    var visibleChannels: [Channel] {
+        if hiddenGroups.isEmpty && lockedGroups.isEmpty { return channels }
+        return channels.filter { isVisible($0) }
+    }
+
+    func isLockedGroup(_ g: String) -> Bool { lockedGroups.contains(g) && !parentalUnlocked }
+
+    /// 需要时验证（Face ID / Touch ID / 密码），成功后本次都解锁
+    func unlockParental() async -> Bool {
+        if parentalUnlocked { return true }
+        let ok = await Parental.authenticate(reason: L("解锁上锁的分组"))
+        if ok { parentalUnlocked = true }
+        return ok
+    }
+
+    // MARK: 深链
+
+    /// 按名字找频道：完全一致 → 归一化后一致
+    func findChannel(_ name: String) -> Channel? {
+        if let c = channel(named: name) { return c }
+        let n = LiveText.normalize(name)
+        return channels.first { LiveText.normalize($0.name) == n } ?? channels.first { LiveText.normalize($0.tvgID) == n }
+    }
+
+    // MARK: 小组件
+
+    private func publishWidgetFavorites() {
+        guard loaded else { return }
+        let list = favorites.compactMap { channel(named: $0) }
+            .filter { isVisible($0) }
+            .map { WidgetChannel(name: $0.name, logo: logoURL(for: $0), group: $0.group) }
+        // 频道还没加载时不要用空列表覆盖小组件
+        if list.isEmpty && !favorites.isEmpty && channels.isEmpty { return }
+        WidgetBridge.publish(list)
+    }
+
+    /// 台标：订阅里的 tvg-logo，没有就用节目单里的 <icon>
+    func logoURL(for c: Channel) -> String {
+        if !c.logo.isEmpty { return c.logo }
+        return LiveLogoIndex.shared.icon(for: c.tvgID.isEmpty ? c.name : c.tvgID) ?? LiveLogoIndex.shared.icon(for: c.name) ?? ""
     }
 
     // MARK: 收藏 / 最近
@@ -338,6 +705,7 @@ final class Store: ObservableObject {
         recents.removeAll { $0 == c.name }
         recents.insert(c.name, at: 0)
         if recents.count > 20 { recents.removeLast(recents.count - 20) }
+        WidgetBridge.publishLast(WidgetChannel(name: c.name, logo: logoURL(for: c), group: c.group))
     }
     func channel(named n: String) -> Channel? { channels.first { $0.name == n } }
 
@@ -374,23 +742,30 @@ final class Store: ObservableObject {
         var t = ["全部"]
         if !favorites.isEmpty { t.append("收藏") }
         if !recents.isEmpty { t.append("最近") }
-        return t + myGroups.map { "my:" + $0 } + groups
+        return t + myGroups.map { "my:" + $0 } + groups.filter { !hiddenGroups.contains($0) }
     }
     func list(forTab g: String) -> [Channel] {
         switch g {
-        case "全部": return channels
-        case "收藏": return favorites.compactMap { channel(named: $0) }
-        case "最近": return recents.compactMap { channel(named: $0) }
+        case "全部": return visibleChannels
+        case "收藏": return favorites.compactMap { channel(named: $0) }.filter { isVisible($0) }
+        case "最近": return recents.compactMap { channel(named: $0) }.filter { isVisible($0) }
         default:
-            if g.hasPrefix("my:") { return channels(inMyGroup: String(g.dropFirst(3))) }
+            if g.hasPrefix("my:") { return channels(inMyGroup: String(g.dropFirst(3))).filter { isVisible($0) } }
+            if hiddenGroups.contains(g) || isLockedGroup(g) { return [] }
             return channels.filter { $0.group == g }
         }
     }
 
     // MARK: 节目单
 
+    /// 找频道的节目：tvg-id → 名称 → display-name / 归一化名称（“CCTV-1 综合”“CCTV1”“cctv1”都能对上），再按 tvg-shift 平移。结果缓存
     func programmes(for c: Channel) -> [Programme] {
-        epg[c.tvgID] ?? epg[c.name] ?? epg[c.name.replacingOccurrences(of: "-", with: "")] ?? []
+        if let p = epgCache[c.name] { return p }
+        guard !epg.isEmpty else { return [] }
+        let d = EPGData(programmes: epg, names: epgNames, icons: [:])
+        let list = LiveEPGShift.apply(d.lookup(tvgID: c.tvgID, name: c.name) ?? [], hours: c.tvgShift)
+        epgCache[c.name] = list
+        return list
     }
 
     /// 从正在播的节目开始，往后的节目

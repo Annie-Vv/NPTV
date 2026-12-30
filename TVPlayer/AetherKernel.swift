@@ -198,4 +198,7 @@ final class AetherKernel {
     }
 
     func snapshot(_ done: @escaping (UIImage?) -> Void) { core.snapshot(done) }
+
+    /// 2.5.0：NPTVAether 框架没有轨道接口 → 音轨 / 字幕都如实显示“当前内核不支持”
+    var tracks: PlayerTrackList { .unsupported }
 }

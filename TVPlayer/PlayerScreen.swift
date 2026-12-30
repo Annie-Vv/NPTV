@@ -38,16 +38,20 @@ struct PlayerScreen: View {
     @State private var back = BackDragState()
     @State private var dragX: CGFloat = 0
     @State private var isLand = Orientation.isLandscape
+    /// iPad：不转屏，“全屏”只是把视频铺满当前窗口（分屏 / 侧拉也一样）
+    @State private var padFull = false
+
+    private var landNow: Bool { Orientation.isPad ? padFull : isLand }
 
     var body: some View {
         GeometryReader { geo in
-            let land = geo.size.width > geo.size.height
+            let land = Orientation.isPad ? padFull : geo.size.width > geo.size.height
             ZStack(alignment: .topLeading) {
-                PlayerBody(player: player, channels: channels, back: back)
+                PlayerBody(player: player, channels: channels, back: back, padFull: $padFull)
                     .frame(width: geo.size.width, height: geo.size.height)
                 // 左边缘感应条：节目单 / 频道列表会吃掉横向滑动，贴着左边缘起手的一律当返回手势
                 if !land {
-                    let top = PlayerBody.inset.top + geo.size.width * 9 / 16
+                    let top = PlayerBody.inset.top + PlayerBody.videoHeight(geo.size)
                     Color.clear
                         .frame(width: 22, height: max(geo.size.height - top, 0))
                         .contentShape(Rectangle())
@@ -81,7 +85,7 @@ struct PlayerScreen: View {
     private func backGesture(width: CGFloat, edge: Bool) -> some Gesture {
         DragGesture(minimumDistance: edge ? 4 : 10, coordinateSpace: .global)
             .onChanged { v in
-                guard !isLand, !back.panelOpen else { return }
+                guard !landNow, !back.panelOpen else { return }
                 let dx = v.translation.width
                 let dy = v.translation.height
                 if back.active == nil {
@@ -103,7 +107,7 @@ struct PlayerScreen: View {
             .onEnded { v in
                 let was = back.active
                 back.active = nil
-                guard was == true, !isLand else { return }
+                guard was == true, !landNow else { return }
                 let predicted = v.predictedEndTranslation.width
                 let speedOK = predicted - v.translation.width > 60   // 松手时还在往右甩
                 if dragX > width * 0.25 || (speedOK && predicted > width * 0.4 && dragX > 16) {
@@ -136,13 +140,15 @@ struct PlayerBody: View {
     @ObservedObject var player: PlayerController
     let channels: [Channel]
     let back: BackDragState
+    /// iPad 全屏（不转屏）
+    @Binding var padFull: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var showControls = true
     @State private var showList = false
     @State private var hideTask: Task<Void, Never>?
     @State private var toast: String?
     @State private var tab = 1            // 竖屏下方：0 分组 1 频道 2 节目 3 线路
-    @State private var panel: Panel?      // 增强 / 线路 面板
+    @State private var panel: Panel?      // 线路 / 投屏 / 数字 / 更多 / 音轨 面板
     // 滑动手势
     @State private var dragZone: SwipeAction?
     @State private var dragStartValue: CGFloat = 0
@@ -153,8 +159,23 @@ struct PlayerBody: View {
     @State private var isLand = Orientation.isLandscape
     /// 频道列表里选中的分组（nil = 打开播放页时所在的列表）
     @State private var listTab: String?
+    /// 亮度：第一次在播放页调亮度前记下系统亮度，关播放页 / 回后台 / 下拉控制中心时还回去（和影视播放页一样）
+    @State private var origBrightness: CGFloat?
+    @State private var userBrightness: CGFloat?
+    @State private var showMulti = false
+    @State private var showLog = false
+    /// 多画面关闭后要接着播的频道（多画面里没选“单独看”时回到原来的台）
+    @State private var multiBack: Channel?
 
-    enum Panel { case enhance, lines, cast }
+    enum Panel { case lines, cast, numpad, more, tracks }
+
+    /// 横屏布局（iPad 不转屏：按“全屏”开关）
+    private var landNow: Bool { Orientation.isPad ? padFull : isLand }
+
+    /// 竖屏视频高度：16:9，但最多占 62% 高度（iPad 分屏 / 侧拉、横着的 iPad 窗口都放得下下面的列表）
+    static func videoHeight(_ size: CGSize) -> CGFloat {
+        min(size.width * 9 / 16, size.height * 0.62)
+    }
 
     /// 频道列表当前显示的频道
     private var shownChannels: [Channel] {
@@ -211,7 +232,7 @@ struct PlayerBody: View {
 
     var body: some View {
         GeometryReader { geo in
-            let land = geo.size.width > geo.size.height
+            let land = Orientation.isPad ? padFull : geo.size.width > geo.size.height
             ZStack {
                 // 竖屏：状态栏和下方都用 App 背景，不留黑边；横屏：黑底全屏视频
                 Group {
@@ -222,7 +243,7 @@ struct PlayerBody: View {
                     // 竖屏时视频放在状态栏 / 灵动岛下面，避免被遮住
                     if !land { Color.clear.frame(height: Self.inset.top) }
                     playerArea(land: land)
-                        .frame(width: geo.size.width, height: land ? geo.size.height : geo.size.width * 9 / 16)
+                        .frame(width: geo.size.width, height: land ? geo.size.height : Self.videoHeight(geo.size))
                         .clipped()
                     if !land {
                         infoPanel
@@ -234,9 +255,9 @@ struct PlayerBody: View {
             .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
-        .statusBarHidden(isLand)
+        .statusBarHidden(landNow)
         // 横屏：底部 / 边缘的系统手势让位给控制栏（点按钮不会被系统先拦一下），并隐藏底部横条
-        .modifier(LandscapeSystemGestures(on: isLand))
+        .modifier(LandscapeSystemGestures(on: landNow))
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 isLand = Orientation.isLandscape
@@ -248,24 +269,41 @@ struct PlayerBody: View {
             scheduleHide()
         }
         .onChange(of: panel) { p in back.panelOpen = p != nil }
-        // 总开关关掉：立即停止增强
         .onChange(of: store.aspect) { _ in player.applyAspect() }
         .onChange(of: dragging) { d in
             // 手势被系统打断时 onEnded 不会来：在这里复位，提示条不会停在画面上
             //（稍等一下再复位：正常松手时 onEnded 还要用 dragZone 判断换台）
             if !d { hideHUD(after: 0.25) }
         }
-        .onChange(of: store.enhanceOn) { on in
-            if !on {
-                player.setEnhance(superRes: false, frameInterp: false)
-                if panel == .enhance { panel = nil }
+        .onDisappear {
+            restoreBrightness()
+            Orientation.set(landscape: false)
+            Orientation.unlock()
+        }
+        // 回到后台 / 下拉控制中心 / 切 App：系统亮度还给用户；回来再用播放页里调过的亮度（和影视播放页一样）
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            if let o = origBrightness, userBrightness != nil { UIScreen.main.brightness = o }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            if let b = userBrightness { UIScreen.main.brightness = b }
+        }
+        // 睡眠定时到点：播放器自己停（VLC 后台回收、小窗和灵动岛收掉），这里关掉播放页
+        .onReceive(NotificationCenter.default.publisher(for: .nptvSleepTimerFired)) { _ in
+            if showMulti { return }   // 多画面自己关
+            dismiss()
+        }
+        .fullScreenCover(isPresented: $showMulti) {
+            MultiViewScreen(initial: multiInitial, all: store.channels, store: store) { c in
+                let next = c ?? multiBack
+                multiBack = nil
+                // 关掉多画面后接着用直播播放器播（单独看的台，或原来的台）
+                DispatchQueue.main.async {
+                    if let ch = next { player.play(ch) }
+                }
             }
+            .environmentObject(store)
         }
-        // 增强状态变化（不支持 / 自动关闭 / 开始生效）弹提示
-        .onChange(of: player.enhanceStatus) { st in
-            if !st.isEmpty && st != L("画面增强准备中…") { flash(st) }
-        }
-        .onDisappear { Orientation.set(landscape: false); Orientation.unlock() }
+        .sheet(isPresented: $showLog) { LiveLogSheet() }
     }
 
     // MARK: 视频区域（竖屏在上方 16:9，横屏铺满整个屏幕）
@@ -294,6 +332,22 @@ struct PlayerBody: View {
                 }
 
                 if showControls { (land ? AnyView(landControls) : AnyView(portraitControls)).transition(.opacity) }
+                else if let cu = player.catchup {
+                    // 控制栏收起时也看得出在回看 / 时移
+                    VStack {
+                        HStack {
+                            Text(cu.timeshift ? L("时移中") : L("回看中"))
+                                .font(.caption2.weight(.bold))
+                                .padding(.horizontal, 7).padding(.vertical, 3)
+                                .background(Capsule().fill(Color.orange.opacity(0.9)))
+                                .foregroundColor(.black)
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(land ? 24 : 10)
+                    .allowsHitTesting(false)
+                }
                 if land && showList { channelPanel.transition(.move(edge: .leading)) }
                 if let h = hud { hudView(h.icon, h.value) }
                 if let t = toast {
@@ -320,7 +374,9 @@ struct PlayerBody: View {
                     let z = x < 1.0 / 3 ? store.leftAction : (x > 2.0 / 3 ? store.rightAction : store.midAction)
                     dragZone = z
                     switch z {
-                    case .brightness: dragStartValue = UIScreen.main.brightness
+                    case .brightness:
+                        if origBrightness == nil { origBrightness = UIScreen.main.brightness }
+                        dragStartValue = UIScreen.main.brightness
                     case .volume: dragStartValue = CGFloat(SystemVolume.value)
                     default: break
                     }
@@ -330,6 +386,7 @@ struct PlayerBody: View {
                 case .brightness:
                     let b = min(max(dragStartValue + delta, 0), 1)
                     UIScreen.main.brightness = b
+                    userBrightness = b
                     showHUD(("sun.max.fill", b))
                 case .volume:
                     let vol = min(max(dragStartValue + delta, 0), 1)
@@ -397,7 +454,7 @@ struct PlayerBody: View {
                 VStack(alignment: .trailing, spacing: 3) {
                     statusLine(font: .caption)
                     FormatBadges(player: player)
-                    if store.enhanceOn && !player.enhanceStatus.isEmpty { enhanceBadge }
+                    LiveSleepBadge()
                 }
                 .padding(.top, 4)
                 topIcons.padding(.leading, 6)
@@ -405,6 +462,12 @@ struct PlayerBody: View {
             .padding(.horizontal, 40).padding(.top, 16)
             .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
             Spacer()
+            if player.catchup != nil {
+                LiveCatchupBar(player: player, clock: player.catchupClock, onInteract: { scheduleHide() })
+                    .frame(maxWidth: 640)
+                    .padding(.horizontal, 40)
+                    .padding(.bottom, 6)
+            }
             HStack(spacing: 6) {
                 ctl("chevron.up", L("上一台")) { zap(-1) }
                 ctl(player.isPlaying ? "pause.fill" : "play.fill", player.isPlaying ? L("暂停") : L("播放")) { player.togglePause() }
@@ -417,14 +480,13 @@ struct PlayerBody: View {
                     store.aspect = all[((all.firstIndex(of: store.aspect) ?? 0) + 1) % all.count]
                     flash(L("画面：") + store.aspect.title)
                 }
-                if store.enhanceOn {
-                    ctl(enhanceIcon, L("增强"), tint: enhanceOnNow ? Color(red: 1, green: 0.85, blue: 0.4) : nil) { openPanel(.enhance) }
-                }
                 if let c = player.channel {
                     ctl(store.isFav(c) ? "star.fill" : "star", L("收藏")) { store.toggleFav(c) }
                 }
                 ctl("list.bullet", L("频道")) { withAnimation { showList = true } }
-                ctl("rectangle.portrait", L("竖屏")) { Orientation.set(landscape: false) }
+                ctl("number", L("数字")) { openPanel(.numpad) }
+                ctl("ellipsis.circle", L("更多")) { openPanel(.more) }
+                ctl("rectangle.portrait", L("竖屏")) { exitFull() }
             }
             .padding(.horizontal, 20).padding(.vertical, 6)
             .glassBG(.capsule)
@@ -450,12 +512,16 @@ struct PlayerBody: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 2) {
                     statusLine(font: .caption2)
-                    if store.enhanceOn && !player.enhanceStatus.isEmpty { enhanceBadge }
+                    LiveSleepBadge()
                 }
             }
             .padding(.horizontal, 8)
             .background(LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
             Spacer()
+            if player.catchup != nil {
+                LiveCatchupBar(player: player, clock: player.catchupClock, compact: true, onInteract: { scheduleHide() })
+                    .padding(.horizontal, 10)
+            }
             GlassGroup(spacing: 12) {
             HStack(spacing: 18) {
                 Button { player.togglePause(); scheduleHide() } label: {
@@ -475,7 +541,7 @@ struct PlayerBody: View {
                         .foregroundColor(casting ? Self.castTint : .white)
                         .frame(width: 40, height: 40).glassControl(.circle, opacity: 0.45)
                 }
-                Button { Orientation.set(landscape: true); scheduleHide() } label: {
+                Button { enterFull(); scheduleHide() } label: {
                     Image(systemName: "arrow.up.left.and.arrow.down.right").font(.body.weight(.semibold))
                         .frame(width: 40, height: 40).glassControl(.circle, opacity: 0.45)
                 }
@@ -501,6 +567,13 @@ struct PlayerBody: View {
     /// 横屏右上角：画中画、投屏
     private var topIcons: some View {
         HStack(spacing: 4) {
+            if player.previousChannel != nil {
+                // 回上一台：在当前台和上一个看的台之间来回切
+                Button { backToPrevious(); scheduleHide() } label: {
+                    Image(systemName: "arrow.uturn.backward").font(.title3)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+            }
             if player.pipSupported {
                 Button { pipTapped() } label: {
                     Image(systemName: player.pipActive ? "pip.exit" : "pip.enter").font(.title3)
@@ -547,7 +620,10 @@ struct PlayerBody: View {
                             Text(c.name).font(.headline)
                             if let u = player.currentURL { LatencyBadge(url: u, compact: true) }
                         }
-                        if let n = store.nowNext(c).now {
+                        if let cu = player.catchup {
+                            Text((cu.timeshift ? L("时移中") : L("回看中")) + " · " + (cu.timeshift ? (store.nowNext(c).now?.title ?? "") : cu.title))
+                                .font(.subheadline).foregroundColor(.orange).lineLimit(1)
+                        } else if let n = store.nowNext(c).now {
                             Text(n.title).font(.subheadline).foregroundColor(.secondary).lineLimit(1)
                             HStack(spacing: 6) {
                                 ProgressView(value: progress(n)).tint(.red)
@@ -566,10 +642,9 @@ struct PlayerBody: View {
                     pctl("chevron.down", L("下一台")) { zap(1) }
                     pctl("point.3.connected.trianglepath.dotted", L("线路")) { openPanel(.lines) }
                     pctl(store.isFav(c) ? "star.fill" : "star", L("收藏")) { store.toggleFav(c) }
-                    if store.enhanceOn {
-                        pctl(enhanceIcon, L("增强"), tint: enhanceOnNow ? Color(red: 1, green: 0.85, blue: 0.4) : nil) { openPanel(.enhance) }
-                    }
-                    pctl("arrow.up.left.and.arrow.down.right", L("全屏")) { Orientation.set(landscape: true) }
+                    pctl("number", L("数字")) { openPanel(.numpad) }
+                    pctl("ellipsis.circle", L("更多")) { openPanel(.more) }
+                    pctl("arrow.up.left.and.arrow.down.right", L("全屏")) { enterFull() }
                 }
                 .padding(.vertical, 12)
             }
@@ -588,26 +663,17 @@ struct PlayerBody: View {
     }
 
     private var schedule: some View {
-        let list = player.channel.map { store.upcoming($0) } ?? []
-        return Group {
-            if list.isEmpty {
-                VStack { Spacer(); Text(L("这个频道暂时没有节目单")).foregroundColor(.secondary); Spacer() }
-            } else {
-                List(Array(list.prefix(40).enumerated()), id: \.offset) { item in
-                    let i = item.offset
-                    let p = item.element
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Text(time(p.start)).font(.subheadline.monospacedDigit())
-                            .foregroundColor(i == 0 ? .red : .secondary)
-                        Text(p.title).font(.subheadline.weight(i == 0 ? .semibold : .regular)).lineLimit(2)
-                        Spacer()
-                        if i == 0 { Text(L("直播中")).font(.caption2.weight(.semibold)).foregroundColor(.red) }
-                    }
-                    .listRowBackground(Color.clear)
-                }
-                .listStyle(.plain).modifier(ClearList())
-            }
-        }
+        LiveSchedule(player: player, land: false, onCatchup: { p in replay(p) }, onRemind: { p, on in remindFlash(p, on) })
+    }
+
+    /// 回看一个节目
+    private func replay(_ p: Programme) {
+        if let msg = player.playCatchup(p) { flash(msg) }
+        else { flash(L("回看：") + p.title) }
+    }
+
+    private func remindFlash(_ p: Programme, _ on: Bool) {
+        flash(on ? LF("已预约：%@", p.title) : L("已取消预约"))
     }
 
     // MARK: 竖屏下方四个标签：分组 / 频道 / 节目 / 线路
@@ -674,8 +740,8 @@ struct PlayerBody: View {
                         Image(systemName: on ? "checkmark.circle.fill" : "circle")
                             .foregroundColor(on ? .red : .secondary)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(LF("线路 %@", "\(item.offset + 1)")).font(.subheadline.weight(.semibold))
-                                .foregroundColor(on ? .red : .primary)
+                            Text(c.lineName(at: item.offset) ?? LF("线路 %@", "\(item.offset + 1)")).font(.subheadline.weight(.semibold))
+                                .foregroundColor(on ? .red : .primary).lineLimit(1)
                             Text(StreamProto.label(item.element) + "  " + (URL(string: item.element)?.host ?? ""))
                                 .font(.caption2).foregroundColor(.secondary).lineLimit(1)
                         }
@@ -685,7 +751,7 @@ struct PlayerBody: View {
                     .padding(.vertical, 4)
                     .listRowBackground(Color.clear)
                     .contentShape(Rectangle())
-                    .onTapGesture { if !on { player.play(c, line: item.offset) } }
+                    .onTapGesture { if !on { player.pickLine(item.offset) } }
                 }
                 .listStyle(.plain).modifier(ClearList())
             } else {
@@ -729,12 +795,14 @@ struct PlayerBody: View {
         ScrollViewReader { proxy in
             ScrollView(showsIndicators: false) {
                 LazyVStack(spacing: 0) {
-                    ForEach(shownChannels) { c in
+                    ForEach(Array(shownChannels.enumerated()), id: \.element.id) { idx, c in
                         let on = c.name == player.channel?.name
                         Button {
                             pick(c)      // 面板里已经高亮当前台，不再在画面中间弹台名（会压在列表上）
                         } label: {
                             HStack(spacing: 10) {
+                                Text("\(idx + 1)").font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.55))
+                                    .frame(minWidth: 22, alignment: .trailing)
                                 Logo(url: c.logo, name: c.name).frame(width: 46, height: 28)
                                 Text(c.name).font(.subheadline.weight(.semibold)).lineLimit(1)
                                 Spacer(minLength: 4)
@@ -759,39 +827,21 @@ struct PlayerBody: View {
                 else if let f = shownChannels.first { proxy.scrollTo(f.name, anchor: .top) }
             }
         }
-        .frame(width: 230)
+        .frame(width: 250)
     }
 
     private var landSchedule: some View {
-        let list = player.channel.map { store.upcoming($0) } ?? []
-        return ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: 0) {
-                if list.isEmpty {
-                    Text(L("这个频道暂时没有节目单")).font(.subheadline).foregroundColor(.white.opacity(0.6)).padding(14)
-                }
-                ForEach(Array(list.prefix(30).enumerated()), id: \.offset) { item in
-                    let p = item.element
-                    let live = item.offset == 0
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(p.title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                            .foregroundColor(live ? Color(red: 1, green: 0.35, blue: 0.45) : .white)
-                        Text(time(p.start) + "  " + LF("%@分钟", "\(max(1, Int(p.stop.timeIntervalSince(p.start) / 60)))"))
-                            .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.6))
-                    }
-                    .padding(.horizontal, 12).padding(.vertical, 12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    Divider().background(Color.white.opacity(0.08)).padding(.leading, 12)
-                }
-            }
-        }
-        .frame(width: 210)
+        LiveSchedule(player: player, land: true, onCatchup: { p in replay(p) }, onRemind: { p, on in remindFlash(p, on) })
+            .frame(width: 230)
     }
 
     private var portraitChannels: some View {
         VStack(spacing: 0) {
         ScrollViewReader { proxy in
-            List(shownChannels) { c in
+            List(Array(shownChannels.enumerated()), id: \.element.id) { idx, c in
                 HStack(spacing: 10) {
+                    Text("\(idx + 1)").font(.caption.monospacedDigit()).foregroundColor(.secondary)
+                        .frame(minWidth: 24, alignment: .trailing)
                     Logo(url: c.logo, name: c.name).frame(width: 48, height: 30)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(c.name).foregroundColor(c.name == player.channel?.name ? .red : .primary)
@@ -840,20 +890,7 @@ struct PlayerBody: View {
         .buttonStyle(PressStyle())
     }
 
-    // MARK: 画面增强 / 线路面板（自己画的面板，不用系统菜单：播放时不会闪）
-
-    private var enhanceOnNow: Bool { player.wantSR || player.wantFI }
-    private var enhanceIcon: String { enhanceOnNow ? "wand.and.stars.inverse" : "wand.and.stars" }
-
-    private var enhanceBadge: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "wand.and.stars").font(.caption2)
-            Text(player.enhanceStatus).font(.caption2.weight(.semibold)).lineLimit(1)
-        }
-        .foregroundColor(player.enhanceActive ? Color(red: 1, green: 0.85, blue: 0.4) : .white.opacity(0.75))
-        .padding(.horizontal, 8).padding(.vertical, 3)
-        .background(Capsule().fill(Color.black.opacity(0.45)))
-    }
+    // MARK: 面板（自己画的面板，不用系统菜单：播放时不会闪）
 
     private func openPanel(_ p: Panel) {
         hideTask?.cancel()
@@ -873,35 +910,38 @@ struct PlayerBody: View {
                 .onTapGesture { closePanel() }
             Group {
                 switch p {
-                case .enhance:
-                    EnhancePanel(sr: player.wantSR, fi: player.wantFI, status: player.enhanceStatus,
-                                 onSR: {
-                                     let v = !player.wantSR
-                                     player.setEnhance(superRes: v, frameInterp: player.wantFI)
-                                     flash(L("画质增强：") + (v ? L("开") : L("关")))
-                                 },
-                                 onFI: {
-                                     let v = !player.wantFI
-                                     player.setEnhance(superRes: player.wantSR, frameInterp: v)
-                                     flash(L("帧率增强：") + (v ? L("开") : L("关")))
-                                 },
-                                 onOff: {
-                                     player.setEnhance(superRes: false, frameInterp: false)
-                                     flash(L("画面增强：") + L("关"))
-                                 },
-                                 onClose: { closePanel() })
                 case .cast:
                     CastPanel(player: player, onClose: { closePanel() }, flash: { flash($0) })
                 case .lines:
                     if let c = player.channel {
                         LinesPanel(channel: c, current: player.lineIndex,
                                    onPick: { i in
-                                       player.play(c, line: i)
+                                       player.pickLine(i)
                                        flash(player.lineLabel)
                                        closePanel()
                                    },
                                    onClose: { closePanel() })
                     }
+                case .numpad:
+                    let list = shownChannels
+                    LiveNumberPad(channels: list,
+                                  onPick: { i in
+                                      guard list.indices.contains(i) else { return }
+                                      let c = list[i]
+                                      pick(c)
+                                      flash("\(i + 1)  " + c.name)
+                                      closePanel()
+                                  },
+                                  onClose: { closePanel() })
+                case .more:
+                    LiveMorePanel(player: player,
+                                  onPrevious: { closePanel(); backToPrevious() },
+                                  onTracks: { withAnimation(.easeOut(duration: 0.15)) { panel = .tracks } },
+                                  onMultiView: { openMulti() },
+                                  onLog: { closePanel(); showLog = true },
+                                  onClose: { closePanel() })
+                case .tracks:
+                    LiveTracksPanel(player: player, onClose: { closePanel() })
                 }
             }
             .frame(maxWidth: land ? 420 : 360)
@@ -949,7 +989,44 @@ struct PlayerBody: View {
 
     // MARK: 工具
 
-    private func exitFull() { Orientation.set(landscape: false) }
+    private func exitFull() {
+        if Orientation.isPad { withAnimation(.easeOut(duration: 0.2)) { padFull = false } }
+        else { Orientation.set(landscape: false) }
+    }
+
+    private func enterFull() {
+        if Orientation.isPad { withAnimation(.easeOut(duration: 0.2)) { padFull = true } }
+        else { Orientation.set(landscape: true) }
+    }
+
+    private func restoreBrightness() {
+        if let o = origBrightness, userBrightness != nil { UIScreen.main.brightness = o }
+        origBrightness = nil
+        userBrightness = nil
+    }
+
+    private func backToPrevious() {
+        if let c = player.backToPrevious() { flash(c.name) }
+    }
+
+    /// 多画面：先停掉直播播放器（同一时间只有多画面的格子在解码），关掉多画面后再接着播
+    private var multiInitial: [Channel] {
+        guard let c = multiBack else { return [] }
+        let list = shownChannels
+        var out = [c]
+        if let i = list.firstIndex(where: { $0.name == c.name }), list.count > 1 {
+            out.append(list[(i + 1) % list.count])
+        }
+        return out
+    }
+
+    private func openMulti() {
+        closePanel()
+        multiBack = player.channel
+        LiveLog.i("多画面", "打开多画面，先停掉直播播放")
+        player.stop()
+        showMulti = true
+    }
 
     private func zap(_ d: Int) {
         if let c = player.zap(d) { flash(c.name) }
@@ -977,69 +1054,6 @@ struct PlayerBody: View {
     }
 
     private func time(_ d: Date) -> String { Fmt.hm.string(from: d) }
-}
-
-/// 画面增强面板：只依赖传进来的几个值，播放中的状态刷新不会让它闪
-struct EnhancePanel: View {
-    let sr: Bool
-    let fi: Bool
-    let status: String
-    let onSR: () -> Void
-    let onFI: () -> Void
-    let onOff: () -> Void
-    let onClose: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Label(L("画面增强"), systemImage: "wand.and.stars").font(.headline)
-                Spacer()
-                Button(action: onClose) {
-                    Image(systemName: "xmark").font(.footnote.weight(.bold)).padding(8)
-                        .background(Circle().fill(Color.white.opacity(0.12)))
-                }
-            }
-            .padding(.bottom, 6)
-            row(L("帧率增强（补帧）"), L("25 / 30 帧补到 50 / 60 帧"), on: fi, action: onFI)
-            if !status.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle").font(.caption)
-                    Text(status).font(.caption).lineLimit(2)
-                }
-                .foregroundColor(.white.opacity(0.7))
-                .padding(.top, 8)
-            }
-            if sr || fi {
-                Button(action: onOff) {
-                    Text(L("全部关闭")).font(.subheadline.weight(.semibold)).foregroundColor(.red)
-                        .frame(maxWidth: .infinity).padding(.vertical, 10)
-                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.08)))
-                }
-                .padding(.top, 10)
-            }
-        }
-        .foregroundColor(.white)
-        .padding(18)
-        .glassBG(.roundedRect(cornerRadius: 26))
-    }
-
-    private func row(_ title: String, _ sub: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 12) {
-                Image(systemName: on ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundColor(on ? Color(red: 1, green: 0.85, blue: 0.4) : .white.opacity(0.8))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(.body.weight(.medium))
-                    Text(sub).font(.caption).foregroundColor(.white.opacity(0.6))
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(.vertical, 8)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressStyle())
-    }
 }
 
 /// 线路面板：每条线路的延迟，点一下切换
@@ -1074,7 +1088,7 @@ struct LinesPanel: View {
                                 Image(systemName: item.offset == current ? "checkmark.circle.fill" : "circle")
                                     .foregroundColor(item.offset == current ? .red : .white.opacity(0.6))
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(LF("线路 %@", "\(item.offset + 1)")).font(.subheadline.weight(.semibold))
+                                    Text(channel.lineName(at: item.offset) ?? LF("线路 %@", "\(item.offset + 1)")).font(.subheadline.weight(.semibold)).lineLimit(1)
                                     HStack(spacing: 4) {
                                         let proto = StreamProto.label(item.element)
                                         if !proto.isEmpty {

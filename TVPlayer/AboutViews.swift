@@ -77,13 +77,23 @@ struct AboutView: View {
             }
 
             GlassSection {
-                Text(L("NPTV 是一款 iOS 直播与影视点播播放器：添加你自己的 m3u / txt 订阅和影视源，即可看直播频道（带节目单）和点播影视。五套播放内核自动选择与回退，支持画中画、后台播放、灵动岛、DLNA / AirPlay 投屏和 15 种语言。"))
+                Text(L("NPTV 是一款 iOS 直播与影视点播播放器：添加你自己的 m3u / txt 订阅和影视源，即可看直播频道（带节目单）和点播影视。五套播放内核自动选择与回退，支持直播回看、节目预约、画中画、后台播放、灵动岛、桌面小组件、快捷指令、DLNA / AirPlay 投屏和 15 种语言。"))
                     .font(.subheadline).foregroundColor(.secondary).lineSpacing(4)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.vertical, 4)
             } header: { Text(L("应用说明")) } footer: {
                 Text(L("NPTV 本身不提供任何频道、影视内容或订阅地址，所有内容都来自你自己添加的来源。"))
             }
+
+            GlassSection {
+                ForEach(AboutInfo.whatsNew, id: \.self) { t in
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("•").foregroundColor(.secondary)
+                        Text(L(t)).font(.subheadline).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            } header: { Text(LF("%@ 新功能", AboutInfo.whatsNewVersion)) }
 
             GlassSection {
                 LabeledRow(L("频道数"), "\(store.channels.count)")
@@ -110,6 +120,19 @@ struct AboutView: View {
                 }
             } header: { Text(L("条款")) }
 
+            GlassSection {
+                ForEach(AboutInfo.credits, id: \.name) { c in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(c.name).font(.subheadline.weight(.semibold))
+                        Text(c.license).font(.caption).foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: { Text(L("开源许可")) } footer: {
+                Text(L("NPTV 以 GPL-3.0 开源（Copyright © 2026 Annie-Vv）。NPTV 不提供任何频道内容。"))
+            }
+
         }
         .modifier(ClearList())
         .background(AppBackground())
@@ -123,16 +146,16 @@ struct PrivacyPolicyView: View {
     var body: some View {
         LegalPageView(
             title: L("隐私政策"),
-            updated: LegalText.isChinese ? "最后更新：2026 年 12 月 26 日" : "Last updated: December 26, 2026",
+            updated: LegalText.isChinese ? "最后更新：2026 年 12 月 30 日" : "Last updated: December 30, 2026",
             blocks: LegalText.blocks(zh: [
                 ("一句话说明",
                  "NPTV 不注册账号、不收集、不上传你的任何个人信息。你的订阅、收藏、分组、观看记录和设置只保存在你自己的设备上。"),
                 ("保存在本机的数据",
-                 "订阅地址、频道与节目单缓存、台标和预览图缓存、收藏、我的分组、最近观看、线路记忆、播放进度以及全部设置，都只存放在 App 的本地存储里。删除 App 即删除这些数据；设置里的“存储与缓存”可以随时清理缓存。"),
+                 "订阅地址、频道与节目单缓存、台标和预览图缓存、收藏、我的分组、最近观看、线路记忆、播放进度、离线下载、节目预约以及全部设置，都只存放在 App 的本地存储里（离线下载和备份文件可在“文件” App 的 NPTV 目录里看到）。删除 App 即删除这些数据；设置里的“存储与缓存”可以随时清理缓存。备份文件只在你主动导出时生成，去向由你决定。"),
                 ("网络请求",
                  "NPTV 只会连接以下地址，目的是完成你要求的功能：\n· 你添加的订阅和影视源服务器（下载频道列表、节目单和播放流）；\n· 台标、预览图所在的服务器；\n· 更新检查时访问版本清单服务器（GitHub / jsDelivr 镜像），下载更新包时访问发布服务器。\n这些服务器会像访问任何网站一样看到你的 IP 地址和请求内容，这由对应服务器的运营者负责，不受 NPTV 控制。"),
                 ("权限",
-                 "NPTV 只申请“本地网络”权限，用于播放局域网内的直播源，以及搜索同一 Wi-Fi 下的电视、盒子进行 DLNA 投屏。不申请通讯录、相册、位置、麦克风等其他权限。"),
+                 "NPTV 会用到这些权限，都只在你使用对应功能时才申请：\n· 本地网络：播放局域网内的直播源，搜索同一 Wi-Fi 下的电视、盒子进行 DLNA 投屏；\n· 通知：节目预约提醒（在本机定时，不经过任何服务器）；\n· 面容 ID / 触控 ID：解锁被家长锁隐藏的分组（由系统验证，NPTV 拿不到你的生物信息）。\n不申请通讯录、相册、位置、麦克风等其他权限。"),
                 ("第三方服务",
                  "NPTV 不接入任何广告、统计分析或追踪 SDK，不会把你的数据卖给或分享给任何第三方。"),
                 ("儿童隐私",
@@ -149,7 +172,7 @@ struct PrivacyPolicyView: View {
                 ("Network requests",
                  "NPTV connects only to the following, to do what you asked it to do:\n· The playlist and video-source servers you add (channel lists, programme guides and streams);\n· Servers hosting channel logos and preview images;\n· the version-manifest servers (GitHub / jsDelivr mirrors) when checking for updates, and the release server when downloading an update.\nAs with any website, those servers see your IP address and request; they are operated by their owners and are not controlled by NPTV."),
                 ("Permissions",
-                 "NPTV requests only the Local Network permission, to play streams on your LAN and to find TVs and boxes on the same Wi-Fi for DLNA casting. It does not request contacts, photos, location, microphone or any other permission."),
+                 "NPTV asks for these permissions only when you use the related feature:\n· Local Network: to play streams on your LAN and find TVs and boxes on the same Wi-Fi for DLNA casting;\n· Notifications: programme reminders (scheduled on the device, no server involved);\n· Face ID / Touch ID: to unlock groups hidden by the parental lock (verified by the system; NPTV never receives biometric data).\nIt does not request contacts, photos, location, microphone or any other permission."),
                 ("Third-party services",
                  "NPTV includes no advertising, analytics or tracking SDKs, and never sells or shares your data with anyone."),
                 ("Children's privacy",
@@ -167,7 +190,7 @@ struct TermsView: View {
     var body: some View {
         LegalPageView(
             title: L("用户协议"),
-            updated: LegalText.isChinese ? "最后更新：2026 年 12 月 26 日" : "Last updated: December 26, 2026",
+            updated: LegalText.isChinese ? "最后更新：2026 年 12 月 30 日" : "Last updated: December 30, 2026",
             blocks: LegalText.blocks(zh: [
                 ("这是什么",
                  "NPTV 是一个免费、开源的播放工具。它不提供、不存储、不分发任何频道、影视或其他内容；你能播放的内容，全部来自你自己添加的订阅和影视源。"),
@@ -191,7 +214,7 @@ struct TermsView: View {
                 ("Prohibited use",
                  "You may not use NPTV for any unlawful activity, including infringing intellectual property or distributing illegal content. The author may adjust or remove features in future versions."),
                 ("Disclaimer",
-                 "NPTV is provided “as is”, without warranties of any kind, including availability, stability or accuracy of content. The author is not liable for any loss from using or being unable to use the app (including data charges, data loss, heat or battery drain). Playing HD content or enabling picture enhancement increases power use and heat."),
+                 "NPTV is provided “as is”, without warranties of any kind, including availability, stability or accuracy of content. The author is not liable for any loss from using or being unable to use the app (including data charges, data loss, heat or battery drain). Playing HD content increases power use and heat."),
                 ("Updates",
                  "In-app update checks only notify you and download new version packages from the official release channel. Installing them (signing, etc.) is done by you, at your own responsibility."),
                 ("Changes to these terms",
@@ -200,4 +223,32 @@ struct TermsView: View {
                  "Questions or suggestions? Reach us in the Telegram group (t.me/MeiChuan2)."),
             ]))
     }
+}
+
+/// 关于页：本版新功能 + 开源许可
+enum AboutInfo {
+    static let whatsNewVersion = "2.5.0"
+    static let whatsNew: [String] = [
+        "直播回看 / 时移：支持 catchup 的频道，节目单里过去的节目可直接回看",
+        "订阅格式补全：TXT #genre# 分组、$线路名、UA / Referer 请求头、多个节目单地址",
+        "节目单支持 gzip，节目预约到点提醒，点通知直接打开频道",
+        "影视：跳过片头片尾、长按倍速、字幕与音轨切换、DLNA 投屏、离线下载",
+        "睡眠定时：15 / 30 / 60 / 90 分钟或本集结束后停止",
+        "分组隐藏与家长锁（面容 ID 解锁）",
+        "备份与恢复，可从“文件”导入 m3u / txt / json",
+        "桌面小组件（收藏频道一键开播）、快捷指令与 Siri（iOS 16+）",
+        "直播运行日志查看与分享；iPad 分栏布局",
+        "修复多项问题：切换订阅、亮度还原、来电打断、预览图内存、强制更新缓存等",
+    ]
+    struct Credit: Hashable {
+        let name: String
+        let license: String
+    }
+    static let credits: [Credit] = [
+        Credit(name: "MobileVLCKit", license: "VideoLAN · LGPL-2.1"),
+        Credit(name: "MPVKit (libmpv + FFmpeg)", license: "mpvkit · LGPL-3.0"),
+        Credit(name: "KSPlayer", license: "kingslay · GPL-3.0"),
+        Credit(name: "AetherEngine", license: "superuser404notfound · LGPL-3.0"),
+        Credit(name: "LiquidGlass", license: "metneo · MIT"),
+    ]
 }

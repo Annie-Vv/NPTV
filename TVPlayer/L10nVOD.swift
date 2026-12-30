@@ -171,5 +171,42 @@ enum L10nVOD {
         if t["已跳过广告 %@ 秒"] == nil { t["已跳过广告 %@ 秒"] = ["已跳過廣告 %@ 秒", "Skipped a %@ s ad", "広告を %@ 秒スキップしました", "광고 %@초를 건너뛰었습니다", "Publicité de %@ s ignorée", "%@ s Werbung übersprungen", "Anuncio de %@ s omitido", "Anúncio de %@ s pulado", "Реклама (%@ с) пропущена", "Pubblicità di %@ s saltata", "تم تخطي إعلان مدته %@ ث", "ข้ามโฆษณา %@ วินาทีแล้ว", "Đã bỏ qua quảng cáo %@ giây", "Iklan %@ detik dilewati"] }
         if t["直播和影视共用这个设置。"] == nil { t["直播和影视共用这个设置。"] = ["直播和影視共用這個設定。", "Live TV and VOD share this setting.", "ライブとビデオで共通の設定です。", "라이브와 VOD에 공통으로 적용됩니다.", "Ce réglage s’applique au direct et à la VOD.", "Gilt für Live-TV und Videos gleichermaßen.", "Este ajuste se aplica a TV en directo y a vídeos.", "Esta opção vale para TV ao vivo e vídeos.", "Настройка общая для ТВ и видео.", "Vale sia per la TV in diretta sia per i video.", "يُطبَّق هذا الإعداد على البث المباشر والفيديو.", "ใช้การตั้งค่านี้ร่วมกันทั้งทีวีสดและวิดีโอ", "Cài đặt này dùng chung cho truyền hình trực tiếp và video.", "Pengaturan ini berlaku untuk TV langsung dan video."] }
         if t["无法写入文件"] == nil { t["无法写入文件"] = ["無法寫入檔案", "Couldn't write file"] }
+        // 2.5.0 影视源
+        if t["配置订阅"] == nil { t["配置订阅"] = ["配置訂閱", "Config Subscriptions"] }
+        if t["立即同步"] == nil { t["立即同步"] = ["立即同步", "Sync Now"] }
+        if t["自动同步"] == nil { t["自动同步"] = ["自動同步", "Auto Sync"] }
+        if t["追剧更新提醒"] == nil { t["追剧更新提醒"] = ["追劇更新提醒", "New Episode Alerts"] }
+        if t["追剧更新"] == nil { t["追剧更新"] = ["追劇更新", "New Episode"] }
+        if t["《%@》更新到第%@集"] == nil { t["《%@》更新到第%@集"] = ["《%@》更新到第%@集", "“%@” now has episode %@"] }
+        if t["下载"] == nil { t["下载"] = ["下載", "Downloads"] }
+        if t["下载全部 %@ 集"] == nil { t["下载全部 %@ 集"] = ["下載全部 %@ 集", "Download all %@ episodes"] }
+        if t["下载当前集"] == nil { t["下载当前集"] = ["下載目前這集", "Download current episode"] }
+        if t["下载这一集"] == nil { t["下载这一集"] = ["下載這一集", "Download this episode"] }
+        if t["删除下载"] == nil { t["删除下载"] = ["刪除下載", "Delete download"] }
+        if t["已用空间"] == nil { t["已用空间"] = ["已用空間", "Storage used"] }
+        if t["离线"] == nil { t["离线"] = ["離線", "Offline"] }
+        if t["等待下载"] == nil { t["等待下载"] = ["等待下載", "Waiting"] }
+        if t["正在解析地址…"] == nil { t["正在解析地址…"] = ["正在解析位址…", "Resolving address…"] }
+        if t["已下载"] == nil { t["已下载"] = ["已下載", "Downloaded"] }
+        if t["下载失败"] == nil { t["下载失败"] = ["下載失敗", "Download failed"] }
+        if t["已暂停 · %@%%"] == nil { t["已暂停 · %@%%"] = ["已暫停 · %@%%", "Paused · %@%%"] }
+        if t["下载（%@ 个进行中）"] == nil { t["下载（%@ 个进行中）"] = ["下載（%@ 個進行中）", "Downloads (%@ active)"] }
+        if t["还没有下载。在影片详情里点「下载」。"] == nil { t["还没有下载。在影片详情里点「下载」。"] = ["還沒有下載。在影片詳情裡點「下載」。", "No downloads yet. Tap “Downloads” on a title's page."] }
+        if t["这一集的地址无法下载"] == nil { t["这一集的地址无法下载"] = ["這一集的位址無法下載", "This episode's address can't be downloaded"] }
+        if t["播放列表里没有分片"] == nil { t["播放列表里没有分片"] = ["播放清單裡沒有分片", "The playlist has no segments"] }
+        if t["不支持这种加密方式（只支持 AES-128）"] == nil { t["不支持这种加密方式（只支持 AES-128）"] = ["不支援這種加密方式（只支援 AES-128）", "Unsupported encryption (AES-128 only)"] }
+        if t["解密密钥无效"] == nil { t["解密密钥无效"] = ["解密金鑰無效", "Invalid decryption key"] }
+        if t["分片解密失败"] == nil { t["分片解密失败"] = ["分片解密失敗", "Segment decryption failed"] }
+        if t["豆瓣热门"] == nil { t["豆瓣热门"] = ["豆瓣熱門", "Douban Trending"] }
+        if t["热门电影"] == nil { t["热门电影"] = ["熱門電影", "Hot Movies"] }
+        if t["热门剧集"] == nil { t["热门剧集"] = ["熱門劇集", "Hot Series"] }
+        if t["热门榜加载失败，点此重试"] == nil { t["热门榜加载失败，点此重试"] = ["熱門榜載入失敗，點此重試", "Couldn't load trending, tap to retry"] }
+        if t["当前页筛选"] == nil { t["当前页筛选"] = ["目前頁篩選", "Filter this page"] }
+        if t["类型"] == nil { t["类型"] = ["類型", "Genre"] }
+        if t["年份"] == nil { t["年份"] = ["年份", "Year"] }
+        if t["地区"] == nil { t["地区"] = ["地區", "Region"] }
+        if t["参与换源搜索同名"] == nil { t["参与换源搜索同名"] = ["參與換源搜尋同名", "Include in other-source search"] }
+        if t["参与快速搜索"] == nil { t["参与快速搜索"] = ["參與快速搜尋", "Include in quick search"] }
+        if t["高级（TVBox 站点参数）"] == nil { t["高级（TVBox 站点参数）"] = ["進階（TVBox 站點參數）", "Advanced (TVBox site options)"] }
     }
 }

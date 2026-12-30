@@ -70,6 +70,12 @@ struct SettingsView: View {
                         SettingRow(L("仅在 Wi-Fi 下更新预览图"), "wifi", .blue)
                     }
                     .disabled(!store.previews)
+                    NavigationLink { ParentalSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("分组隐藏与家长锁"), "lock.shield.fill", .purple)
+                    }
+                    NavigationLink { ReminderListView().environmentObject(store) } label: {
+                        SettingRow(L("节目预约"), "bell.badge.fill", .red)
+                    }
                 } header: { Text(L("内容与列表")) } footer: {
                     Text(L("在首页长按频道选“加入分组”，或在这里新建。预览图：屏幕上看得到的台每 5 分钟截一次图，其他台 30 分钟一次，每张约 2–4 MB 流量。"))
                 }
@@ -77,6 +83,9 @@ struct SettingsView: View {
                 GlassSection {
                     NavigationLink { StorageSettingsView() } label: {
                         SettingRow(L("存储与缓存"), "internaldrive.fill", .gray)
+                    }
+                    NavigationLink { BackupRestoreView().environmentObject(store) } label: {
+                        SettingRow(L("备份与恢复"), "tray.and.arrow.down.fill", .green)
                     }
                     Button { confirmClearRecents = true } label: {
                         SettingRow(L("清除最近观看"), "clock.arrow.circlepath", .orange,
@@ -89,6 +98,17 @@ struct SettingsView: View {
                     .disabled(store.preferredLine.isEmpty)
                 } header: { Text(L("存储与数据")) } footer: {
                     Text(L("订阅、收藏和设置不会被清理。线路记忆是每个频道上次能播的那条线路，重置后下次从第一条开始试。"))
+                }
+
+                GlassSection {
+                    NavigationLink { AppIntegrationView() } label: {
+                        SettingRow(L("小组件与快捷指令"), "square.grid.2x2.fill", .indigo)
+                    }
+                    NavigationLink { LiveLogView().environmentObject(store) } label: {
+                        SettingRow(L("直播运行日志"), "doc.text.magnifyingglass", .gray)
+                    }
+                } header: { Text(L("扩展与诊断")) } footer: {
+                    Text(L("直播运行日志记录换线、内核回退和起播耗时，反馈问题时可以直接分享。"))
                 }
 
                 GlassSection {
@@ -556,100 +576,6 @@ struct GestureSettingsView: View {
     }
 }
 
-
-/// 画面增强设置：总开关、功能保持、可用功能
-struct EnhanceSettingsView: View {
-    @EnvironmentObject var store: Store
-
-    var body: some View {
-        Form {
-            GlassSection {
-                Toggle(isOn: $store.enhanceOn) {
-                    Label(L("启用画面增强"), systemImage: "wand.and.stars")
-                }
-            } footer: {
-                Text(L("关闭后，播放页不再显示画面增强菜单，正在使用的画面增强也会立即停止。"))
-            }
-            GlassSection {
-                Toggle(isOn: $store.enhanceKeep) {
-                    Label(L("功能保持"), systemImage: "pin")
-                }
-                .disabled(!store.enhanceOn)
-            } footer: {
-                Text(L("打开后，换台后继续使用当前频道选择的画面增强状态。关闭后，退出播放或换台都需要重新开启。"))
-            }
-            GlassSection {
-                row(L("帧率增强"), L("为 25 / 29.97 / 30 FPS 视频提供低延迟补帧，画面更流畅（Apple 机器学习实时补帧）。"),
-                    icon: "film.stack", ok: fiOK, note: fiNote)
-            } header: { Text(L("可用功能")) } footer: {
-                VStack(alignment: .leading, spacing: 6) {
-                    if let v = store.nowVideo {
-                        Text(LF("最近播放：%@", "\(v.channel) · \(v.width)×\(v.height)" + (v.fps > 0 ? " · \(Enhance.fpsText(v.fps)) FPS" : "")))
-                    }
-                    Text(L("画面增强实际是否生效，取决于当前频道的分辨率、帧率和设备能力。开启后手机会更耗电、更热；温度过高或处理不过来时会自动关闭。切到后台时会暂停画面增强，回来后自动恢复。"))
-                }
-            }
-        }
-        .modifier(ClearList())
-        .background(AppBackground())
-        .navigationTitle(L("画面增强"))
-        .navigationBarTitleDisplayMode(.inline)
-    }
-
-    private var srOK: Bool {
-        guard Enhance.superResDevice else { return false }
-        if let v = store.nowVideo { return Enhance.superResScale(width: v.width, height: v.height) != nil }
-        return true
-    }
-    private var srNote: String {
-        if !Enhance.superResDevice { return L("需要 iOS 26 和支持的设备") }
-        if let v = store.nowVideo {
-            if v.height >= 1080 { return LF("最近播放的频道已是 %@", "\(v.height)p") }
-            if let s = Enhance.superResScale(width: v.width, height: v.height) {
-                return LF("最近播放的频道：%@", "\(v.height)p → \(Int((Float(v.height) * s).rounded()))p")
-            }
-            return L("最近播放的频道分辨率不支持")
-        }
-        return ""
-    }
-    private var fiOK: Bool {
-        guard Enhance.frameInterpDevice else { return false }
-        if let v = store.nowVideo, v.fps > 0 { return Enhance.frameInterpOK(width: v.width, height: v.height, fps: v.fps) }
-        return true
-    }
-    private var fiNote: String {
-        if !Enhance.frameInterpDevice { return L("需要 iOS 26 和支持的设备") }
-        if let v = store.nowVideo, v.fps > 0 {
-            if v.fps >= 31 { return LF("最近播放的频道已是 %@", "\(Enhance.fpsText(v.fps)) FPS") }
-            if Enhance.frameInterpOK(width: v.width, height: v.height, fps: v.fps) {
-                return LF("最近播放的频道：%@", "\(Enhance.fpsText(v.fps)) → \(Int((v.fps * 2).rounded())) FPS")
-            }
-            return LF("最近播放的频道（%@）不支持", "\(v.height)p")
-        }
-        return ""
-    }
-
-    private func row(_ title: String, _ desc: String, icon: String, ok: Bool, note: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: icon).font(.title3).foregroundColor(.red).frame(width: 28)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    Text(title).font(.body.weight(.semibold))
-                    Spacer()
-                    Text(ok ? L("可用") : L("不可用"))
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(ok ? .green : .secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 3)
-                        .background(Capsule().fill((ok ? Color.green : Color.gray).opacity(0.15)))
-                }
-                Text(desc).font(.footnote).foregroundColor(.secondary)
-                if !note.isEmpty { Text(note).font(.caption).foregroundColor(.secondary) }
-            }
-        }
-        .padding(.vertical, 4)
-        .opacity(store.enhanceOn ? 1 : 0.5)
-    }
-}
 
 // MARK: - 画面比例与分辨率
 

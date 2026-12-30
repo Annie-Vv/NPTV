@@ -175,6 +175,9 @@ enum VODAdRules {
         return "S\(s.count)"
     }
 
+    /// 测试用：指定广告域名（nil = 读 UserDefaults "vodAdHosts"）
+    static var configAdHosts: [String]?
+
     private static func host(_ u: URL) -> String { (u.host ?? "").lowercased() }
     private static func dir(_ u: URL) -> String { host(u) + u.deletingLastPathComponent().path }
 
@@ -207,6 +210,23 @@ enum VODAdRules {
         }
 
         var marked = [String?](repeating: nil, count: segs.count)
+
+        // 0. 2.5.0：导入配置里的 "ads" 广告域名（TVBox 是拦截这些域名的请求；这里把来自这些域名的片段当插播广告跳过）
+        let adHosts = configAdHosts ?? VODAdHosts.configured
+        if !adHosts.isEmpty {
+            var hit = Set<Int>()
+            for i in segs.indices where VODAdHosts.match(host(segs[i].url), adHosts) { hit.insert(i) }
+            // 整片都来自这些域名（配置写了正片的 CDN）：不当广告
+            if !hit.isEmpty, hit.reduce(0.0, { $0 + segs[$1].dur }) < total * 0.5 {
+                for run in runs(hit) {
+                    let d = span(run)
+                    if d > 120 { lines.append("广告域名匹配到 \(Int(d.rounded())) 秒（\(VODHLS.clock(starts[run.lowerBound]))），太长，不当广告"); continue }
+                    for i in run where marked[i] == nil { marked[i] = "配置广告域名" }
+                }
+            } else if !hit.isEmpty {
+                lines.append("配置的广告域名覆盖了大半个片子，不当广告")
+            }
+        }
 
         // 1. 规则
         let rs = rules(for: hosts)

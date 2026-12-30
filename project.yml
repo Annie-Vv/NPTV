@@ -9,8 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.3.2"
-    CURRENT_PROJECT_VERSION: "76"
+    MARKETING_VERSION: "2.5.0"
+    CURRENT_PROJECT_VERSION: "84"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
@@ -39,6 +39,11 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: TVPlayer/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # 2.5.0：App Group（桌面小组件读收藏）。CI 是未签名构建，这个文件只在用证书签名时生效；
+        # 自签工具是否保留 App Group 取决于工具本身，没有时小组件显示固定入口
+        CODE_SIGN_ENTITLEMENTS: Entitlements/NPTV.entitlements
+        # App Intents（iOS 16+）、ActivityKit（16.1+）弱链接：iOS 15 上没有这些系统框架，强链接会启动即闪退
+        OTHER_LDFLAGS: "$(inherited) -weak_framework AppIntents -weak_framework ActivityKit"
   # MPV 内核单独做成动态框架：MPVKit 的 FFmpeg/libplacebo/libass 等静态库只链接进这里，
   # 链接时看不到 MobileVLCKit（它导出旧版本的同名符号），避免链接器把两套库混着绑定导致崩溃
   NPTVMPV:
@@ -76,4 +81,5 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: NPTVWidget/Info.plist
         SKIP_INSTALL: "YES"
+        CODE_SIGN_ENTITLEMENTS: Entitlements/NPTVWidget.entitlements
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"

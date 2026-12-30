@@ -36,6 +36,20 @@ final class VODPlayback: ObservableObject, Identifiable {
     @Published var allDead = false
     /// 「换源搜索同名」：关闭播放页后由详情页打开搜索（参数是片名）
     var onSearch: ((String) -> Void)?
+    /// 2.5.0 正在播离线下载的文件（播放页标“离线”）
+    @Published var offline = false
+    /// 2.5.0 离线文件是 HLS（index.m3u8）而用户选的是系统 / AetherEngine 内核：播不了，问用户要不要用 VLC 播（不偷偷换）
+    @Published var offlineVLCOffer: URL?
+    /// 2.5.0 跳过片头片尾（这部剧的设置）
+    @Published var skip = VODSkipSetting()
+    /// 2.5.0 已经起播过（画中画里关掉播放页后再还原：重新挂上，不重新起播）
+    private(set) var hasStarted = false
+    /// 2.5.0 画中画中关掉了播放页、还在小窗里播的会话（整个 App 只有一个）
+    static var detached: VODPlayback?
+    /// 2.5.0 下一集提前解析好的结果（换集时立刻用；没好就照常解析，不等它）
+    private var nextReady: (episode: Int, line: Int, media: VODPlayable, plan: VODHLSPlan?, at: Date)?
+    private var prefetchFor = -1
+    private var prefetchTask: Task<Void, Never>?
 
     init(item: VODItem, lines: [VODLine], line: Int, episode: Int, vod: VODStore, player: VODPlayer) {
         self.item = item
@@ -59,12 +73,12 @@ final class VODPlayback: ObservableObject, Identifiable {
     /// 起播：先绑定回调，再解析地址（直接地址 → 解析接口），然后从上次位置继续
     func start() {
         guard let p = player, let v = vod else { return }
-        p.onProgress = { [weak self] pos, dur in self?.save(pos, dur) }
-        p.onEnded = { [weak self] in self?.ended() }
-        p.onNext = { [weak self] in self?.next() }
-        p.onPrevious = { [weak self] in self?.previous() }
-        p.onAllEnginesFailed = { [weak self] why in self?.enginesFailed(why) ?? false }
-        p.onAdSkipped = { [weak self] secs in self?.showNotice(LF("已跳过广告 %@ 秒", String(secs))) }
+        // 2.5.0 另一个影视还在小窗里播（播放页已关）：先存它的进度、关掉小窗，再播这个
+        if let d = Self.detached, d !== self { d.finishDetached(endPiP: true) }
+        hasStarted = true
+        closed = false
+        skip = VODSkip.load(source: item.sourceID.uuidString, vodID: item.vodID, title: item.name)
+        bind(p)
         let pic = item.pic
         Task { [weak p] in
             let img = await PosterCache.shared.image(pic)
@@ -72,6 +86,20 @@ final class VODPlayback: ObservableObject, Identifiable {
         }
         _ = v
         play(episode: episode, line: line, resume: true)
+    }
+
+    /// 把播放器回调接到这个会话（起播、从小窗还原时）
+    private func bind(_ p: VODPlayer) {
+        p.onProgress = { [weak self] pos, dur in self?.save(pos, dur) }
+        p.onEnded = { [weak self] in self?.ended() }
+        p.onNext = { [weak self] in self?.next() }
+        p.onPrevious = { [weak self] in self?.previous() }
+        p.onAllEnginesFailed = { [weak self] why in self?.enginesFailed(why) ?? false }
+        p.onAdSkipped = { [weak self] secs in self?.showNotice(LF("已跳过广告 %@ 秒", String(secs))) }
+        p.onOutro = { [weak self] in self?.outroReached() }
+        p.onPiPRestore = { [weak self] in self?.pipRestore() }
+        p.onPiPClosed = { [weak self] in self?.pipClosed() }
+        p.outroSeconds = VODSkip.enabled ? skip.outro : 0
     }
 
     /// 选集 / 换线路（用户操作）：清空失败记录后起播
@@ -91,7 +119,10 @@ final class VODPlayback: ObservableObject, Identifiable {
         let ep = episodes[e]
         let title = item.name
         let sub = subtitle
-        let start = at ?? (resume ? v.resumePosition(item: item, episode: e, lineName: lineName) : 0)
+        let start0 = at ?? (resume ? v.resumePosition(item: item, episode: e, lineName: lineName) : 0)
+        // 2.5.0 跳过片头：从头 / 片头里开始播时直接从片头结束点起播（续播、换线路沿用位置时不跳）
+        let introTo = at == nil ? VODSkip.introTarget(skip, start: start0, enabled: VODSkip.enabled) : nil
+        let start = introTo ?? start0
         startPos = start
         let parses = v.parses.filter { $0.enabled }
         let src = v.source(item.sourceID)
@@ -105,7 +136,22 @@ final class VODPlayback: ObservableObject, Identifiable {
         resolving = true
         p.tapAt = Date()
         p.preparing(title: title, subtitle: sub)
+        p.outroSeconds = VODSkip.enabled ? skip.outro : 0
         allDead = false
+        offline = false
+        offlineVLCOffer = nil
+        if let t = introTo {
+            VODLog.i("片头", "跳过片头：从 \(VODPlayer.timeText(t)) 起播")
+            showNotice(L("已跳过片头"))
+        }
+        // 2.5.0 离线下载过这一集：直接播本机文件（不解析、不预检、不中转）
+        if let f = VODDownloads.shared.localFile(forEpisodeURL: ep.url) {
+            resolving = false
+            nextReady = nil
+            v.saveProgress(item: item, line: line, lineName: lineName, episode: e, episodeName: ep.name, position: start, duration: 0)
+            playOffline(f, title: title, sub: sub, start: start)
+            return
+        }
         // 这一集在所有线路上都已知失效（30 分钟内查到过源站 404）：立刻提示，不再请求、不再重试
         if allLinesDead(name: ep.name, index: e) {
             resolving = false
@@ -115,6 +161,20 @@ final class VODPlayback: ObservableObject, Identifiable {
         }
         // 先记一条历史（还没开始播也能在“继续观看”里找到）
         v.saveProgress(item: item, line: line, lineName: lineName, episode: e, episodeName: ep.name, position: start, duration: 0)
+        // 2.5.0 下一集已经提前解析好了（10 分钟内）：立刻起播，不再解析
+        if let r = nextReady, r.episode == e, r.line == curLine, Date().timeIntervalSince(r.at) < 600 {
+            nextReady = nil
+            resolving = false
+            VODLog.i("预解析", "\(ep.name) 用提前解析好的地址起播（\(Int(Date().timeIntervalSince(r.at))) 秒前解析）")
+            if let plan = r.plan {
+                playHLS(.ok(plan), r.media, episode: e, line: curLine, start: start, title: title, sub: sub, ep: ep, flag: flag)
+            } else {
+                p.play(r.media.url, title: title, subtitle: sub, start: start, headers: r.media.headers, verified: r.media.verified)
+                if StreamProto.isHTTP(r.media.url), !r.media.verified { checkWhilePlaying(r.media, episode: e, line: curLine) }
+            }
+            return
+        }
+        if let r = nextReady, r.episode != e || r.line != curLine || Date().timeIntervalSince(r.at) >= 600 { nextReady = nil }
         task = Task { [weak self] in
             let r = await VODService.resolveCached(ep.url, parses: parses, source: src, flag: flag)
             guard let self = self, !Task.isCancelled, self.episode == e, self.line == curLine else { return }
@@ -160,6 +220,35 @@ final class VODPlayback: ObservableObject, Identifiable {
                 if !self.switchLine(why) { p.showError(self.allFailedText(why), title: title, subtitle: sub) }
             }
         }
+    }
+
+    /// 2.5.0 播离线文件。系统内核 / AetherEngine 播不了本机的 HLS（AVPlayer 不支持 file:// 的 m3u8），
+    /// AetherEngine 也不播本机文件：如实告诉用户，给一个“用 VLC 播放”按钮（不偷偷换内核）
+    private func playOffline(_ f: URL, title: String, sub: String, start: Double) {
+        guard let p = player else { return }
+        offline = true
+        let s = f.absoluteString
+        let k = p.store?.kernel ?? .auto
+        let hls = VODPlayer.isLocalHLS(s)
+        if (k == .system && hls) || k == .aether {
+            offlineVLCOffer = f
+            let why = k == .aether ? L("AetherEngine 不能播放本机离线文件") : L("系统内核不能播放离线下载的 HLS（m3u8）文件")
+            VODLog.w("离线", "\(title) \(sub)：\(why)，等用户选择用 VLC 播放")
+            showNotice(why)
+            p.showError(why + L("，可以用 VLC 播放这个离线文件"), title: title, subtitle: sub)
+            return
+        }
+        VODLog.i("离线", "\(title) \(sub)：播放离线文件 \(f.lastPathComponent)")
+        p.play(s, title: title, subtitle: sub, start: start, headers: [:], verified: true)
+    }
+
+    /// “用 VLC 播放此文件”（用户点了才换，只这一集用 VLC，不改设置里的内核）
+    func playOfflineWithVLC() {
+        guard let p = player, let f = offlineVLCOffer else { return }
+        offlineVLCOffer = nil
+        VODLog.i("离线", "用户选择用 VLC 播放离线文件 \(f.lastPathComponent)")
+        let pos = p.position > 1 ? p.position : startPos
+        p.play(f.absoluteString, title: item.name, subtitle: subtitle, start: pos, headers: [:], verified: true, only: .vlc)
     }
 
     /// 用预解析结果起播（地址仍是远程地址）
@@ -394,28 +483,137 @@ final class VODPlayback: ObservableObject, Identifiable {
     func save(_ pos: Double, _ dur: Double) {
         guard let v = vod, let ep = current, pos >= 0 else { return }
         v.saveProgress(item: item, line: line, lineName: lineName, episode: episode, episodeName: ep.name, position: pos, duration: dur)
-        // 看到 80%：预热下一集（点下一集 / 自动下一集时秒开）
-        if dur > 60, pos / dur > 0.8, hasNext, warmedNextFor != episode {
-            warmedNextFor = episode
-            VODLog.i("预解析", "已看到 80%，预先解析下一集")
-            warm(episode: episode + 1, line: line)
+        // 2.5.0 下一集提前解析：剩 3 分钟以内（设了片尾就再提前片尾那么多）或看到 85%，后台解析好下一集备用
+        if dur > 60, hasNext, prefetchFor != episode {
+            let outro = VODSkip.enabled ? skip.outro : 0
+            if dur - pos <= 180 + outro || pos / dur >= 0.85 { prefetchNext(remaining: dur - pos) }
+        }
+    }
+
+    /// 后台解析下一集（地址 + 播放列表），结果留给换集时用；换集从不等它
+    private func prefetchNext(remaining: Double) {
+        guard let v = vod, lines.indices.contains(line) else { return }
+        prefetchFor = episode
+        warmedNextFor = episode
+        let e = episode + 1, l = line
+        guard lines[l].episodes.indices.contains(e) else { return }
+        let ep = lines[l].episodes[e]
+        if VODDownloads.shared.localFile(forEpisodeURL: ep.url) != nil {
+            VODLog.i("预解析", "下一集 \(ep.name) 已离线下载，不用提前解析")
+            return
+        }
+        let parses = v.parses.filter { $0.enabled }
+        let src = v.source(item.sourceID)
+        let flag = lines[l].name
+        let t0 = Date()
+        VODLog.i("预解析", "还剩 \(VODPlayer.timeText(max(remaining, 0)))，提前解析下一集 \(ep.name)")
+        prefetchTask?.cancel()
+        prefetchTask = Task { [weak self] in
+            let w = await VODPreload.warm(ep.url, parses: parses, source: src, flag: flag)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            guard let self = self, !Task.isCancelled, !self.closed else { return }
+            if let w = w {
+                self.nextReady = (episode: e, line: l, media: w.media, plan: w.plan, at: Date())
+                VODLog.i("预解析", "下一集 \(ep.name) 已解析好（\(ms) ms" + (w.plan != nil ? "，含播放列表" : "") + "）")
+            } else {
+                VODLog.w("预解析", "下一集 \(ep.name) 提前解析失败（\(ms) ms），换集时照常解析")
+            }
         }
     }
 
     private func ended() {
+        // 2.5.0 睡眠定时“本集结束后停止”：不进下一集
+        if SleepTimer.shared.stopAtEpisodeEnd {
+            VODLog.i("睡眠定时", "本集播完，停止播放")
+            SleepTimer.shared.episodeEnded()
+            return
+        }
         guard let v = vod else { return }
         if v.autoNext && hasNext { play(episode: episode + 1, resume: false) }
+    }
+
+    /// 2.5.0 播到片尾（跳过片尾）：开了“本集结束后停止”就停；否则自动下一集
+    private func outroReached() {
+        if SleepTimer.shared.stopAtEpisodeEnd {
+            VODLog.i("睡眠定时", "到片尾，本集结束，停止播放")
+            SleepTimer.shared.episodeEnded()
+            return
+        }
+        guard let v = vod, v.autoNext, hasNext else { return }
+        showNotice(L("已跳过片尾"))
+        play(episode: episode + 1, resume: false)
+    }
+
+    // MARK: 2.5.0 跳过片头片尾设置
+
+    func updateSkip(_ s: VODSkipSetting) {
+        skip = s
+        VODSkip.save(s, source: item.sourceID.uuidString, vodID: item.vodID, title: item.name)
+        player?.outroSeconds = VODSkip.enabled ? s.outro : 0
+        VODLog.i("片头片尾", "\(item.name)：片头 \(VODSkip.text(s.intro)) · 片尾 \(VODSkip.text(s.outro))")
+    }
+
+    func setSkipEnabled(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: VODSkip.enabledKey)
+        player?.outroSeconds = on ? skip.outro : 0
+    }
+
+    // MARK: 2.5.0 画中画中关闭 / 还原播放页（和直播一样）
+
+    var vodStore: VODStore? { vod }
+    var vodPlayer: VODPlayer? { player }
+
+    /// 画中画中关掉了播放页：会话留着（小窗继续播、进度照存、自动下一集照常）
+    func detach() {
+        guard let p = player else { return }
+        Self.detached = self
+        p.screenVisible = false
+        // 开直播 / 强制更新等从外面停掉点播：先存进度、放掉会话（不再回头调 stop，避免递归）
+        p.onStop = { [weak self] in self?.close(stopPlayer: false) }
+        VODLog.i("画中画", "关闭播放页，小窗继续播放")
+    }
+
+    /// 播放页重新显示（从小窗还原）
+    func reattach() {
+        if Self.detached === self { Self.detached = nil }
+        closed = false
+        guard let p = player else { return }
+        p.onStop = nil
+        p.screenVisible = true
+        bind(p)
+        VODLog.i("画中画", "从小窗还原，播放页重新打开")
+    }
+
+    private func pipRestore() {
+        guard Self.detached === self else { return }
+        VODPlayPiP.present(self)
+    }
+
+    private func pipClosed() {
+        guard Self.detached === self else { return }
+        VODLog.i("画中画", "小窗已关闭（播放页已关），停止播放")
+        finishDetached(endPiP: false)
+    }
+
+    /// 结束小窗里的会话：存进度、停止播放
+    func finishDetached(endPiP: Bool) {
+        if Self.detached === self { Self.detached = nil }
+        if endPiP { player?.endPiP() }
+        close()
     }
 
     func next() { if hasNext { play(episode: episode + 1, resume: false) } }
     func previous() { if hasPrevious { play(episode: episode - 1, resume: false) } }
 
-    /// 关闭：保存进度，停止播放（播放器在后台回收）
-    func close() {
+    /// 关闭：保存进度，停止播放（播放器在后台回收）。stopPlayer = false：播放器正在被外面停掉，只放掉会话
+    func close(stopPlayer: Bool = true) {
         closed = true
+        if Self.detached === self { Self.detached = nil }
         task?.cancel()
         raceTask?.cancel()
         noticeTask?.cancel()
+        prefetchTask?.cancel()
+        nextReady = nil
         guard let p = player else { return }
         p.onAllEnginesFailed = nil
         if p.active, p.position > 0 { save(p.position, p.duration) }
@@ -423,8 +621,13 @@ final class VODPlayback: ObservableObject, Identifiable {
         p.onEnded = nil
         p.onNext = nil
         p.onPrevious = nil
+        p.onOutro = nil
+        p.onPiPRestore = nil
+        p.onPiPClosed = nil
+        p.onStop = nil
+        p.screenVisible = false
         p.artwork = nil
-        p.stop()
+        if stopPlayer { p.stop() }
     }
 }
 
@@ -465,6 +668,8 @@ struct VODPlayerScreen: View {
     @EnvironmentObject var player: VODPlayer
     @EnvironmentObject var store: Store
     @ObservedObject var session: VODPlayback
+    /// 2.5.0 从画中画还原时由 UIKit 弹出的播放页：关闭时调用它（不是 SwiftUI 的 dismiss）
+    var onClose: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.verticalSizeClass) private var vSize
 
@@ -490,13 +695,26 @@ struct VODPlayerScreen: View {
 
     enum DragKind { case brightness, volume, seek }
 
-    private var land: Bool { vSize == .compact }
+    // 2.5.0 长按倍速（按住画面临时 2× / 3×，松手恢复）
+    @AppStorage("vodHoldRate") private var holdRateSetting: Double = 2
+    @GestureState private var touching = false
+    @State private var holding = false
+    @State private var holdEndedAt = Date.distantPast
+    // 2.5.0 面板：音轨字幕 / 跳过片头片尾 / 投屏
+    enum Panel { case tracks, skip, cast }
+    @State private var panel: Panel?
+    // 2.5.0 iPad：不强制转屏（分屏 / 侧拉也能用），“全屏”只是把播放区铺满窗口
+    @State private var padFull = false
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
+
+    private var land: Bool { vSize == .compact || padFull }
 
     var body: some View {
         GeometryReader { geo in
             // 2.3.2 竖屏和腾讯视频 / 爱奇艺一样：播放画面在最上方（16:9），下面是详情、线路和选集，边看边选；
             // 横屏照旧全屏。播放区在两种方向下都是同一个视图（只改大小），转屏不会重建播放画面
-            let boxH = land ? geo.size.height : (geo.size.width * 9 / 16).rounded()
+            // iPad 分屏 / 侧拉时窗口可能很窄很高或很宽很矮：竖排时播放框最多占 62% 高度
+            let boxH = land ? geo.size.height : min((geo.size.width * 9 / 16).rounded(), (geo.size.height * 0.62).rounded())
             ZStack(alignment: .top) {
                 if land { Color.black.ignoresSafeArea() } else {
                     AppBackground().ignoresSafeArea()
@@ -512,16 +730,23 @@ struct VODPlayerScreen: View {
                     }
                 }
                 if land && showEpisodes { episodePanel(geo) }
+                if let pn = panel { sidePanel(pn, geo) }
             }
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(land)
         .modifier(LandscapeSystemGestures(on: land))
         .onAppear {
+            player.screenVisible = true
             guard !started else { return }
             started = true
-            session.start()
+            // 2.5.0 从画中画还原：会话还在播，重新挂上即可（不重新起播）
+            if session.hasStarted { session.reattach() } else { session.start() }
             bump()
+        }
+        // 2.5.0 点了画中画（App 在前台）：和直播一样收起播放页，小窗继续播
+        .onChange(of: player.pipActive) { on in
+            if on, UIApplication.shared.applicationState == .active { close() }
         }
         .onChange(of: store.aspect) { _ in player.applyAspect() }
         .onChange(of: dragging) { d in if !d { endDrag() } }
@@ -529,8 +754,10 @@ struct VODPlayerScreen: View {
         .onDisappear {
             hideTask?.cancel()
             hudHide?.cancel()
+            endHold()
             restoreBrightness()
-            session.close()
+            // 2.5.0（bug 11）画中画中关掉播放页：小窗继续播，会话留着；否则照旧停止
+            if player.pipActive || player.pip.isActive { session.detach() } else { session.close() }
             Orientation.unlock()
         }
         // 回到后台 / 下拉控制中心：系统亮度还给用户；回来再用播放页里调过的亮度（主流播放器都这样）
@@ -554,11 +781,17 @@ struct VODPlayerScreen: View {
                         .frame(width: fw, height: fh)
                 }
                 .ignoresSafeArea(.container, edges: land ? .all : [])
+                // 外挂字幕（系统 / MPV / KSPlayer / AetherEngine 由 App 绘制；VLC 自己画）
+                if player.overlaySubActive { VODSubtitleOverlay(player: player, landscape: land) }
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
-                    .onTapGesture { toggleControls() }
-                    .onTapGesture(count: 2) { player.togglePause(); bump() }
+                    .onTapGesture { if !tapSuppressed { toggleControls() } }
+                    .onTapGesture(count: 2) { if !tapSuppressed { player.togglePause(); bump() } }
                     .gesture(swipe(size))
+                    // 2.5.0 长按倍速：按住 0.45 秒（手指不动）开始，松手恢复；和单击 / 双击 / 滑动互不冲突
+                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 10).onEnded { _ in beginHold() })
+                    .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, st, _ in st = true })
+                    .onChange(of: touching) { t in if !t { endHold() } }
                     // 左 / 右按物理位置算，阿拉伯语界面也不翻转
                     .environment(\.layoutDirection, .leftToRight)
                 if player.isBuffering || session.resolving {
@@ -583,6 +816,7 @@ struct VODPlayerScreen: View {
                 }
                 if controls { overlay.transition(.opacity) }
                 if let h = hud { hudView(h.icon, h.value, h.text) }
+                if let r = player.holdRate { holdHUD(r) }
             }
     }
 
@@ -627,10 +861,20 @@ struct VODPlayerScreen: View {
             // 1.9.6 横屏左上角：和直播、主流播放器一样先退出全屏回到竖屏（播放不停）；竖屏时才是关闭播放页。
             // 以前横屏点它会同时“转回竖屏 + 关闭全屏页”，关闭动画和转屏动画叠在一起，页面跳一下、详情页还可能被转成横屏
             circleButton("chevron.left") {
-                if land { Orientation.set(landscape: false); bump() } else { close() }
+                if isPad && padFull { withAnimation(.easeOut(duration: 0.22)) { padFull = false }; bump() }
+                else if land && !isPad { Orientation.set(landscape: false); bump() }
+                else { close() }
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text(session.item.name).font(.headline).foregroundColor(.white).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(session.item.name).font(.headline).foregroundColor(.white).lineLimit(1)
+                    // 2.5.0 播的是离线下载的文件
+                    if session.offline {
+                        Text(L("离线")).font(.caption2.weight(.bold)).foregroundColor(.white)
+                            .padding(.horizontal, 6).padding(.vertical, 2)
+                            .background(Capsule().fill(Color.green.opacity(0.75)))
+                    }
+                }
                 let sub = [session.subtitle, session.lineName].filter { !$0.isEmpty }.joined(separator: " · ")
                 if !sub.isEmpty { Text(sub).font(.caption).foregroundColor(.white.opacity(0.75)).lineLimit(1) }
             }
@@ -646,6 +890,12 @@ struct VODPlayerScreen: View {
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(Capsule().fill(Color.white.opacity(0.18)))
                 }
+            }
+            // 2.5.0 投屏（AirPlay / DLNA）
+            Button { openPanel(.cast) } label: {
+                Image(systemName: "tv").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Capsule().fill(Color.white.opacity(0.18)))
             }
             engineMenu
             // 画面比例：和直播同一个全局设置（设置 › 画面比例与分辨率），切一次直播、影视都生效
@@ -727,8 +977,10 @@ struct VODPlayerScreen: View {
                     .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.8))
             }
             HStack(spacing: 10) {
-                StableMenu(key: "\(player.rate)",
-                           items: VODPlayer.rates.map { r -> (String, Bool, () -> Void) in (Self.rateText(r), abs(r - player.rate) < 0.01, { player.setRate(r); bump() }) },
+                StableMenu(key: "\(player.rate)|\(holdRateSetting)",
+                           items: VODPlayer.rates.map { r -> (String, Bool, () -> Void) in (Self.rateText(r), abs(r - player.rate) < 0.01, { player.setRate(r); bump() }) }
+                            // 2.5.0 长按画面时的临时倍速
+                            + [2.0, 3.0].map { r -> (String, Bool, () -> Void) in (LF("长按倍速 %@", Self.rateText(r)), abs(r - holdRateSetting) < 0.01, { holdRateSetting = r; bump() }) },
                            onOpen: { menuOpened() }) {
                     pill(abs(player.rate - 1) < 0.01 ? L("倍速") : Self.rateText(player.rate), "speedometer")
                 }
@@ -742,9 +994,14 @@ struct VODPlayerScreen: View {
                 Button { vod.autoNext.toggle(); bump() } label: {
                     pill(L("自动下一集"), vod.autoNext ? "checkmark.circle.fill" : "circle")
                 }
-                Spacer()
+                Spacer(minLength: 0)
+                // 2.5.0 睡眠定时 / 音轨字幕 / 跳过片头片尾
+                VODSleepButton().equatable()
+                Button { openPanel(.tracks) } label: { icon("captions.bubble", 17) }
+                Button { openPanel(.skip) } label: { icon(session.skip.isEmpty ? "forward.end.alt" : "forward.end.alt.fill", 17) }
                 Button {
-                    Orientation.set(landscape: !land)
+                    if isPad { withAnimation(.easeOut(duration: 0.22)) { padFull.toggle() } }   // iPad 不转屏，只铺满窗口
+                    else { Orientation.set(landscape: !land) }
                     bump()
                 } label: { icon(land ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right", 18) }
             }
@@ -762,6 +1019,13 @@ struct VODPlayerScreen: View {
             if land { Image(systemName: "exclamationmark.triangle.fill").font(.title).foregroundColor(.orange) }
             Text(e).font(land ? .subheadline : .caption).foregroundColor(.white).multilineTextAlignment(.center)
                 .lineLimit(land ? nil : 3).padding(.horizontal, land ? 30 : 8)
+            if player.sleptStop {
+                // 2.5.0 睡眠定时停下的：只给“继续播放”
+                Button { player.retry() } label: { pill(L("继续播放"), "play.fill") }
+            } else {
+            if session.offlineVLCOffer != nil {
+                Button { session.playOfflineWithVLC() } label: { pill(L("用 VLC 播放此文件"), "play.rectangle") }
+            }
             HStack(spacing: 10) {
                 Button {
                     if player.active { player.retry() } else { session.play(episode: session.episode, resume: true) }
@@ -780,6 +1044,7 @@ struct VODPlayerScreen: View {
                     close()
                 } label: { pill(L("换源搜索同名"), "magnifyingglass") }
                 Button { showLog = true } label: { pill(L("查看日志"), "doc.text.magnifyingglass") }
+            }
             }
         }
         .padding(land ? 20 : 10)
@@ -910,12 +1175,83 @@ struct VODPlayerScreen: View {
 
     /// 关闭播放页。横屏时（出错页“换源搜索同名”之类）先转回竖屏，等转完再关，两段动画不叠在一起
     private func close() {
-        if land {
+        let finish = { if let c = onClose { c() } else { dismiss() } }
+        if land && !isPad {
             Orientation.set(landscape: false)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { dismiss() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { finish() }
         } else {
-            dismiss()
+            finish()
         }
+    }
+
+    // MARK: 2.5.0 面板（音轨字幕 / 跳过片头片尾 / 投屏）
+
+    private func openPanel(_ p: Panel) {
+        withAnimation(.easeOut(duration: 0.22)) {
+            showEpisodes = false
+            panel = p
+            controls = false
+        }
+    }
+
+    private func closePanel() {
+        withAnimation(.easeOut(duration: 0.22)) { panel = nil }
+    }
+
+    private func sidePanel(_ p: Panel, _ geo: GeometryProxy) -> some View {
+        let w = land ? min(geo.size.width * 0.46, 420) : geo.size.width
+        return ZStack(alignment: land ? .trailing : .bottom) {
+            Color.black.opacity(0.35).ignoresSafeArea()
+                .onTapGesture { closePanel() }
+            Group {
+                switch p {
+                case .tracks: VODTracksPanel(player: player, onClose: closePanel, flash: { session.flash($0) })
+                case .skip: VODSkipPanel(session: session, player: player, onClose: closePanel)
+                case .cast: VODCastPanel(session: session, player: player, onClose: closePanel)
+                }
+            }
+            .frame(width: w)
+            .frame(maxHeight: land ? .infinity : geo.size.height * 0.62)
+            .glassPanel()
+            .transition(.move(edge: land ? .trailing : .bottom))
+        }
+    }
+
+    // MARK: 2.5.0 长按倍速
+
+    /// 长按刚松手的一小会儿不响应单击 / 双击（不然松手会顺带弹出 / 收起控制层）
+    private var tapSuppressed: Bool { holding || Date().timeIntervalSince(holdEndedAt) < 0.35 }
+
+    private func beginHold() {
+        guard !holding, dragKind == nil, !scrubbing, panel == nil else { return }
+        guard player.beginHoldRate(holdRateSetting) != nil else { return }
+        holding = true
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        if controls { withAnimation(.easeOut(duration: 0.2)) { controls = false } }
+    }
+
+    private func endHold() {
+        guard holding else { return }
+        holding = false
+        holdEndedAt = Date()
+        player.endHoldRate()
+    }
+
+    private func holdHUD(_ r: Double) -> some View {
+        VStack {
+            HStack(spacing: 6) {
+                Image(systemName: "forward.fill").font(.footnote)
+                Text(LF("%@ 快进中", Self.rateText(r))).font(.footnote.weight(.semibold))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 14).padding(.vertical, 7)
+            .background(Capsule().fill(Color.black.opacity(0.35)))
+            .glassBG(.capsule)
+            .padding(.top, land ? 18 : 10)
+            Spacer()
+        }
+        .allowsHitTesting(false)
+        .transition(.opacity)
     }
 
     // MARK: 手势：左半边亮度、右半边音量（上下滑），左右滑拖进度
@@ -924,6 +1260,7 @@ struct VODPlayerScreen: View {
         DragGesture(minimumDistance: 12)
             .updating($dragging) { _, st, _ in st = true }
             .onChanged { v in
+                if holding { return }   // 长按倍速中：滑动不调亮度 / 音量 / 进度
                 if dragKind == nil {
                     // 离屏幕左右边缘 20pt 以内起手不算（留给系统边缘手势）
                     let x = v.startLocation.x
