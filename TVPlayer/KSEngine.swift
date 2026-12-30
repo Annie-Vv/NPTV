@@ -97,23 +97,6 @@ final class KSEngine {
     }
 
     func snapshot(_ done: @escaping (UIImage?) -> Void) { core.snapshot(done) }
-
-    // MARK: 2.5.0 音轨 / 字幕
-    // 音轨：KSCore.audioTracks / selectAudioTrack（2.5.0 加的接口）。
-    // 字幕：vendored 的 KSPlayer 只有解码、没有字幕渲染层，切了也看不到 → 一直不支持。
-    var tracks: PlayerTrackList {
-        var r = PlayerTrackList()
-        r.audioSupported = true
-        r.subtitleSupported = false
-        for (i, t) in core.audioTracks.enumerated() {
-            let name = t.name.isEmpty ? (PlayerTracks.languageName(t.language) ?? "音轨 \(i + 1)") : t.name
-            r.audio.append(PlayerTrack(id: t.id, name: name))
-            if t.selected { r.currentAudio = t.id }
-        }
-        return r
-    }
-    func setAudioTrack(_ id: Int) { core.selectAudioTrack(id) }
-    func setSubtitleTrack(_ id: Int) {}
 }
 
 #else
@@ -143,9 +126,6 @@ final class KSEngine {
     func setVideoEnabled(_ on: Bool) {}
     func setAspect(_ a: AspectMode?) {}
     func snapshot(_ done: @escaping (UIImage?) -> Void) { done(nil) }
-    var tracks: PlayerTrackList { .unsupported }
-    func setAudioTrack(_ id: Int) {}
-    func setSubtitleTrack(_ id: Int) {}
 }
 
 #endif

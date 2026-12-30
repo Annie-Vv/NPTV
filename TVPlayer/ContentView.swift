@@ -54,6 +54,8 @@ struct RootView: View {
             .onChange(of: store.channels.count) { _ in
                 prefetchThumbs()
                 if let n = pendingPlay { pendingPlay = nil; playByName(n) }
+                // 2.6.0：频道列表加载好后低频体检线路（条件不满足直接跳过）
+                DispatchQueue.main.asyncAfter(deadline: .now() + 10) { LiveHealth.shared.runIfDue() }
             }
             .onChange(of: scenePhase) { ph in
                 switch ph {
@@ -68,6 +70,7 @@ struct RootView: View {
                     Updater.shared.autoCheckIfNeeded()
                     ReminderCenter.shared.prune()
                     Task { await store.autoRefreshIfDue(launch: false) }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { LiveHealth.shared.runIfDue() }
                 default: break
                 }
             }
@@ -305,6 +308,8 @@ struct HomeView: View {
     var goConfig: () -> Void = {}
     var catchup: ((Channel, Programme) -> Void)? = nil
     @State private var group = "全部"   // 内部用中文键：全部 / 收藏 / 最近 / 订阅里的分组名
+    /// 2.6.0：首页「正在热播」
+    @AppStorage("hotNow") private var hotNow = true
 
     private var groupTabs: [String] { store.groupTabs }
     private var list: [Channel] { store.list(forTab: group) }
@@ -332,7 +337,9 @@ struct HomeView: View {
                         lockedPrompt
                         Spacer()
                     } else {
-                        ChannelGrid(list: list, open: open, catchup: catchup)
+                        ChannelGrid(list: list, open: open, catchup: catchup,
+                                    header: hotNow && (group == "全部" || group == "收藏") && !store.epg.isEmpty
+                                        ? AnyView(HotNowRow(open: open)) : nil)
                             .animation(.spring(response: 0.4, dampingFraction: 0.85), value: group)
                     }
                 }
@@ -346,6 +353,8 @@ struct HomeView: View {
                 if let t = groupTabs.first(where: { $0 == g || $0 == "my:" + g }) { select(t) }
             }
         }
+        // 2.6.0：回到频道列表时看一下要不要体检线路（30 分钟内体检过 / 不在 Wi-Fi / 低电量直接跳过）
+        .onAppear { DispatchQueue.main.asyncAfter(deadline: .now() + 3) { LiveHealth.shared.runIfDue() } }
         // 分组被隐藏 / 订阅换了：回到“全部”
         .onChange(of: groupTabs) { tabs in
             if !tabs.contains(group) { group = "全部" }
@@ -458,10 +467,13 @@ struct ChannelGrid: View {
     let open: (Channel, [Channel]) -> Void
     /// 节目单里点“回看”：打开频道并从节目开头回看（RootView 接到播放器）
     var catchup: ((Channel, Programme) -> Void)? = nil
+    /// 2.6.0：网格上方的内容（首页「正在热播」）
+    var header: AnyView? = nil
     @State private var sheet: ChannelSheet?
 
     var body: some View {
         ScrollView {
+            if let h = header { h.padding(.horizontal, 14).padding(.top, 4) }
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
                 ForEach(list) { c in
                     Button { open(c, list) } label: { ChannelCard(channel: c) }
@@ -503,6 +515,8 @@ struct SearchView: View {
     var catchup: ((Channel, Programme) -> Void)? = nil
     @State private var q = ""
     @FocusState private var focused: Bool
+    /// 2.6.0：0 = 频道，1 = 节目单（全局搜节目）
+    @State private var mode = 0
 
     private var results: [Channel] {
         let k = q.trimmingCharacters(in: .whitespaces)
@@ -519,7 +533,7 @@ struct SearchView: View {
                 PageHeader(title: L("搜索")) { EmptyView() }
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass").foregroundColor(.secondary)
-                    TextField(L("搜索频道或正在播的节目"), text: $q)
+                    TextField(mode == 1 ? L("搜索节目（哪个台在播、几点播）") : L("搜索频道或正在播的节目"), text: $q)
                         .focused($focused)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .submitLabel(.search)
@@ -530,10 +544,18 @@ struct SearchView: View {
                 .padding(.horizontal, 14).padding(.vertical, 11)
                 .glassBG(.capsule)
                 .padding(.horizontal, 14).padding(.vertical, 8)
+                Picker("", selection: $mode) {
+                    Text(L("频道")).tag(0)
+                    Text(L("节目单")).tag(1)
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 14).padding(.bottom, 6)
                 if store.channels.isEmpty {
                     Spacer()
                     Text(L("还没有订阅")).foregroundColor(.secondary)
                     Spacer()
+                } else if mode == 1 {
+                    EPGSearchList(query: q, open: open, catchup: catchup)
                 } else if results.isEmpty {
                     Spacer()
                     Text(LF("没有找到“%@”", q)).foregroundColor(.secondary)
@@ -560,6 +582,13 @@ struct ConfigView: View {
     @State private var importingFile = false
     @State private var importError: String?
     @State private var sortingAll = false
+    /// 2.6.0：扫码导入 / 地址批量导入导出
+    @EnvironmentObject var vod: VODStore
+    @State private var scanning = false
+    @State private var addrImport: AddrImportReq?
+    @State private var addrExport = false
+    @State private var scanNote: String?
+    @State private var scannedVOD: String?
 
     private var urlOK: Bool {
         let u = newURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -700,6 +729,16 @@ struct ConfigView: View {
                     Button { importingFile = true } label: {
                         Label(L("从文件导入 m3u / txt"), systemImage: "doc.badge.plus")
                     }
+                    Button { scanning = true } label: {
+                        Label(L("扫码导入"), systemImage: "qrcode.viewfinder")
+                    }
+                    Button { addrImport = AddrImportReq(text: "") } label: {
+                        Label(L("批量导入订阅地址"), systemImage: "square.and.arrow.down.on.square")
+                    }
+                    Button { addrExport = true } label: {
+                        Label(L("导出订阅地址"), systemImage: "square.and.arrow.up.on.square")
+                    }
+                    .disabled(store.subscriptions.allSatisfy { $0.isLocalFile })
                 } header: { Text(L("添加订阅")) } footer: {
                     Text(L("订阅里的线路支持 HLS、HTTP、RTMP、RTSP、UDP/RTP 组播转发等协议；同名频道会合并成一个频道的多条线路。支持 m3u（含 #EXTVLCOPT / |User-Agent= 请求头、回看 catchup）和 TXT（#genre# 分组、$线路名），GBK 编码也能识别。"))
                 }
@@ -731,6 +770,27 @@ struct ConfigView: View {
             .sheet(item: $editing) { s in
                 SubscriptionEditView(sub: s).environmentObject(store)
             }
+            .sheet(isPresented: $scanning) {
+                QRScanSheet(title: L("扫码导入订阅")) { handleScan($0) }
+            }
+            .sheet(item: $addrImport) { r in
+                AddressImportSheet(scope: .live, initialText: r.text) { store.importLiveAddresses($0) }
+            }
+            .sheet(isPresented: $addrExport) {
+                AddressExportSheet(scope: .live, items: store.liveAddressEntries())
+            }
+            .alert(scanNote ?? "", isPresented: Binding(get: { scanNote != nil }, set: { if !$0 { scanNote = nil } })) {
+                Button(L("好"), role: .cancel) {}
+            }
+            .confirmationDialog(L("这是影视配置地址"), isPresented: Binding(get: { scannedVOD != nil }, set: { if !$0 { scannedVOD = nil } }),
+                                titleVisibility: .visible, presenting: scannedVOD) { u in
+                Button(L("加到影视配置订阅")) {
+                    let r = vod.importVODAddresses([AddressEntry(name: "", url: u, kind: .config)])
+                    scanNote = LF("新增 %@ 条、跳过 %@ 条", "\(r.added)", "\(r.skipped)")
+                }
+                Button(L("当作直播订阅填入")) { newURL = u }
+                Button(L("取消"), role: .cancel) {}
+            } message: { u in Text(u) }
             .background(
                 Color.clear.frame(width: 0, height: 0)
                     .fileImporter(isPresented: $importingFile, allowedContentTypes: LiveFileTypes.sources, allowsMultipleSelection: false) { r in
@@ -753,6 +813,31 @@ struct ConfigView: View {
             }
         }
         .navigationViewStyle(.stack)
+    }
+
+    /// 2.6.0：扫码结果：单个直播地址填进输入框（可改名后点添加），多条进批量导入，nptv:// 深链直接打开
+    private func handleScan(_ raw: String) {
+        switch QRPayload.classify(raw) {
+        case .deepLink(let u):
+            if let url = URL(string: u) { UIApplication.shared.open(url) }
+        case .live(let u), .url(let u):
+            if let e = AddressIO.parse(raw).first, !e.name.isEmpty { newName = e.name }
+            newURL = u
+            scanNote = L("已填入订阅地址，确认后点“添加”。")
+        case .vod(let u):
+            scannedVOD = u
+        case .list(let items):
+            addrImport = AddrImportReq(text: AddressIO.exportText(items))
+        case .liveText(let t):
+            // 二维码里直接是频道列表：存成本地文件订阅
+            if let f = SharePresenter.tempFile("scan-\(Int(Date().timeIntervalSince1970)).m3u", t) {
+                scanNote = store.importLocalSource(f) ?? L("已导入为本地文件订阅")
+            }
+        case .vodText:
+            scanNote = L("这是 TVBox 配置内容，请到「影视 › 影视源 › 导入 TVBox 配置」粘贴导入。")
+        case .unknown(let t):
+            scanNote = LF("没有识别出订阅地址：%@", String(t.prefix(80)))
+        }
     }
 
     private var statusCard: some View {
@@ -920,7 +1005,7 @@ struct ChannelCard: View {
                     .overlay(alignment: .bottom) {
                         if let n = nn.now {
                             GeometryReader { g in
-                                Capsule().fill(LinearGradient(colors: [.red, .pink], startPoint: .leading, endPoint: .trailing))
+                                Capsule().fill(PlayerTheme.current.gradient)
                                     .frame(width: max(g.size.width * progress(n, ctx.date), 4), height: 3)
                                     .frame(maxHeight: .infinity, alignment: .bottom)
                             }
@@ -991,6 +1076,7 @@ struct ChannelCard: View {
 struct Logo: View {
     let url: String
     let name: String
+    init(url: String, name: String) { self.url = url; self.name = name }
     @State private var img: UIImage?
     @State private var gen = 0
 
@@ -1149,4 +1235,10 @@ enum NewGroupPrompt {
         while let p = top.presentedViewController { top = p }
         top.present(a, animated: true)
     }
+}
+
+/// 2.6.0：打开批量导入页（可带扫码得到的内容）
+struct AddrImportReq: Identifiable {
+    let id = UUID()
+    let text: String
 }

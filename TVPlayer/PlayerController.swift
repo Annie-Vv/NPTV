@@ -19,6 +19,9 @@ import MobileVLCKit
 final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published private(set) var channel: Channel?
     @Published private(set) var lineIndex = 0
+    /// 2.6.0：自动换线提示（PlayerScreen 看 seq 变化弹提示条）
+    @Published private(set) var lineNotice = ""
+    @Published private(set) var lineNoticeSeq = 0
     @Published private(set) var status = ""
     @Published private(set) var isPlaying = false
     @Published private(set) var isBuffering = false
@@ -627,6 +630,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         opts["deinterlace"] = -1
         opts["deinterlace-mode"] = "yadif2x"
         opts["videotoolbox-temporal-deinterlacing"] = true
+        // 2.6.0：不提供字幕功能——不渲染任何字幕（内嵌 / 闭路字幕 / 同名外挂文件都不显示），音频走默认轨
+        opts["spu"] = false
+        opts["sub-autodetect-file"] = false
         // 分辨率上限：自适应（多档）线路按这个选档
         let mh = store?.maxRes.height ?? -1
         opts["preferred-resolution"] = mh
@@ -1025,7 +1031,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func sysStatus(_ st: AVPlayerItem.Status, raw: String) {
         guard core == .system, playingURL == raw else { return }
         if st == .failed { sysFailed(raw: raw) }
-        else if st == .readyToPlay { readSysFormat() }
+        else if st == .readyToPlay { SubtitlesOff.system(sys?.currentItem); readSysFormat() }
     }
 
     /// 系统内核播不了（比如 TS 里的 H.265、奇怪的封装），同一条线路换 VLC 再试，不算换线
@@ -1164,6 +1170,47 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         return c.urls.count > 1 ? LF("线路 %@", "\(lineIndex + 1)/\(c.urls.count)") : LF("线路 %@", "1")
     }
 
+    // MARK: 2.6.0 截图 / GIF 取帧
+
+    /// 当前内核取不到帧时的说明（nil = 可以取）
+    var captureUnsupported: String? {
+        if channel == nil || (!isPlaying && videoSize.height <= 0) { return L("还没有画面，出画面后再截图") }
+        switch core {
+        case .mpv: return MPVEngine.existing == nil ? L("MPV 内核不可用，无法截图") : nil
+        case .ks: return KSEngine.existing == nil ? L("KSPlayer 内核不可用，无法截图") : nil
+        case .aether: return AetherKernel.existing == nil ? L("AetherEngine 内核不可用，无法截图") : nil
+        default: return nil
+        }
+    }
+
+    /// 按当前内核取一帧。maxWidth 0 = 原尺寸
+    func grabFrame(maxWidth: CGFloat, _ done: @escaping (UIImage?) -> Void) {
+        switch core {
+        case .vlc:
+            if tapMode, #available(iOS 17.0, *), let pb = tap?.latest {
+                done(FrameGrabber.image(pb, maxWidth: maxWidth)); return
+            }
+            guard player.hasVideoOut else { done(nil); return }
+            let path = FrameGrabber.tempPath("png")
+            let w = Int32(maxWidth > 0 ? maxWidth : 0)
+            player.saveVideoSnapshot(at: path, withWidth: w, andHeight: 0)
+            FrameGrabber.waitFile(path, maxWidth: maxWidth, done)
+        case .mpv:
+            guard let m = MPVEngine.existing else { done(nil); return }
+            let path = FrameGrabber.tempPath(maxWidth > 0 ? "jpg" : "png")
+            m.screenshot(to: path)
+            FrameGrabber.waitFile(path, timeout: 2, maxWidth: maxWidth, done)
+        case .ks:
+            guard let k = KSEngine.existing else { done(nil); return }
+            k.snapshot { img in DispatchQueue.main.async { done(img.map { FrameGrabber.scaled($0, maxWidth: maxWidth) }) } }
+        case .aether:
+            guard let a = AetherKernel.existing else { done(nil); return }
+            a.snapshot { img in DispatchQueue.main.async { done(img.map { FrameGrabber.scaled($0, maxWidth: maxWidth) }) } }
+        case .system:
+            FrameGrabber.grabAV(sys, maxWidth: maxWidth, done)
+        }
+    }
+
     /// 当前线路地址（测延迟用）
     var currentURL: String? {
         guard let c = channel, c.urls.indices.contains(lineIndex) else { return nil }
@@ -1243,10 +1290,20 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             watchdog?.invalidate()
             return
         }
+        // 2.6.0：这条线路这次没出过画面就失败 → 记进体检结果；换线时先跳过体检判定的坏线
+        if !linePlayed, let u = currentURL { LiveHealth.shared.noteFailed(u) }
+        let badIdx = LiveHealth.shared.badIndices(c.urls)
         var n = (lineIndex + 1) % c.urls.count
-        while triedLines.contains(n) { n = (n + 1) % c.urls.count }
+        if let k = LineHealthLogic.nextIndex(count: c.urls.count, current: lineIndex, tried: triedLines, bad: badIdx) {
+            n = k
+        } else {
+            while triedLines.contains(n) { n = (n + 1) % c.urls.count }
+        }
         LiveLog.w("换线", "\(c.name)：\(reason)，自动切到线路 \(n + 1)")
         setStatus(LF("%@，切换到线路 %@", reason, "\(n + 1)"))
+        let ln = c.lineNames[c.urls[n]].map { "\(n + 1) · \($0)" } ?? "\(n + 1)"
+        lineNotice = LF("%@，已自动切换到线路 %@", reason, ln)
+        lineNoticeSeq += 1
         autoSwitch = true
         play(c, line: n)
     }
@@ -1725,46 +1782,6 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         watchdog?.invalidate()
     }
 
-    // MARK: 2.5.0 音轨 / 字幕（M1）
-
-    /// 当前内核的音轨 / 字幕（打开菜单时读一次，不放进播放中的刷新）
-    func trackList() -> PlayerTrackList {
-        switch core {
-        case .vlc:
-            guard player.media != nil else { return PlayerTrackList(audioSupported: true, subtitleSupported: true) }
-            return PlayerTracks.vlc(player)
-        case .system: return PlayerTracks.system(sys?.currentItem)
-        case .mpv: return MPVEngine.existing?.tracks ?? .unsupported
-        case .ks: return KSEngine.existing?.tracks ?? .unsupported
-        case .aether: return AetherKernel.existing?.tracks ?? .unsupported
-        }
-    }
-
-    func selectAudioTrack(_ id: Int) {
-        LiveLog.i("音轨", "切到 \(id)（\(Self.coreName(core))）")
-        switch core {
-        case .vlc: PlayerTracks.selectVLC(player, audio: id)
-        case .system: PlayerTracks.selectSystem(sys?.currentItem, audio: id)
-        case .mpv: MPVEngine.existing?.setAudioTrack(id)
-        case .ks: KSEngine.existing?.setAudioTrack(id)
-        case .aether: break
-        }
-    }
-
-    func selectSubtitle(_ id: Int) {
-        LiveLog.i("字幕", "切到 \(id)（\(Self.coreName(core))）")
-        switch core {
-        case .vlc: PlayerTracks.selectVLC(player, subtitle: id)
-        case .system: PlayerTracks.selectSystem(sys?.currentItem, subtitle: id)
-        case .mpv: MPVEngine.existing?.setSubtitleTrack(id)
-        case .ks: KSEngine.existing?.setSubtitleTrack(id)
-        case .aether: break
-        }
-    }
-
-    /// 当前内核名（界面显示用）
-    var coreDisplayName: String { core == .system ? L("系统") : Self.coreName(core) }
-
     // MARK: VLCMediaPlayerDelegate
 
     nonisolated func mediaPlayerStateChanged(_ aNotification: Notification) {
@@ -1786,6 +1803,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             setPlaying(true)
             setBuffering(false)
             userPaused = false
+            if !linePlayed, let u = currentURL { LiveHealth.shared.notePlayed(u) }
             linePlayed = true
             everPlayed = true
             retryRounds = 0

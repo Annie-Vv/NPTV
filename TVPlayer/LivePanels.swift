@@ -1,6 +1,6 @@
 import SwiftUI
 
-// 2.5.0 直播播放页的小面板：数字选台、更多、音轨 / 字幕、睡眠定时剩余时间。
+// 2.5.0 直播播放页的小面板：数字选台、更多、睡眠定时剩余时间。
 // 和线路面板一样是自己画的面板（不用系统菜单），播放中的状态刷新不会让它闪。
 
 /// 面板外框：标题 + 关闭
@@ -112,18 +112,21 @@ struct LiveMorePanel: View {
     @ObservedObject var player: PlayerController
     @ObservedObject private var sleep = SleepTimer.shared
     let onPrevious: () -> Void
-    let onTracks: () -> Void
     let onMultiView: () -> Void
     let onLog: () -> Void
     let onClose: () -> Void
+    /// 2.6.0：截图 / GIF 片段
+    var onSnapshot: (() -> Void)? = nil
+    var onGIF: (() -> Void)? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             PanelHeader(title: L("更多"), onClose: onClose).padding(.bottom, 4)
+            if let s = onSnapshot { row("camera.viewfinder", L("截图"), L("存相册或分享"), action: s) }
+            if let g = onGIF { row("film.stack", L("录 GIF 片段"), L("往后录 5 秒"), action: g) }
             if let p = player.previousChannel {
                 row("arrow.uturn.backward", L("回上一台"), p.name, action: onPrevious)
             }
-            row("waveform", L("音轨 / 字幕"), player.coreDisplayName, action: onTracks)
             SleepTimerMenu {
                 rowLabel("moon.zzz", L("睡眠定时"), sleep.isOn ? sleepText : L("关"), tint: sleep.isOn ? .orange : nil)
             }
@@ -157,87 +160,6 @@ struct LiveMorePanel: View {
         .padding(.horizontal, 12).padding(.vertical, 11)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(0.06)))
         .contentShape(Rectangle())
-    }
-}
-
-// MARK: 音轨 / 字幕
-
-struct LiveTracksPanel: View {
-    let player: PlayerController
-    let onClose: () -> Void
-    @State private var list = PlayerTrackList.unsupported
-    @State private var loaded = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            PanelHeader(title: L("音轨 / 字幕"), onClose: onClose)
-            Text(LF("当前内核：%@", player.coreDisplayName)).font(.caption).foregroundColor(.white.opacity(0.6))
-            ScrollView {
-                VStack(alignment: .leading, spacing: 6) {
-                    section(L("音轨"))
-                    if !list.audioSupported {
-                        note(L("当前内核不支持"))
-                    } else if list.audio.isEmpty {
-                        note(loaded ? L("这条线路只有一条音轨") : L("读取中…"))
-                    } else {
-                        ForEach(list.audio, id: \.id) { t in
-                            item(t.name, on: t.id == list.currentAudio) {
-                                player.selectAudioTrack(t.id)
-                                reload(after: 0.4)
-                            }
-                        }
-                    }
-                    section(L("字幕")).padding(.top, 8)
-                    if !list.subtitleSupported {
-                        note(L("当前内核不支持"))
-                    } else if list.subtitles.filter({ $0.id != PlayerTracks.offID }).isEmpty {
-                        note(loaded ? L("这条线路没有字幕") : L("读取中…"))
-                    } else {
-                        ForEach(list.subtitles, id: \.id) { t in
-                            item(t.id == PlayerTracks.offID ? L("关闭字幕") : t.name, on: t.id == list.currentSubtitle) {
-                                player.selectSubtitle(t.id)
-                                reload(after: 0.4)
-                            }
-                        }
-                    }
-                }
-            }
-            .frame(maxHeight: 340)
-        }
-        .foregroundColor(.white)
-        .padding(18)
-        .glassBG(.roundedRect(cornerRadius: 26))
-        .onAppear { reload(after: 0) }
-    }
-
-    private func reload(after secs: Double) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + secs) {
-            list = player.trackList()
-            loaded = true
-        }
-    }
-
-    private func section(_ t: String) -> some View {
-        Text(t).font(.subheadline.weight(.semibold)).foregroundColor(.white.opacity(0.8))
-    }
-
-    private func note(_ t: String) -> some View {
-        Text(t).font(.caption).foregroundColor(.white.opacity(0.55)).padding(.vertical, 6)
-    }
-
-    private func item(_ name: String, on: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: on ? "checkmark.circle.fill" : "circle")
-                    .foregroundColor(on ? .red : .white.opacity(0.6))
-                Text(name).font(.subheadline).lineLimit(1)
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color.white.opacity(on ? 0.14 : 0.06)))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(PressStyle())
     }
 }
 

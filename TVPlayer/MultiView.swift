@@ -76,6 +76,8 @@ final class MultiTile: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             "avcodec-corrupted": false,
             "deinterlace": -1,
             "deinterlace-mode": "yadif2x",
+            "spu": false,                    // 2.6.0：不显示字幕
+            "sub-autodetect-file": false,
             "http-user-agent": header("User-Agent") ?? "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)",
         ]
         if let r = header("Referer") ?? header("Referrer") { opts["http-referrer"] = r }

@@ -246,7 +246,7 @@ final class SnapJob {
     init(url: URL) {
         let m = VLCMedia(url: url)
         m.addOption(":no-audio")
-        m.addOptions(["network-caching": 300, "live-caching": 300])
+        m.addOptions(["network-caching": 300, "live-caching": 300, "spu": false])
         player.media = m
         view.alpha = 0.01
         view.isUserInteractionEnabled = false

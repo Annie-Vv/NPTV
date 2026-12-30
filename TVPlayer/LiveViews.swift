@@ -155,6 +155,7 @@ struct LiveLinesSheet: View {
                                     }
                                     Spacer()
                                     LatencyBadge(url: u)
+                                LineHealthMark(url: u)
                                 }
                             }
                         }

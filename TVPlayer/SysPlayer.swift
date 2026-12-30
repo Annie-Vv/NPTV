@@ -9,6 +9,14 @@ import CoreMedia
 import VideoToolbox
 import Darwin
 
+/// 2.6.0：不提供字幕功能。系统内核起播（readyToPlay）后明确关掉内嵌字幕组，音频保持默认轨
+enum SubtitlesOff {
+    static func system(_ item: AVPlayerItem?) {
+        guard let item = item, let g = item.asset.mediaSelectionGroup(forMediaCharacteristic: .legible) else { return }
+        item.select(nil, in: g)
+    }
+}
+
 /// AVPlayer 的画面层。容器本身是 16:9，和 VLC 画面一样拉满容器（适应 / 填充 / 拉伸由外层容器决定）
 final class PlayerLayerView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }

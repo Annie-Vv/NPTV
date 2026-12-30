@@ -28,6 +28,13 @@ struct VODSourcesView: View {
     @State private var tab = 0
     @State private var expandedGroups: Set<String> = ["available"]
     @State private var deletingConfig: VODConfigSubscription?
+    /// 2.6.0：扫码导入 / 地址批量导入导出
+    @State private var scanning = false
+    @State private var importReq: VODImportReq?
+    @State private var addrImport: AddrImportReq?
+    @State private var addrExport = false
+    @State private var scanNote: String?
+    @State private var scannedLive: String?
 
     private var filteredSources: [VODSource] {
         vod.sources.sorted { (vod.latency[$0.id] ?? Int.max) < (vod.latency[$1.id] ?? Int.max) }
@@ -69,6 +76,22 @@ struct VODSourcesView: View {
         .sheet(item: $editing) { s in VODSourceEditView(source: s).environmentObject(vod).environmentObject(store) }
         .sheet(isPresented: $showImport) { VODImportView().environmentObject(vod).environmentObject(store) }
         .sheet(isPresented: $showParseAdd) { VODParseEditView().environmentObject(vod) }
+        .sheet(isPresented: $scanning) { QRScanSheet(title: L("扫码导入配置")) { handleScan($0) } }
+        .sheet(item: $importReq) { r in VODImportView(initialURL: r.url, initialText: r.text).environmentObject(vod).environmentObject(store) }
+        .sheet(item: $addrImport) { r in AddressImportSheet(scope: .vod, initialText: r.text) { vod.importVODAddresses($0) } }
+        .sheet(isPresented: $addrExport) { AddressExportSheet(scope: .vod, items: vod.vodAddressEntries()) }
+        .alert(scanNote ?? "", isPresented: Binding(get: { scanNote != nil }, set: { if !$0 { scanNote = nil } })) {
+            Button(L("好"), role: .cancel) {}
+        }
+        .confirmationDialog(L("这像是直播订阅地址"), isPresented: Binding(get: { scannedLive != nil }, set: { if !$0 { scannedLive = nil } }),
+                            titleVisibility: .visible, presenting: scannedLive) { u in
+            Button(L("加到直播订阅")) {
+                let r = store.importLiveAddresses([AddressEntry(name: "", url: u, kind: .live)])
+                scanNote = LF("新增 %@ 条、跳过 %@ 条", "\(r.added)", "\(r.skipped)")
+            }
+            Button(L("当作 TVBox 配置读取")) { importReq = VODImportReq(url: u, text: "") }
+            Button(L("取消"), role: .cancel) {}
+        } message: { u in Text(u) }
         .alert(L("清空播放记录？"), isPresented: $confirmHistory) {
             Button(L("取消"), role: .cancel) {}
             Button(L("清空"), role: .destructive) { vod.clearHistory() }
@@ -141,6 +164,10 @@ struct VODSourcesView: View {
 
                 GlassSection {
                     Button { showImport = true } label: { SettingRow(L("导入 TVBox 配置"), "square.and.arrow.down.fill", .indigo) }
+                    Button { scanning = true } label: { SettingRow(L("扫码导入"), "qrcode.viewfinder", .teal) }
+                    Button { addrImport = AddrImportReq(text: "") } label: { SettingRow(L("批量导入配置地址"), "square.and.arrow.down.on.square", .blue) }
+                    Button { addrExport = true } label: { SettingRow(L("导出配置地址"), "square.and.arrow.up.on.square", .green) }
+                        .disabled(vod.configs.allSatisfy { !$0.canSync } && !vod.sources.contains { $0.configID.isEmpty })
                 } footer: {
                     Text(L("导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"))
                 }
@@ -195,6 +222,27 @@ struct VODSourcesView: View {
             Button(LF("删除订阅和它的 %@ 个影视源", "\(c.sourceCount)"), role: .destructive) { vod.removeConfig(c.id, removeSources: true) }
             Button(L("只删除订阅，保留影视源")) { vod.removeConfig(c.id, removeSources: false) }
             Button(L("取消"), role: .cancel) {}
+        }
+    }
+
+    /// 2.6.0：扫码结果分流
+    private func handleScan(_ raw: String) {
+        switch QRPayload.classify(raw) {
+        case .deepLink(let u):
+            if let url = URL(string: u) { UIApplication.shared.open(url) }
+        case .vod(let u), .url(let u):
+            importReq = VODImportReq(url: u, text: "")
+        case .vodText(let t):
+            importReq = VODImportReq(url: "", text: t)
+        case .live(let u):
+            scannedLive = u
+        case .list(let items):
+            addrImport = AddrImportReq(text: AddressIO.exportText(items))
+        case .liveText:
+            scanNote = L("这是直播频道列表，请到「配置」里导入。")
+        case .unknown(let t):
+            // 可能是 Base64 / 加密配置正文：交给 TVBox 配置解析试试
+            importReq = VODImportReq(url: "", text: t)
         }
     }
 
@@ -789,6 +837,15 @@ struct VODImportView: View {
     @State private var importLives = false
     @State private var summary: VODStore.ImportSummary?
     @State private var liveAdded = 0
+    /// 2.6.0：扫码 / 外部带进来的地址或内容
+    var initialURL = ""
+    var initialText = ""
+    init(initialURL: String = "", initialText: String = "") {
+        self.initialURL = initialURL
+        self.initialText = initialText
+    }
+    @State private var scanning = false
+    @State private var appliedInitial = false
 
     var body: some View {
         NavigationView {
@@ -849,10 +906,29 @@ struct VODImportView: View {
                     }
                 }
                 .disabled(loading || (mode == 0 ? !url.lowercased().hasPrefix("http") : text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                Button { scanning = true } label: {
+                    Label(L("扫码"), systemImage: "qrcode.viewfinder")
+                }
                 if let e = error { Text(e).font(.footnote).foregroundColor(.orange) }
             }
         }
+        .sheet(isPresented: $scanning) {
+            QRScanSheet(title: L("扫码导入配置")) { s in
+                let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                switch QRPayload.classify(t) {
+                case .vod(let u), .url(let u), .live(let u): mode = 0; url = u
+                case .list(let items): if let u = items.first?.url { mode = 0; url = u }
+                default: mode = 1; text = t
+                }
+                Task { await load() }
+            }
+        }
         .onAppear {
+            if !appliedInitial {
+                appliedInitial = true
+                if !initialURL.isEmpty { mode = 0; url = initialURL; Task { await load() }; return }
+                if !initialText.isEmpty { mode = 1; text = initialText; Task { await load() }; return }
+            }
             if url.isEmpty, let c = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), c.lowercased().hasPrefix("http"), !c.contains(" ") {
                 url = c
             }
@@ -1005,4 +1081,11 @@ struct VODImportView: View {
         liveAdded = s.lives
         summary = s
     }
+}
+
+/// 2.6.0：带地址 / 内容打开 TVBox 配置导入页
+struct VODImportReq: Identifiable {
+    let id = UUID()
+    let url: String
+    let text: String
 }

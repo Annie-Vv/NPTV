@@ -16,7 +16,12 @@ final class Store: ObservableObject {
     @Published var error: String?
     /// 记住每个频道上次能播的线路序号
     @Published var lastRefresh: Date?
-    @Published var preferredLine: [String: Int] = [:] { didSet { save() } }
+    @Published var preferredLine: [String: Int] = [:] { didSet { syncPrefURLs(old: oldValue); save() } }
+    /// 2.6.0：首选线路对应的地址（坏线沉底重排后用它把首选序号对回来；也存起来，下次启动用）
+    private var prefURL: [String: String] = [:]
+    /// 2.6.0：订阅里的原始线路顺序（体检结论变化时从这里重新排）
+    private var rawOrder: [String: [String]] = [:]
+    private var healthDeferred = false
 
     // 播放手势 / 画面 / 预览图设置
     @Published var leftAction: SwipeAction = .brightness { didSet { save() } }
@@ -58,7 +63,7 @@ final class Store: ObservableObject {
     /// 2.5.0：深链 nptv://group 请求首页切到某个分组
     @Published var requestedGroup: String?
     /// 2.5.0：播放器正在用（含画中画）。期间测速排序先记下，关掉播放器后再改线路顺序（换台列表是打开时的快照）
-    var playerBusy = false { didSet { if !playerBusy { applyDeferredOrders() } } }
+    var playerBusy = false { didSet { if !playerBusy { applyDeferredOrders(); if healthDeferred { healthChanged() } } } }
     private var deferredOrders: [String: (order: [String], pref: String?)] = [:]
     /// 2.5.0：节目单的频道名映射（归一化名 / display-name → 频道 id）
     private var epgNames: [String: String] = [:]
@@ -74,6 +79,7 @@ final class Store: ObservableObject {
         Thumbs.shared.enabled = previews
         Thumbs.shared.wifiOnly = previewsWifiOnly
         loaded = true
+        LiveHealth.shared.attach(self)
         // 先用上次缓存，打开就能看；节目单比较大，放到后台解析，不卡启动
         if let id = currentSubID { loadCached(id) }
         LiveNotificationDelegate.install()
@@ -94,6 +100,7 @@ final class Store: ObservableObject {
         }
         favorites = ud.stringArray(forKey: "fav") ?? []
         recents = ud.stringArray(forKey: "recent") ?? []
+        prefURL = (ud.dictionary(forKey: "prefURL26") as? [String: String]) ?? [:]
         preferredLine = (ud.dictionary(forKey: "pref") as? [String: Int]) ?? [:]
         leftAction = SwipeAction(rawValue: ud.string(forKey: "gL") ?? "") ?? .brightness
         midAction = SwipeAction(rawValue: ud.string(forKey: "gM") ?? "") ?? .zap
@@ -164,6 +171,7 @@ final class Store: ObservableObject {
         ud.set(favorites, forKey: "fav")
         ud.set(recents, forKey: "recent")
         ud.set(preferredLine, forKey: "pref")
+        ud.set(prefURL, forKey: "prefURL26")
         ud.set(appearance.rawValue, forKey: "look")
         ud.set(liveActivity, forKey: "live")
         ud.set(backgroundPlay, forKey: "bgPlay")
@@ -412,8 +420,10 @@ final class Store: ObservableObject {
                 }
             }
         }
-        for i in list.indices { list[i].urls = ordered(list[i].name, list[i].urls) }
+        rawOrder = Dictionary(list.map { ($0.name, $0.urls) }, uniquingKeysWith: { a, _ in a })
+        for i in list.indices { list[i].urls = ordered(list[i].name, list[i].urls, keep: prefURL[list[i].name]) }
         channels = list
+        fixPrefIndices()
         epgCache = [:]
         var g: [String] = []
         for c in list where !g.contains(c.group) { g.append(c.group) }
@@ -578,10 +588,60 @@ final class Store: ObservableObject {
     // MARK: 线路测速排序（M7）
 
     /// 按测速结果排列线路（不改变解析结果，只改顺序）
-    private func ordered(_ name: String, _ urls: [String]) -> [String] {
-        guard let ord = lineOrder[name], !ord.isEmpty else { return urls }
-        let known = ord.filter { urls.contains($0) }
-        return known + urls.filter { !known.contains($0) }
+    private func ordered(_ name: String, _ urls: [String], keep: String? = nil) -> [String] {
+        var out = urls
+        if let ord = lineOrder[name], !ord.isEmpty {
+            let known = ord.filter { urls.contains($0) }
+            out = known + urls.filter { !known.contains($0) }
+        }
+        // 2.6.0：体检判定的坏线沉到最后（首选线路不动）
+        let bad = LiveHealth.shared.bad
+        if !bad.isEmpty, out.count > 1 { out = LineHealthLogic.order(out, bad: bad, keep: keep ?? prefURL[name]) }
+        return out
+    }
+
+    /// 2.6.0：首选序号跟着地址走
+    private func syncPrefURLs(old: [String: Int]) {
+        if preferredLine.isEmpty { prefURL = [:]; return }
+        guard !channels.isEmpty else { return }
+        let changed = preferredLine.filter { old[$0.key] != $0.value || prefURL[$0.key] == nil }
+        guard !changed.isEmpty || old.count != preferredLine.count else { return }
+        if !changed.isEmpty {
+            let byName = Dictionary(channels.map { ($0.name, $0.urls) }, uniquingKeysWith: { a, _ in a })
+            for (k, v) in changed {
+                if let urls = byName[k], urls.indices.contains(v) { prefURL[k] = urls[v] }
+            }
+        }
+        for k in old.keys where preferredLine[k] == nil { prefURL[k] = nil }
+    }
+
+    /// 重排后把首选序号对到首选地址的新位置
+    private func fixPrefIndices() {
+        guard !prefURL.isEmpty else { return }
+        var p = preferredLine
+        for c in channels {
+            guard let u = prefURL[c.name], let ni = c.urls.firstIndex(of: u) else { continue }
+            if p[c.name] != ni { p[c.name] = ni }
+        }
+        if p != preferredLine { preferredLine = p }
+    }
+
+    /// 2.6.0：体检结论变了：按原始顺序重新排（播放器打开期间先记着，关掉后再排，换台列表序号要一致）
+    func healthChanged() {
+        if playerBusy { healthDeferred = true; return }
+        healthDeferred = false
+        guard !channels.isEmpty else { return }
+        var list = channels
+        var changed = false
+        for i in list.indices {
+            let base = rawOrder[list[i].name] ?? list[i].urls
+            guard base.count > 1 else { continue }
+            let n = ordered(list[i].name, base, keep: prefURL[list[i].name])
+            if n != list[i].urls { list[i].urls = n; changed = true }
+        }
+        guard changed else { return }
+        channels = list
+        fixPrefIndices()
     }
 
     /// 这个频道的线路有没有被测速排过序
@@ -632,7 +692,7 @@ final class Store: ObservableObject {
     private func reapplyOrder(_ name: String, pref: String?) {
         guard let i = channels.firstIndex(where: { $0.name == name }) else { return }
         var c = channels[i]
-        c.urls = ordered(name, c.urls)
+        c.urls = ordered(name, rawOrder[name] ?? c.urls, keep: pref)
         channels[i] = c
         if let p = pref, let ni = c.urls.firstIndex(of: p) { preferredLine[name] = ni }
     }

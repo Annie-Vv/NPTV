@@ -36,7 +36,7 @@ final class Latency {
     func setHeaders(_ m: [String: [String: String]]) { headerMap = m }
 
     /// 2.5.0：一次测一组线路（并行，最多 6 条同时），返回 地址 → 毫秒（-1 = 失败），结果也写进缓存
-    func measureAll(_ urls: [String], headers: [String: [String: String]] = [:]) async -> [String: Int] {
+    func measureAll(_ urls: [String], headers: [String: [String: String]] = [:], limit: Int = 6) async -> [String: Int] {
         let list = urls.filter { $0.hasPrefix("http") }
         guard !list.isEmpty else { return [:] }
         let s = session
@@ -45,7 +45,7 @@ final class Latency {
         let fixed = hdrs
         let res: [(String, Int, Bool?)] = await withTaskGroup(of: (String, Int, Bool?).self) { g in
             var next = 0
-            while next < list.count && next < 6 {
+            while next < list.count && next < max(limit, 1) {
                 let u = list[next]
                 let h = fixed[u] ?? [:]
                 g.addTask { let r = await Latency.measure(u, session: s, headers: h); return (u, r.ms, r.v6) }

@@ -4,6 +4,7 @@ struct SettingsView: View {
     @EnvironmentObject var store: Store
     @State private var confirmClearRecents = false
     @State private var confirmResetLines = false
+    @AppStorage("hotNow") private var hotNow = true
 
     private var version: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
@@ -26,7 +27,10 @@ struct SettingsView: View {
                         SettingRow(L("播放内核与解码"), "cpu", .red, value: store.kernel.title)
                     }
                     NavigationLink { GestureSettingsView().environmentObject(store) } label: {
-                        SettingRow(L("换台与滑动手势"), "hand.draw.fill", .orange)
+                        SettingRow(L("手势与主题色"), "hand.draw.fill", .orange)
+                    }
+                    NavigationLink { LiveHealthSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("线路自动体检"), "stethoscope", .mint, value: LiveHealth.shared.enabled ? L("开") : L("关"))
                     }
                     NavigationLink { PictureSettingsView().environmentObject(store) } label: {
                         SettingRow(L("画面比例与分辨率"), "aspectratio.fill", .blue,
@@ -51,6 +55,9 @@ struct SettingsView: View {
                     }
                     NavigationLink { LanguageSettingsView().environmentObject(store) } label: {
                         SettingRow(L("语言"), "globe", .blue, value: (AppLanguage(rawValue: store.language) ?? .system).nativeName)
+                    }
+                    Toggle(isOn: $hotNow) {
+                        SettingRow(L("首页“正在热播”"), "flame.fill", .orange)
                     }
                     Toggle(isOn: $store.liveActivity) {
                         SettingRow(L("灵动岛与锁屏实时显示"), "capsule.inset.filled", .pink)
@@ -542,10 +549,12 @@ struct GestureSettingsView: View {
             } header: { Text(L("全屏滑动")) } footer: {
                 Text(L("屏幕分为左、中、右三个区域，以手指开始滑动的位置为准。各区域可以选择相同的操作。默认上滑下一台，打开“反转”后上滑上一台。"))
             }
+            // 2.6.0：横滑 / 双击 / 长按、影视手势、播放器主题色
+            PlayerGestureThemeSection()
         }
         .modifier(ClearList())
         .background(AppBackground())
-        .navigationTitle(L("换台"))
+        .navigationTitle(L("手势与主题"))
         .navigationBarTitleDisplayMode(.inline)
     }
 

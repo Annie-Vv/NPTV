@@ -697,11 +697,19 @@ struct VODPlayerScreen: View {
 
     // 2.5.0 长按倍速（按住画面临时 2× / 3×，松手恢复）
     @AppStorage("vodHoldRate") private var holdRateSetting: Double = 2
+    // 2.6.0：手势自定义 + 截图 / GIF
+    @AppStorage("gVodL") private var gVodL = VODVertical.brightness.rawValue
+    @AppStorage("gVodR") private var gVodR = VODVertical.volume.rawValue
+    @AppStorage("gVodH") private var gVodH = VODHSwipe.seek.rawValue
+    @AppStorage("gVodDouble") private var gVodDouble = VODDoubleTap.pause.rawValue
+    @AppStorage("gVodSeekStep") private var gVodSeekStep = 10
+    @State private var touchX: CGFloat = 0
+    @StateObject private var capture = CaptureSession()
     @GestureState private var touching = false
     @State private var holding = false
     @State private var holdEndedAt = Date.distantPast
-    // 2.5.0 面板：音轨字幕 / 跳过片头片尾 / 投屏
-    enum Panel { case tracks, skip, cast }
+    // 2.5.0 面板：跳过片头片尾 / 投屏
+    enum Panel { case skip, cast }
     @State private var panel: Panel?
     // 2.5.0 iPad：不强制转屏（分屏 / 侧拉也能用），“全屏”只是把播放区铺满窗口
     @State private var padFull = false
@@ -735,6 +743,12 @@ struct VODPlayerScreen: View {
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(land)
+        .sheet(item: $capture.result) { r in CaptureResultSheet(result: r) }
+        .onChange(of: capture.message) { m in
+            guard let m else { return }
+            capture.message = nil
+            session.flash(m)
+        }
         .modifier(LandscapeSystemGestures(on: land))
         .onAppear {
             player.screenVisible = true
@@ -781,16 +795,16 @@ struct VODPlayerScreen: View {
                         .frame(width: fw, height: fh)
                 }
                 .ignoresSafeArea(.container, edges: land ? .all : [])
-                // 外挂字幕（系统 / MPV / KSPlayer / AetherEngine 由 App 绘制；VLC 自己画）
-                if player.overlaySubActive { VODSubtitleOverlay(player: player, landscape: land) }
                 Color.black.opacity(0.001)
                     .contentShape(Rectangle())
-                    .onTapGesture { if !tapSuppressed { toggleControls() } }
-                    .onTapGesture(count: 2) { if !tapSuppressed { player.togglePause(); bump() } }
+                    .modifier(TapGestures(doubleOn: (VODDoubleTap(rawValue: gVodDouble) ?? .pause) != .off,
+                                          single: { if !tapSuppressed { toggleControls() } },
+                                          double: { if !tapSuppressed { vodDoubleTap(size) } }))
                     .gesture(swipe(size))
                     // 2.5.0 长按倍速：按住 0.45 秒（手指不动）开始，松手恢复；和单击 / 双击 / 滑动互不冲突
                     .simultaneousGesture(LongPressGesture(minimumDuration: 0.45, maximumDistance: 10).onEnded { _ in beginHold() })
-                    .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, st, _ in st = true })
+                    .simultaneousGesture(DragGesture(minimumDistance: 0).updating($touching) { _, st, _ in st = true }
+                        .onChanged { v in if touchX != v.startLocation.x { touchX = v.startLocation.x } })
                     .onChange(of: touching) { t in if !t { endHold() } }
                     // 左 / 右按物理位置算，阿拉伯语界面也不翻转
                     .environment(\.layoutDirection, .leftToRight)
@@ -817,6 +831,7 @@ struct VODPlayerScreen: View {
                 if controls { overlay.transition(.opacity) }
                 if let h = hud { hudView(h.icon, h.value, h.text) }
                 if let r = player.holdRate { holdHUD(r) }
+                VStack { CaptureRecordingBadge(session: capture).padding(.top, land ? 54 : 46); Spacer() }
             }
     }
 
@@ -890,6 +905,17 @@ struct VODPlayerScreen: View {
                         .padding(.horizontal, 10).padding(.vertical, 6)
                         .background(Capsule().fill(Color.white.opacity(0.18)))
                 }
+            }
+            // 2.6.0 截图 / GIF 片段
+            StableMenu(key: "capture|\(capture.recording)",
+                       items: [(L("截图"), false, { vodSnapshot(); bump() }),
+                               (L("录 GIF（3 秒）"), false, { vodGIF(3); bump() }),
+                               (L("录 GIF（5 秒）"), false, { vodGIF(5); bump() }),
+                               (L("录 GIF（8 秒）"), false, { vodGIF(8); bump() })],
+                       onOpen: { menuOpened() }) {
+                Image(systemName: "camera.viewfinder").font(.system(size: 13, weight: .semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Capsule().fill(Color.white.opacity(0.18)))
             }
             // 2.5.0 投屏（AirPlay / DLNA）
             Button { openPanel(.cast) } label: {
@@ -971,7 +997,7 @@ struct VODPlayerScreen: View {
                         bump()
                     }
                 })
-                .tint(Color(red: 1, green: 0.3, blue: 0.42))
+                .tint(PlayerTheme.current.color)
                 .disabled(player.duration <= 0)
                 Text(player.duration > 0 ? VODPlayer.timeText(player.duration) : "--:--")
                     .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.8))
@@ -995,9 +1021,8 @@ struct VODPlayerScreen: View {
                     pill(L("自动下一集"), vod.autoNext ? "checkmark.circle.fill" : "circle")
                 }
                 Spacer(minLength: 0)
-                // 2.5.0 睡眠定时 / 音轨字幕 / 跳过片头片尾
+                // 2.5.0 睡眠定时 / 跳过片头片尾
                 VODSleepButton().equatable()
-                Button { openPanel(.tracks) } label: { icon("captions.bubble", 17) }
                 Button { openPanel(.skip) } label: { icon(session.skip.isEmpty ? "forward.end.alt" : "forward.end.alt.fill", 17) }
                 Button {
                     if isPad { withAnimation(.easeOut(duration: 0.22)) { padFull.toggle() } }   // iPad 不转屏，只铺满窗口
@@ -1109,7 +1134,7 @@ struct VODPlayerScreen: View {
                                         .foregroundColor(.white)
                                         .frame(maxWidth: .infinity).padding(.vertical, 9).padding(.horizontal, 4)
                                         .background(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.white.opacity(0.12)))
+                                            .fill(on ? PlayerTheme.current.color : Color.white.opacity(0.12)))
                                 }
                                 .id(i)
                             }
@@ -1184,7 +1209,7 @@ struct VODPlayerScreen: View {
         }
     }
 
-    // MARK: 2.5.0 面板（音轨字幕 / 跳过片头片尾 / 投屏）
+    // MARK: 2.5.0 面板（跳过片头片尾 / 投屏）
 
     private func openPanel(_ p: Panel) {
         withAnimation(.easeOut(duration: 0.22)) {
@@ -1205,7 +1230,6 @@ struct VODPlayerScreen: View {
                 .onTapGesture { closePanel() }
             Group {
                 switch p {
-                case .tracks: VODTracksPanel(player: player, onClose: closePanel, flash: { session.flash($0) })
                 case .skip: VODSkipPanel(session: session, player: player, onClose: closePanel)
                 case .cast: VODCastPanel(session: session, player: player, onClose: closePanel)
                 }
@@ -1222,7 +1246,32 @@ struct VODPlayerScreen: View {
     /// 长按刚松手的一小会儿不响应单击 / 双击（不然松手会顺带弹出 / 收起控制层）
     private var tapSuppressed: Bool { holding || Date().timeIntervalSince(holdEndedAt) < 0.35 }
 
+    // MARK: 2.6.0 双击 / 截图
+
+    private func vodDoubleTap(_ size: CGSize) {
+        switch VODDoubleTap(rawValue: gVodDouble) ?? .pause {
+        case .off: return
+        case .pause: player.togglePause()
+        case .seek:
+            guard player.duration > 0 else { player.togglePause(); bump(); return }
+            let step = Double(max(gVodSeekStep, 1))
+            let back = touchX < size.width / 2
+            player.skip(back ? -step : step)
+            session.flash((back ? "-" : "+") + LF("%@ 秒", "\(Int(step))"))
+        }
+        bump()
+    }
+
+    private func vodSnapshot() {
+        capture.snapshot(grab: { w, done in player.grabFrame(maxWidth: w, done) }, unsupported: player.captureUnsupported)
+    }
+
+    private func vodGIF(_ secs: Double) {
+        capture.recordGIF(seconds: secs, grab: { w, done in player.grabFrame(maxWidth: w, done) }, unsupported: player.captureUnsupported)
+    }
+
     private func beginHold() {
+        guard holdRateSetting > 0 else { return }
         guard !holding, dragKind == nil, !scrubbing, panel == nil else { return }
         guard player.beginHoldRate(holdRateSetting) != nil else { return }
         holding = true
@@ -1267,16 +1316,19 @@ struct VODPlayerScreen: View {
                     guard x > 20, x < size.width - 20 else { return }
                     let dx = abs(v.translation.width), dy = abs(v.translation.height)
                     if dy > dx {
-                        if x < size.width / 2 {
+                        // 2.6.0：左右半边上下滑的功能可在设置里换（亮度 / 音量 / 关闭）
+                        let act = VODVertical(rawValue: x < size.width / 2 ? gVodL : gVodR) ?? .off
+                        if act == .brightness {
                             dragKind = .brightness
                             if origBrightness == nil { origBrightness = UIScreen.main.brightness }
                             dragStartValue = UIScreen.main.brightness
-                        } else {
+                        } else if act == .volume {
                             dragKind = .volume
                             SystemVolume.attach()
                             dragStartValue = CGFloat(SystemVolume.value)
-                        }
+                        } else { return }
                     } else {
+                        guard (VODHSwipe(rawValue: gVodH) ?? .seek) == .seek else { return }
                         guard player.duration > 0, player.errorText == nil else { return }
                         dragKind = .seek
                         dragSeekFrom = player.position
@@ -1471,6 +1523,7 @@ struct VODPlayingInfo: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     header
+                    VODDoubanCard(item: item)
                     if !item.content.isEmpty { description }
                     if !session.lines.isEmpty { lineTabs }
                     episodeGrid
@@ -1551,7 +1604,7 @@ struct VODPlayingInfo: View {
                             .foregroundColor(on ? .white : .primary)
                             .padding(.horizontal, 12).padding(.vertical, 7)
                             .background(Group {
-                                if on { Capsule().fill(Color(red: 0.95, green: 0.25, blue: 0.4)) }
+                                if on { Capsule().fill(PlayerTheme.current.color) }
                                 else { Color.clear.glassBG(.capsule) }
                             })
                         }
@@ -1580,7 +1633,7 @@ struct VODPlayingInfo: View {
                     .foregroundColor(on ? .white : .primary)
                     .frame(maxWidth: .infinity).padding(.vertical, 10).padding(.horizontal, 4)
                     .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(on ? Color(red: 0.95, green: 0.25, blue: 0.4) : Color.primary.opacity(0.07)))
+                        .fill(on ? PlayerTheme.current.color : Color.primary.opacity(0.07)))
                 }
                 .buttonStyle(PressStyle())
                 .id(i)
