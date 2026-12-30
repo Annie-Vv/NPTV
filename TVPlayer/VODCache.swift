@@ -12,6 +12,8 @@ struct VODCachedPage: Codable {
     var pageCount: Int
     var total: Int
     var categories: [VODCategory]
+    /// 2.5.0：type 4 筛选（旧缓存没有这个字段）
+    var filters: [String: [VODFilter]]?
 
     init(_ p: VODPage) {
         items = p.items
@@ -19,6 +21,7 @@ struct VODCachedPage: Codable {
         pageCount = p.pageCount
         total = p.total
         categories = p.categories
+        filters = p.filters.isEmpty ? nil : p.filters
     }
 
     var vodPage: VODPage {
@@ -28,6 +31,7 @@ struct VODCachedPage: Codable {
         p.pageCount = pageCount
         p.total = total
         p.categories = categories
+        p.filters = filters ?? [:]
         return p
     }
 }
@@ -112,7 +116,10 @@ actor VODPageCache {
 
     // MARK: 键
 
-    static func listKey(_ s: VODSource, type: String?, page: Int) -> String { "L|\(s.id.uuidString)|\(s.api)|\(s.ext)|\(type ?? "")|\(page)" }
+    static func listKey(_ s: VODSource, type: String?, page: Int, filters: [String: String] = [:]) -> String {
+        let f = VODFilter.json(filters)
+        return "L|\(s.id.uuidString)|\(s.api)|\(s.ext)|\(type ?? "")|\(page)" + (f.isEmpty ? "" : "|" + f)
+    }
     static func classKey(_ s: VODSource) -> String { "C|\(s.id.uuidString)|\(s.api)|\(s.ext)" }
     static func detailKey(_ s: VODSource, id: String) -> String { "D|\(s.id.uuidString)|\(s.api)|\(s.ext)|\(id)" }
 }

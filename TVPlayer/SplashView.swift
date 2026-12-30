@@ -14,6 +14,12 @@ struct SplashView: View {
             .background(Color(red: 0.03, green: 0.03, blue: 0.09).ignoresSafeArea())
             .opacity(fadeOut ? 0 : 1)
             .onAppear { play() }
+            // 2.5.0：从小组件 / Siri / nptv:// 链接打开时直接跳过启动动画，马上开播
+            .onReceive(DeepLinkCenter.shared.$pending) { url in
+                guard url != nil, showing else { return }
+                fadeOut = true
+                showing = false
+            }
     }
 
     private func play() {

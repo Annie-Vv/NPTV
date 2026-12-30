@@ -31,6 +31,48 @@ final class Latency {
 
     private init() {}
 
+    /// 2.5.0：每条线路要带的请求头（Store 解析订阅后写入），测速时带上，和播放时一致
+    private var headerMap: [String: [String: String]] = [:]
+    func setHeaders(_ m: [String: [String: String]]) { headerMap = m }
+
+    /// 2.5.0：一次测一组线路（并行，最多 6 条同时），返回 地址 → 毫秒（-1 = 失败），结果也写进缓存
+    func measureAll(_ urls: [String], headers: [String: [String: String]] = [:]) async -> [String: Int] {
+        let list = urls.filter { $0.hasPrefix("http") }
+        guard !list.isEmpty else { return [:] }
+        let s = session
+        var hdrs: [String: [String: String]] = [:]
+        for u in list { hdrs[u] = headers[u] ?? headerMap[u] ?? [:] }
+        let fixed = hdrs
+        let res: [(String, Int, Bool?)] = await withTaskGroup(of: (String, Int, Bool?).self) { g in
+            var next = 0
+            while next < list.count && next < 6 {
+                let u = list[next]
+                let h = fixed[u] ?? [:]
+                g.addTask { let r = await Latency.measure(u, session: s, headers: h); return (u, r.ms, r.v6) }
+                next += 1
+            }
+            var out: [(String, Int, Bool?)] = []
+            for await r in g {
+                out.append(r)
+                if next < list.count {
+                    let u = list[next]
+                    let h = fixed[u] ?? [:]
+                    g.addTask { let r = await Latency.measure(u, session: s, headers: h); return (u, r.ms, r.v6) }
+                    next += 1
+                }
+            }
+            return out
+        }
+        var map: [String: Int] = [:]
+        for (u, ms, v6) in res {
+            map[u] = ms
+            results[u] = (ms, Date())
+            if let b = v6 { self.v6[u] = b }
+            changed.send(u)
+        }
+        return map
+    }
+
     /// 缓存里的结果：nil = 还没测；-1 = 超时；其他 = 毫秒
     func value(_ url: String) -> Int? { results[url]?.ms }
 
@@ -71,8 +113,9 @@ final class Latency {
             if running.contains(u) { continue }
             running.insert(u)
             let s = session
+            let h = headerMap[u] ?? [:]
             Task { [weak self] in
-                let r = await Self.measure(u, session: s)
+                let r = await Self.measure(u, session: s, headers: h)
                 self?.finish(u, r.ms, r.v6)
             }
         }
@@ -86,10 +129,11 @@ final class Latency {
         pump()
     }
 
-    private nonisolated static func measure(_ s: String, session: URLSession) async -> (ms: Int, v6: Bool?) {
+    private nonisolated static func measure(_ s: String, session: URLSession, headers: [String: String] = [:]) async -> (ms: Int, v6: Bool?) {
         guard let u = URL(string: s) ?? URL(string: s.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? s) else { return (-1, nil) }
         var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5)
         req.setValue("Mozilla/5.0 (iPhone) TVPlayer", forHTTPHeaderField: "User-Agent")
+        for (k, v) in headers where !v.isEmpty { req.setValue(v, forHTTPHeaderField: k) }
         let catcher = MetricsCatcher()
         let t0 = Date()
         do {

@@ -24,7 +24,7 @@ enum VODService {
         c.waitsForConnectivity = false
         c.allowsExpensiveNetworkAccess = true
         c.allowsConstrainedNetworkAccess = true
-        c.multipathServiceType = .handover
+        // 2.5.0：不设 multipathServiceType——自签 / 侧载证书没有 Multipath 授权
         return URLSession(configuration: c)
     }()
 
@@ -164,6 +164,14 @@ enum VODService {
     private static func page(_ s: VODSource, _ url: URL?, timeout: TimeInterval = 12,
                              headers: [String: String] = [:], mode: PageMode = .browse) async throws -> VODPage {
         guard let base = url else { throw VODError.badURL }
+        // 2.5.0：站点 header 每次请求都带上（调用方显式给的优先）；站点 timeout 覆盖默认超时
+        let headers = s.headers.merging(headers) { _, b in b }
+        let timeout = s.requestTimeout(timeout)
+        // 2.5.0：配置 hosts 映射到的主机：直接走 DoH-IP 通道（按映射 IP 连，SNI / Host 仍是原主机名）
+        if mode != .doh, VODConfigExtras.hostMap().lookup(base.host) != nil {
+            do { return try await dohPage(s, base, timeout: timeout) }
+            catch { VODLog.w("接口", "\(s.name)：hosts 映射通道失败（\(describe(error))），按常规通道") }
+        }
         // 起始通道：alt/web 轮直接翻转；其余先用持久化记忆（重启后 http 主机直通，不再先超时）
         var start = base
         var startUA: String? = nil
@@ -360,31 +368,47 @@ enum VODService {
 
     /// 分类（ac=list）。有的接口分类列表很慢，失败时返回空数组，界面照样能看“最新”
     static func categories(_ s: VODSource) async throws -> [VODCategory] {
+        try await home(s).categories
+    }
+
+    /// 2.5.0：分类 + type 4 筛选条件（首页 filters）。站点 categories 只保留列出的分类、按列出顺序
+    static func home(_ s: VODSource) async throws -> (categories: [VODCategory], filters: [String: [VODFilter]]) {
         let p = try await page(s, CMSAPI.classURL(s))
-        if !p.categories.isEmpty {
+        let cats = VODCategoryFilter.apply(p.categories, names: s.categories)
+        if !cats.isEmpty {
             var c = VODPage()
-            c.categories = p.categories
+            c.categories = cats
+            c.filters = p.filters
             await VODPageCache.shared.put(VODPageCache.classKey(s), c)
         }
-        return p.categories
+        return (cats, p.filters)
+    }
+
+    /// 缓存里的筛选条件（不请求网络）
+    static func cachedFilters(_ s: VODSource) async -> [String: [VODFilter]] {
+        await VODPageCache.shared.get(VODPageCache.classKey(s))?.page.filters ?? [:]
     }
 
     /// 某个分类的某一页（type = nil：全部最新）。成功的结果写进缓存
-    static func list(_ s: VODSource, type: String?, page pg: Int, timeout: TimeInterval = 12) async throws -> VODPage {
-        let p = try await page(s, CMSAPI.listURL(s, type: type, page: pg), timeout: timeout)
-        if !p.items.isEmpty { await VODPageCache.shared.put(VODPageCache.listKey(s, type: type, page: pg), p) }
+    static func list(_ s: VODSource, type: String?, page pg: Int, timeout: TimeInterval = 12,
+                     filters: [String: String] = [:]) async throws -> VODPage {
+        let p = try await page(s, CMSAPI.listURL(s, type: type, page: pg, filters: filters), timeout: timeout)
+        if !p.items.isEmpty || !p.filters.isEmpty {
+            await VODPageCache.shared.put(VODPageCache.listKey(s, type: type, page: pg, filters: filters), p)
+        }
         return p
     }
 
     // MARK: 缓存（不请求网络）
 
-    static func cachedList(_ s: VODSource, type: String?, page pg: Int) async -> (page: VODPage, age: TimeInterval)? {
-        await VODPageCache.shared.get(VODPageCache.listKey(s, type: type, page: pg))
+    static func cachedList(_ s: VODSource, type: String?, page pg: Int,
+                           filters: [String: String] = [:]) async -> (page: VODPage, age: TimeInterval)? {
+        await VODPageCache.shared.get(VODPageCache.listKey(s, type: type, page: pg, filters: filters))
     }
 
     static func cachedCategories(_ s: VODSource) async -> (categories: [VODCategory], age: TimeInterval)? {
         guard let c = await VODPageCache.shared.get(VODPageCache.classKey(s)), !c.page.categories.isEmpty else { return nil }
-        return (c.page.categories, c.age)
+        return (VODCategoryFilter.apply(c.page.categories, names: s.categories), c.age)
     }
 
     static func cachedDetail(_ s: VODSource, id: String) async -> (item: VODItem, age: TimeInterval)? {
@@ -665,7 +689,9 @@ enum VODService {
                         g.addTask {
                             let t0 = Date()
                             do {
-                                let p = try await withTimeout(timeout + 0.5) { try await search(s, keyword: keyword, timeout: timeout, mode: .browseAlt) }
+                                // 2.5.0：站点 timeout 优先
+                                let to = s.requestTimeout(timeout)
+                                let p = try await withTimeout(to + 0.5) { try await search(s, keyword: keyword, timeout: to, mode: .browseAlt) }
                                 return SearchHit(source: s, items: p.items, error: nil, ms: Int(Date().timeIntervalSince(t0) * 1000))
                             } catch VODError.noSearch {
                                 return SearchHit(source: s, items: [], error: nil, ms: Int(Date().timeIntervalSince(t0) * 1000), unsupported: true)
@@ -710,19 +736,25 @@ enum VODService {
     static func resolve(_ raw: String, parses: [VODParse], source: VODSource? = nil, flag: String = "",
                         timeout: TimeInterval = 8) async -> Resolved {
         var url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        var extra: [String: String] = [:]
+        // 2.5.0：站点 header 同时作为播放请求头（爬虫 play 返回的 header 优先）
+        var extra: [String: String] = source?.headers ?? [:]
+        let timeout = source?.requestTimeout(timeout) ?? timeout
         if let s = source, s.isT4 {
             guard let r = await t4Play(s, id: url, flag: flag, timeout: timeout) else {
                 VODLog.e("地址", "远程爬虫没有返回播放地址：\(s.name) · \(flag) · \(VODLog.short(url))")
                 return .failed(L("远程爬虫没有返回播放地址"))
             }
             url = r.url
-            extra = r.header
+            extra = s.headers.merging(r.header) { _, b in b }
             if !r.parse {
                 // parse = 0：直接播放（不管扩展名）。不在这里等预检：m3u8 由预解析取播放列表时判断，其他格式边播边预检
                 return .media(VODPlayable(url: url, headers: VODPreflight.headers(referer: nil, extra: extra), verified: false))
             }
             VODLog.i("地址", "远程爬虫要求解析：\(VODLog.short(url))")
+        }
+        // 2.5.0：站点 playUrl（TVBox 语义：有 playUrl 时一律交给它，不先判断直链）
+        if let s = source, !s.isT4, !s.playUrl.trimmingCharacters(in: .whitespaces).isEmpty {
+            return await viaPlayUrl(url, source: s, parses: parses, extra: extra, timeout: timeout)
         }
         if MediaURL.looksLikeMedia(url) {
             guard StreamProto.isHTTP(url) else {
@@ -787,6 +819,43 @@ enum VODService {
         if let r = await viaParses(url, parses: enabled, extra: extra, flag: flag) { return .media(r) }
         VODLog.e("地址", "无法取得可播放地址：\(VODLog.short(url))")
         return .failed(L("此集需要解析，已尝试的解析接口都没能取到播放地址"))
+    }
+
+    /// 2.5.0：站点 playUrl（照 TVBox）：
+    /// - "json:前缀"：JSON 解析接口，请求 前缀+地址，取返回的 url
+    /// - "parse:名称"：用这个名字的解析接口
+    /// - 其他：前缀+地址 当播放页（是媒体就直接播；否则探测页面里的视频地址，再不行网页嗅探）
+    private static func viaPlayUrl(_ url: String, source s: VODSource, parses: [VODParse], extra: [String: String],
+                                   timeout: TimeInterval) async -> Resolved {
+        let pu = s.playUrl.trimmingCharacters(in: .whitespaces)
+        let h = VODPreflight.headers(referer: nil, extra: extra)
+        if pu.lowercased().hasPrefix("json:") {
+            let full = String(pu.dropFirst(5)) + url
+            VODLog.i("地址", "站点 playUrl（JSON 解析）：\(VODLog.short(full))")
+            guard let u = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full),
+                  let r = try? await viaParse(u, timeout: min(max(timeout, 6), 15), headers: s.headers) else {
+                return .failed(L("站点 playUrl 解析没有返回播放地址"))
+            }
+            return .media(VODPlayable(url: r, headers: h, verified: false))
+        }
+        if pu.lowercased().hasPrefix("parse:") {
+            let name = String(pu.dropFirst(6)).trimmingCharacters(in: .whitespaces)
+            let named = parses.filter { $0.name == name }
+            VODLog.i("地址", "站点 playUrl 指定解析接口「\(name)」\(named.isEmpty ? "（没有这个解析接口，改用全部）" : "")")
+            let pool = (named.isEmpty ? parses : named).filter { $0.enabled || !named.isEmpty }
+            if let r = await viaParses(url, parses: pool, extra: extra, flag: "") { return .media(r) }
+            return .failed(L("此集需要解析，已尝试的解析接口都没能取到播放地址"))
+        }
+        let full = pu + url
+        VODLog.i("地址", "站点 playUrl：\(VODLog.short(full))")
+        if MediaURL.looksLikeMedia(full) { return .media(VODPlayable(url: full, headers: h, verified: false)) }
+        if let u = URL(string: full) ?? URL(string: full.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? full) {
+            if let r = try? await probe(u, extra: extra, timeout: min(max(timeout, 5), 10)) { return .media(r) }
+        }
+        if let r = await VODSniff.sniff(page: full, headers: h, click: "") {
+            return .media(VODPlayable(url: r, headers: h, verified: false))
+        }
+        return .failed(L("页面里没找到能播放的视频地址"))
     }
 
     /// 解析接口竞速（照 TVBox/映匣逻辑）：flag 写了本线路的独占，否则全部上；
@@ -957,7 +1026,7 @@ enum VODService {
     static func t4Play(_ s: VODSource, id: String, flag: String, timeout: TimeInterval) async -> T4Play? {
         guard let u = CMSAPI.playURL(s, id: id, flag: flag) else { return nil }
         do {
-            let (d, _) = try await get(u, timeout: timeout)
+            let (d, _) = try await get(u, timeout: s.requestTimeout(timeout), headers: s.headers)
             guard let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
                 VODLog.e("地址", "远程爬虫播放接口返回的不是 JSON：\(VODLog.preview(d))")
                 return nil
@@ -1041,6 +1110,15 @@ enum VODService {
     }
 
     /// 下载 TVBox 配置
+    /// 2.5.0：下载并解析配置（支持「地址;pk;密钥」），供导入页和配置订阅同步共用
+    static func loadConfig(_ raw: String) async throws -> TVBoxImport {
+        let (u, key) = TVBoxConfig.splitKey(raw)
+        guard let url = URL(string: u), u.lowercased().hasPrefix("http") else { throw VODError.badURL }
+        let d = try await fetchConfig(url)
+        let r = try TVBoxConfig.parse(d, base: url, key: key)
+        return await verifySalvaged(r)
+    }
+
     static func fetchConfig(_ url: URL) async throws -> Data {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         // 很多配置站只认 TVBox 的 okhttp UA

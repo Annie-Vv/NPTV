@@ -109,8 +109,10 @@ enum OfficialSite {
     ]
 
     /// 线路 flag 是不是 VIP 线路（和 TVBox 一样按 flag 全名匹配，不分大小写）
+    /// 2.5.0：再加上已导入配置根级 flags 里的线路名（和 TVBox 一样，配置的 flags 决定哪些线路走解析）
     static func isVIPFlag(_ flag: String) -> Bool {
-        vipFlags.contains(flag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        let f = flag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return vipFlags.contains(f) || VODConfigExtras.flags().contains(f)
     }
 
     static func matches(_ url: String) -> Bool {

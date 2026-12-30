@@ -14,9 +14,28 @@ final class Thumbs {
     let changed = PassthroughSubject<String, Never>()
     var enabled = true
     var wifiOnly = true
-    var paused = false { didSet { if !paused { refreshVisible() } else { queue.removeAll(); background.removeAll() } } }
+    /// 播放时暂停：排队的清空，正在截图的后台连接也立即断开（不和正在起播的频道抢带宽）
+    var paused = false {
+        didSet {
+            if !paused { refreshVisible(); return }
+            queue.removeAll()
+            background.removeAll()
+            cancelRunning()
+        }
+    }
 
-    private var mem: [String: UIImage] = [:]
+    /// 内存缓存有上限（约 24 MB，按位图字节算），收到内存警告全部清掉；手机里的缓存不受影响
+    private let mem: NSCache<NSString, UIImage> = {
+        let c = NSCache<NSString, UIImage>()
+        c.totalCostLimit = 24 * 1024 * 1024
+        c.countLimit = 400
+        return c
+    }()
+    /// 内存里有图的频道名（NSCache 不能遍历；清理时用来通知卡片）
+    private var memNames = Set<String>()
+    private var memoryObserver: NSObjectProtocol?
+    /// 预览图最大宽度（和 VLC 截图一样 480）
+    nonisolated static let maxWidth: CGFloat = 480
     private var loading = Set<String>()
     private var stamps: [String: Date] = [:]
     private var queue: [(name: String, url: String)] = []
@@ -56,6 +75,54 @@ final class Thumbs {
             }
         }()
         for (n, t) in found { stamps[n] = t }
+        memoryObserver = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification,
+                                                                object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.dropMemory() }
+        }
+    }
+
+    /// 内存警告：清掉内存里的预览图（卡片之后从手机缓存重新读）
+    private func dropMemory() {
+        mem.removeAllObjects()
+        memNames.removeAll()
+    }
+
+    private func memGet(_ name: String) -> UIImage? { mem.object(forKey: name as NSString) }
+
+    private func memSet(_ name: String, _ img: UIImage) {
+        mem.setObject(img, forKey: name as NSString, cost: Self.cost(img))
+        memNames.insert(name)
+    }
+
+    /// 解码后的位图字节数
+    nonisolated private static func cost(_ img: UIImage) -> Int {
+        if let cg = img.cgImage { return max(cg.bytesPerRow * cg.height, 1) }
+        let s = img.size, sc = img.scale
+        return max(Int(s.width * sc * s.height * sc * 4), 1)
+    }
+
+    /// 缩到最大 480 宽（MPV / KSPlayer / AetherEngine 截的是原画，1080p 一张约 8 MB 位图、4K 约 33 MB）
+    nonisolated static func downscaled(_ img: UIImage) -> UIImage {
+        // 只用 CoreGraphics：后台线程安全
+        guard let cg = img.cgImage, cg.width > Int(maxWidth), cg.height > 0 else { return img }
+        let w = Int(maxWidth)
+        let h = max(1, Int((maxWidth * CGFloat(cg.height) / CGFloat(cg.width)).rounded()))
+        guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return img }
+        ctx.interpolationQuality = .medium
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let out = ctx.makeImage() else { return img }
+        return UIImage(cgImage: out)
+    }
+
+    /// 停掉正在跑的截图（播放器在后台回收），不当作失败
+    private func cancelRunning() {
+        let running = Array(jobs.values)
+        jobs.removeAll()
+        inflight.removeAll()
+        for j in running { j.cancel() }
     }
 
     private nonisolated static func file(_ name: String) -> URL {
@@ -64,17 +131,18 @@ final class Thumbs {
     }
 
     /// 内存里已有的图（不读磁盘）
-    func cached(_ name: String) -> UIImage? { mem[name] }
+    func cached(_ name: String) -> UIImage? { memGet(name) }
 
     /// 后台读手机里缓存的图，读好后通知卡片
     func load(_ name: String) {
-        guard mem[name] == nil, !loading.contains(name) else { return }
+        guard memGet(name) == nil, !loading.contains(name) else { return }
         loading.insert(name)
         Task.detached(priority: .utility) {
-            let img = UIImage(contentsOfFile: Self.file(name).path).flatMap { $0.preparingForDisplay() ?? $0 }
+            // 旧版本存过原画尺寸的图：读出来也先缩到 480 宽
+            let img = UIImage(contentsOfFile: Self.file(name).path).map { Self.downscaled($0) }.flatMap { $0.preparingForDisplay() ?? $0 }
             await MainActor.run {
                 self.loading.remove(name)
-                if let i = img, self.mem[name] == nil { self.mem[name] = i; self.changed.send(name) }
+                if let i = img, self.memGet(name) == nil { self.memSet(name, i); self.changed.send(name) }
             }
         }
     }
@@ -82,10 +150,11 @@ final class Thumbs {
     func put(_ name: String, _ img: UIImage) {
         stamps[name] = Date()
         Task.detached(priority: .utility) {
-            let ready = img.preparingForDisplay() ?? img
-            if let d = img.jpegData(compressionQuality: 0.7) { try? d.write(to: Self.file(name)) }
+            let small = Self.downscaled(img)
+            let ready = small.preparingForDisplay() ?? small
+            if let d = small.jpegData(compressionQuality: 0.7) { try? d.write(to: Self.file(name)) }
             await MainActor.run {
-                self.mem[name] = ready
+                self.memSet(name, ready)
                 self.changed.send(name)
             }
         }
@@ -97,8 +166,8 @@ final class Thumbs {
 
     /// 删掉所有预览图（内存 + 手机里的），卡片会回到显示台标，之后重新截图
     func clearAll() {
-        let names = Array(mem.keys)
-        mem.removeAll()
+        let names = Array(memNames)
+        dropMemory()
         stamps.removeAll()
         queue.removeAll()
         background.removeAll()
@@ -203,6 +272,12 @@ final class SnapJob {
             player.saveVideoSnapshot(at: path, withWidth: 480, andHeight: 0)
         }
         if requested, let i = UIImage(contentsOfFile: path), i.size.width > 0 { finish(i) }
+    }
+
+    /// 取消：马上断开（后台回收），不回调
+    func cancel() {
+        done = nil
+        finish(nil)
     }
 
     private func finish(_ img: UIImage?) {

@@ -62,13 +62,41 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var onAdSkipped: ((Int) -> Void)?
     /// 锁屏封面
     var artwork: UIImage? { didSet { lastNowPlaying = "" } }
+    /// 2.5.0 播到片尾（跳过片尾设置）：VODPlayback 决定下一集 / 睡眠定时“本集结束后停”
+    var onOutro: (() -> Void)?
+    /// 2.5.0 跳过片尾：离结尾多少秒算这一集结束（0 = 不跳）。每次起播由 VODPlayback 设置
+    var outroSeconds: Double = 0
+    private var outroFired = false
+    /// 2.5.0 从画中画小窗点“还原”（播放页已关掉时由 VODPlayback 重新打开播放页）
+    var onPiPRestore: (() -> Void)?
+    /// 2.5.0 小窗关掉了（不是点“还原”）：播放页已关掉时由 VODPlayback 停止播放
+    var onPiPClosed: (() -> Void)?
+    /// 从小窗点了“还原”（紧接着的“小窗已关闭”不算用户关小窗）
+    private var restoringFromPiP = false
+    /// 2.5.0 播放页正在显示（画中画中关掉播放页后为 false）
+    var screenVisible = false
+    /// 2.5.0 睡眠定时到点停下了（错误面板只显示“继续播放”）
+    @Published private(set) var sleptStop = false
+    /// 2.5.0 长按倍速：按住期间的临时倍速（nil = 没按）。不改 rate（菜单里的倍速、下次起播的倍速不变）
+    @Published private(set) var holdRate: Double?
+    /// 实际给内核的倍速
+    var effectiveRate: Double { holdRate ?? rate }
+    /// 2.5.0 字幕：延迟（秒，正数 = 字幕晚出）和字号（1 = 默认）——换集保留，换内核时重新应用
+    @Published var subDelay: Double = 0
+    @Published var subScale: Double = 1
+    /// 2.5.0 外挂字幕（这一集）：本地文件 + 解析好的字幕；VLC / MPV 交给内核渲染，其他内核画在画面上
+    @Published var externalSub: VODExternalSub?
+    /// 外挂字幕已交给当前内核（每次起播重置）
+    var externalSubAttached = false
+    private var sleepObs: NSObjectProtocol?
 
     let videoView = UIView()
     private let vlcView = UIView()
     private let sysView = PlayerLayerView(frame: .zero)
-    private var vlc = VLCMediaPlayer()
+    /// 2.5.0：音轨 / 字幕（VODPlayTracks.swift 里的扩展）要读当前 VLC / 系统播放器，所以对本模块只读开放
+    private(set) var vlc = VLCMediaPlayer()
     private var holder = UIView()
-    private var sys: AVPlayer?
+    private(set) var sys: AVPlayer?
     private var sysObs: [NSKeyValueObservation] = []
     /// 系统内核：起播时 AVPlayer 的“防卡顿等待”已经提前结束过一次（每次起播最多一次）
     private var sysHoldCut = false
@@ -144,7 +172,12 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pipView.isHidden = true
         pipView.displayLayer.videoGravity = .resizeAspect
         pip.onActive = { [weak self] on in self?.pipChanged(on) }
-        pip.onRestore = { VODLog.i("画中画", "从小窗还原到播放页") }
+        pip.onRestore = { [weak self] in
+            VODLog.i("画中画", "从小窗还原到播放页")
+            guard let self = self else { return }
+            self.restoringFromPiP = true
+            self.onPiPRestore?()
+        }
         pip.onSetPlaying = { [weak self] play in
             guard let self = self, self.active else { return }
             if play { self.resume() } else { self.pause() }
@@ -155,6 +188,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         holder = makeHolder()
         vlc.drawable = holder
         vlc.delegate = self
+        // 2.5.0 睡眠定时到点：暂停并停下内核（VLC 照旧后台回收），关掉小窗
+        sleepObs = NotificationCenter.default.addObserver(forName: .nptvSleepTimerFired, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sleepTimerFired() }
+        }
     }
 
     private func makeHolder() -> UIView {
@@ -191,8 +228,12 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 播放一个地址。start：从第几秒开始（续播）
     func play(_ s: String, title t: String, subtitle sub: String, start: Double,
               headers h: [String: String] = [:], verified v: Bool = false,
-              fallback fb: VODPlayable? = nil, ads a: [VODAdRange] = []) {
+              fallback fb: VODPlayable? = nil, ads a: [VODAdRange] = [], only: Core? = nil) {
         stopLive?()
+        noteEpisode(t, sub)
+        outroFired = false
+        sleptStop = false
+        if holdRate != nil { holdRate = nil }
         headers = h
         verified = v
         fallback = fb
@@ -224,7 +265,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // 小窗里播下一集 / 换线路：继续交出画面，小窗不断
         if !pipActive { pipTapWanted = false }
         tried = []
-        chain = makeChain(s)
+        chain = only.map { [$0] } ?? makeChain(s)
         // 小窗里换集 / 换线路：MPV / KSPlayer / AetherEngine 没有画中画，这一集用 VLC（和直播画中画时一样）
         if pipActive, let f = chain.first, f == .mpv || f == .ks || f == .aether {
             VODLog.i("画中画", "小窗中：\(Self.coreName(f)) 没有画中画，这一集用 VLC")
@@ -253,11 +294,13 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 内核顺序：首选 → VLC → 系统（HTTP）→ MPV → KSPlayer
     private func makeChain(_ s: String) -> [Core] {
         let http = StreamProto.isHTTP(s)
+        // 2.5.0 离线下载的本地文件：系统内核能直接播本地 MP4 / MOV（本地 m3u8 不行，VODPlayback 会先问用户换 VLC）
+        let localSys = Self.isLocalFile(s) && !Self.isLocalHLS(s) && Self.systemFriendly(s)
         let first: Core
         switch store?.kernel ?? .auto {
-        case .auto: first = http && Self.systemFriendly(s) ? .system : .vlc
+        case .auto: first = (http || localSys) && Self.systemFriendly(s) ? .system : .vlc
         case .vlc: first = .vlc
-        case .system: first = http ? .system : .vlc
+        case .system: first = http || localSys ? .system : .vlc
         case .mpv: first = MPVEngine.available ? .mpv : .vlc
         case .aether: first = http && AetherKernel.vodAvailable ? .aether : .vlc
         case .ks: first = KSEngine.available ? .ks : .vlc
@@ -270,13 +313,20 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let http = StreamProto.isHTTP(s)
         var c: [Core] = makeChain(s)
         var rest: [Core] = [.vlc]
-        if http { rest.append(.system) }
+        if http || (Self.isLocalFile(s) && !Self.isLocalHLS(s) && Self.systemFriendly(s)) { rest.append(.system) }
         if MPVEngine.available { rest.append(.mpv) }
         if KSEngine.available { rest.append(.ks) }
         // AetherEngine（iOS 17.4+，只支持 HTTP / HTTPS）：没选它时排在最后，菜单里也能手动选
         if http, AetherKernel.vodAvailable { rest.append(.aether) }
         for x in rest where !c.contains(x) { c.append(x) }
         return c
+    }
+
+    /// 本地文件（离线下载）
+    static func isLocalFile(_ s: String) -> Bool { s.lowercased().hasPrefix("file://") }
+    /// 本地 m3u8（离线下载的 HLS）：系统内核 / AetherEngine 播不了本地 HLS
+    static func isLocalHLS(_ s: String) -> Bool {
+        isLocalFile(s) && ((URL(string: s)?.path ?? s).lowercased().hasSuffix(".m3u8"))
     }
 
     /// 系统内核能直接播的：HLS、MP4 / MOV / M4V
@@ -316,6 +366,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         engineLastPos = 0
         startedAt = Date()
         lastProgress = Date()
+        externalSubAttached = false
         setPlaying(false)
         setBuffering(true)
         setVideoSize(.zero)
@@ -476,6 +527,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // 预检 / 远程爬虫给的请求头：VLC 只支持 Referer 和 User-Agent
         if let ua = header("User-Agent") { opts["http-user-agent"] = ua }
         if let ref = header("Referer") { opts["http-referrer"] = ref }
+        // 2.5.0 字幕大小（百分比，100 = 默认）：VLC 只能在起播时设
+        if abs(subScale - 1) > 0.01 { opts["sub-text-scale"] = Int((subScale * 100).rounded()) }
         let mh = store?.maxRes.height ?? -1
         opts["preferred-resolution"] = mh
         if mh > 0 { opts["adaptive-maxheight"] = mh }
@@ -562,7 +615,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         p.allowsExternalPlayback = true
         p.usesExternalPlaybackWhileExternalScreenIsActive = true
         p.automaticallyWaitsToMinimizeStalling = true
-        if #available(iOS 16.0, *) { p.defaultRate = Float(rate) }
+        if #available(iOS 16.0, *) { p.defaultRate = Float(effectiveRate) }
         sys = p
         sysHoldCut = false
         sysView.playerLayer.player = p
@@ -613,7 +666,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             },
         ]
         p.play()
-        if rate != 1 { p.rate = Float(rate) }
+        if effectiveRate != 1 { p.rate = Float(effectiveRate) }
+        applySystemSubtitleStyle()
     }
 
     /// 起播时 AVPlayer 已经缓冲了画面，却还在“防卡顿等待”（toMinimizeStalls）里按住不放：缓冲够 2 秒就用
@@ -634,7 +688,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard ahead >= 2 else { return }
         sysHoldCut = true
         VODLog.i("起播", "系统内核已缓冲 \(String(format: "%.1f", ahead)) 秒，不再等系统的防卡顿估算，直接开播")
-        p.playImmediately(atRate: Float(rate))
+        p.playImmediately(atRate: Float(effectiveRate))
     }
 
     private func sysStatus(_ st: AVPlayerItem.Status, raw: String, start: Double) {
@@ -677,7 +731,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         e.onEvent = { [weak self] ev in self?.mpvEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
-               aspect: nil, start: pendingStart, vod: true, speed: rate, headers: headers)
+               aspect: nil, start: pendingStart, vod: true, speed: effectiveRate, headers: headers)
     }
 
     private func mpvEvent(_ ev: MPVEvent, raw: String) {
@@ -701,7 +755,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         e.onEvent = { [weak self] ev in self?.ksEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
-               aspect: nil, start: pendingStart, vod: true, speed: rate, headers: headers)
+               aspect: nil, start: pendingStart, vod: true, speed: effectiveRate, headers: headers)
     }
 
     /// 内核给的错误文字 → 日志里的“：xxx”
@@ -734,8 +788,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         attach(e.view)
         e.onEvent = { [weak self] ev in self?.aetherEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
-        e.loadVOD(raw, muted: !audioGateOpen, headers: headers, start: pendingStart, speed: rate)
-        if rate > e.maxSpeed { VODLog.w("播放", "AetherEngine 当前最高 \(e.maxSpeed)×，倍速按最高处理") }
+        e.loadVOD(raw, muted: !audioGateOpen, headers: headers, start: pendingStart, speed: min(effectiveRate, e.maxSpeed))
+        if effectiveRate > e.maxSpeed { VODLog.w("播放", "AetherEngine 当前最高 \(e.maxSpeed)×，倍速按最高处理") }
     }
 
     private func aetherEvent(_ ev: AetherEvent, raw: String) {
@@ -877,6 +931,18 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 onAdSkipped?(max(1, Int((a.end - pos).rounded())))
                 return
             }
+            // 2.5.0 跳过片尾：播到“总长 − 片尾秒数”就当这一集结束（往回拖到片尾之前会重新生效）
+            if outroSeconds > 0, duration > outroSeconds + 60, pos > 0, seekHold == nil {
+                let at = duration - outroSeconds
+                if !outroFired, pos >= at {
+                    outroFired = true
+                    VODLog.i("片尾", "到片尾 \(Self.timeText(at))（片尾 \(Int(outroSeconds)) 秒），结束这一集")
+                    if duration > 0 { onProgress?(duration, duration) }
+                    onOutro?()
+                    return
+                }
+                if outroFired, pos < at - 5 { outroFired = false }
+            }
             // 内核自己停着（来电等打断、外部暂停）：不算卡顿；播放键跟着真实状态显示“播放”
             if engineHeld {
                 lastProgress = Date()
@@ -912,6 +978,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
             setPlaying(true)
             setBuffering(false)
             applyRate()
+            applySubtitlesOnStart()
             pushNowPlaying(force: true)
         } else if !isPlaying {
             setPlaying(true)
@@ -1015,6 +1082,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 地址解析失败等：显示提示（不起播）
     func showError(_ msg: String, title t: String, subtitle sub: String) {
         VODLog.e("播放", "\(t) \(sub)：\(msg)")
+        noteEpisode(t, sub)
         headers = [:]
         verified = false
         ads = []
@@ -1030,8 +1098,16 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         setBuffering(false)
     }
 
+    /// 换了一集（不是同一集换线路）：外挂字幕属于上一集，去掉
+    private func noteEpisode(_ t: String, _ sub: String) {
+        guard title != t || subtitle != sub else { return }
+        if externalSub != nil { externalSub = nil; VODLog.i("字幕", "换集，去掉外挂字幕") }
+    }
+
     /// 准备中（正在解析地址）
     func preparing(title t: String, subtitle sub: String) {
+        noteEpisode(t, sub)
+        sleptStop = false
         stopLive?()
         VODPlayer.ownsEngines = true
         teardown()
@@ -1128,6 +1204,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if played || position > 0 { pendingStart = position }
         reconnects = 0
         errorText = nil
+        sleptStop = false
         tried = [c]
         chain = [c]
         start(c, s)
@@ -1136,8 +1213,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 出错后重试：所有内核从头再试一遍（从出错位置继续）
     func retry() {
         guard let s = url else { return }
-        VODLog.i("播放", "手动重试")
+        VODLog.i("播放", sleptStop ? "睡眠定时后继续播放" : "手动重试")
         pendingStart = position
+        sleptStop = false
         errorText = nil
         reconnects = 0
         tried = []
@@ -1152,7 +1230,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     private func applyRate() {
-        let r = Float(rate)
+        let r = Float(effectiveRate)
         switch core {
         case .vlc: if vlc.media != nil, vlc.rate != r { vlc.rate = r }
         case .system:
@@ -1160,14 +1238,49 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                 if #available(iOS 16.0, *) { p.defaultRate = r }
                 if p.rate > 0, p.rate != r { p.rate = r }
             }
-        case .mpv: MPVEngine.existing?.setSpeed(rate)
-        case .aether: AetherKernel.existing?.setSpeed(rate)
-        case .ks: KSEngine.existing?.setSpeed(rate)
+        case .mpv: MPVEngine.existing?.setSpeed(effectiveRate)
+        case .aether:
+            if let e = AetherKernel.existing { e.setSpeed(min(effectiveRate, e.maxSpeed)) }
+        case .ks: KSEngine.existing?.setSpeed(effectiveRate)
         }
     }
 
+    // MARK: 2.5.0 长按倍速（按住临时加速，松手恢复；和 B 站 / 腾讯视频一样）
+
+    /// 长按倍速能不能用（起播后、没出错、没暂停）
+    var canHoldRate: Bool { active && played && errorText == nil && !userPaused }
+
+    /// 开始长按倍速。返回实际倍速（AetherEngine 有上限）；nil = 现在不能用
+    @discardableResult
+    func beginHoldRate(_ r: Double) -> Double? {
+        guard canHoldRate else { return nil }
+        var x = r
+        if core == .aether, let e = AetherKernel.existing { x = min(x, e.maxSpeed) }
+        guard x > rate + 0.01 else { return nil }
+        holdRate = x
+        applyRate()
+        VODLog.i("倍速", "长按 \(Self.rateLabel(x)) 快进（\(Self.coreName(core))）")
+        return x
+    }
+
+    /// 松手：恢复原来的倍速
+    func endHoldRate() {
+        guard holdRate != nil else { return }
+        holdRate = nil
+        applyRate()
+        pushNowPlaying(force: true)
+    }
+
+    static func rateLabel(_ r: Double) -> String {
+        r == r.rounded() ? String(format: "%.0f×", r) : String(format: "%.2g×", r)
+    }
+
+    /// 2.5.0 外部停止点播（开直播、强制更新等）前：画中画中收起的影视会话先存进度
+    var onStop: (() -> Void)?
+
     /// 退出点播：停掉内核，交还 MPV / KSPlayer 给直播
     func stop() {
+        if let h = onStop { onStop = nil; h() }
         timer?.invalidate()
         timer = nil
         // 关掉点播：小窗一起关，也不再允许回桌面自动开小窗
@@ -1184,9 +1297,62 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         ads = []
         fallback = nil
         tapAt = nil
+        holdRate = nil
+        sleptStop = false
+        externalSub = nil
+        outroSeconds = 0
+        onOutro = nil
         VODPlayer.ownsEngines = false
         Thumbs.shared.paused = false
         clearNowPlaying()
+    }
+
+    // MARK: 2.5.0 睡眠定时
+
+    private func sleepTimerFired() {
+        guard active, errorText == nil else { return }
+        VODLog.i("睡眠定时", "到点，停止播放（位置 \(Self.timeText(position))）")
+        sleepStop()
+    }
+
+    /// 停下内核（VLC 后台回收）、关小窗，保留地址和位置：播放页显示“继续播放”
+    func sleepStop() {
+        if played || position > 0 { pendingStart = position }
+        if duration > 0 { onProgress?(position, duration) }
+        holdRate = nil
+        pendingPiP = 0
+        pipTapWanted = false
+        if pipActive || pip.isActive { pip.stop() }
+        teardown()
+        timer?.invalidate()
+        sleptStop = true
+        errorText = L("睡眠定时已到，已停止播放")
+        setPlaying(false)
+        setBuffering(false)
+        pushNowPlaying(force: true)
+    }
+
+    /// 当前播放时间（外挂字幕同步用；跳转中返回目标位置）
+    func playbackTime() -> Double {
+        if seekHold != nil || scrubbing { return position }
+        let p = engineTime().0
+        return p > 0 ? p : position
+    }
+
+    /// 当前内核已经起播（外挂字幕 / 音轨扩展用）
+    var hasStarted: Bool { played }
+
+    /// 2.5.0 投屏用：当前播放地址和请求头（DLNA 发不了请求头，需要时界面提醒）
+    var currentURL: String? { url }
+    var currentHeaders: [String: String] { headers }
+    /// 用户手动暂停中
+    var pausedByUser: Bool { userPaused }
+
+    /// 2.5.0 结束画中画（换到别的影视 / 收起的会话被替换时）
+    func endPiP() {
+        pendingPiP = 0
+        pipTapWanted = false
+        if pipActive || pip.isActive { pip.stop() }
     }
 
     // MARK: 后台
@@ -1379,9 +1545,15 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if pipActive != on { pipActive = on }
         VODLog.i("画中画", on ? "小窗已打开（\(Self.coreName(core))）" : "小窗已关闭")
         if on {
+            restoringFromPiP = false
             pip.setPaused(!isPlaying)
             pip.setProgress(position: position, duration: duration, paused: !isPlaying)
+            return
         }
+        // 2.5.0（和直播一样）：播放页已经关掉、小窗也被关了（不是点“还原”）→ 停止播放
+        let restoring = restoringFromPiP
+        restoringFromPiP = false
+        if !restoring, !screenVisible, active || errorText != nil { onPiPClosed?() }
     }
 
     // MARK: 锁屏 / 控制中心 / 耳机

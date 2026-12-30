@@ -5,6 +5,7 @@ import ActivityKit
 @main
 struct NPTVWidgetBundle: WidgetBundle {
     var body: some Widget {
+        FavoritesWidget()
         NowPlayingLiveActivity()
     }
 }

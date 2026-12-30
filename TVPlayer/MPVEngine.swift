@@ -118,6 +118,8 @@ final class MPVEngine {
     private(set) var position: Double = 0
     /// 最近一次出错结束时 mpv 给的错误文字（点播日志用）
     private(set) var lastErrorText = ""
+    /// 当前线路的轨道（mpv track-list 的 JSON）
+    private var trackJSON = "[]"
 
     private init?() {
         let v = MPVView(frame: .zero)
@@ -171,6 +173,8 @@ final class MPVEngine {
         c.observe(6, "vo-configured", .flag)
         c.observe(7, "estimated-vf-fps", .double)
         c.observe(8, "duration", .double)
+        // 2.5.0 音轨 / 字幕切换：track-list 用字符串读出来是 JSON
+        c.observe(9, "track-list", .string)
         c.startEvents(MPVEngine.makeEventHandler())
     }
 
@@ -181,6 +185,7 @@ final class MPVEngine {
         case end(error: Bool)
         case ev(MPVEvent)
         case duration(Double)
+        case tracks(String)
     }
 
     /// 在事件线程上把 mpv 事件翻译好，按顺序送回主线程（播放时间最多每 0.25 秒送一次）
@@ -221,6 +226,8 @@ final class MPVEngine {
                     post(.ev(.fps(f)))
                 case (8, _):
                     if case .double(let d) = v { post(.duration(d)) } else { post(.duration(0)) }
+                case (9, _):
+                    if case .string(let s) = v { post(.tracks(s)) } else { post(.tracks("[]")) }
                 default:
                     break
                 }
@@ -247,6 +254,8 @@ final class MPVEngine {
         case .duration(let d):
             guard active, !pendingLoad else { return }
             duration = d.isFinite ? max(d, 0) : 0
+        case .tracks(let json):
+            trackJSON = json
         }
     }
 
@@ -289,6 +298,10 @@ final class MPVEngine {
         setAspect(aspect)
         set("vid", videoOn ? "auto" : "no")
         set("pause", "no")
+        // 上一条线路手动选过的音轨 / 字幕不带到新线路（aid / sid 是全局选项）
+        set("aid", "auto")
+        set("sid", "auto")
+        trackJSON = "[]"
         command(["loadfile", url, "replace"])
     }
 
@@ -357,6 +370,27 @@ final class MPVEngine {
         guard active, videoOn else { return }
         command(["screenshot-to-file", path, "video"])
     }
+
+    // MARK: 2.5.0 音轨 / 字幕（直播和影视共用）
+
+    /// 当前线路的音轨 / 字幕（mpv 能切音轨，也自己画字幕）
+    var tracks: PlayerTrackList { active ? PlayerTracks.parseMPV(trackJSON) : PlayerTrackList(audioSupported: true, subtitleSupported: true) }
+
+    func setAudioTrack(_ id: Int) {
+        guard active else { return }
+        set("aid", String(id))
+    }
+
+    /// id = -1 关闭字幕
+    func setSubtitleTrack(_ id: Int) {
+        guard active else { return }
+        set("sid", id < 0 ? "no" : String(id))
+    }
+
+    /// 外挂字幕（影视）：mpv 自己画，delay / 大小可调
+    func addSubtitleFile(_ path: String) { guard active else { return }; command(["sub-add", path, "select"]) }
+    func setSubtitleDelay(_ s: Double) { guard active else { return }; set("sub-delay", String(format: "%.2f", s)) }
+    func setSubtitleScale(_ s: Double) { guard active else { return }; set("sub-scale", String(format: "%.2f", s)) }
 }
 
 #else
@@ -388,6 +422,12 @@ final class MPVEngine {
     func setVideoEnabled(_ on: Bool) {}
     func setAspect(_ a: String?) {}
     func screenshot(to path: String) {}
+    var tracks: PlayerTrackList { .unsupported }
+    func setAudioTrack(_ id: Int) {}
+    func setSubtitleTrack(_ id: Int) {}
+    func addSubtitleFile(_ path: String) {}
+    func setSubtitleDelay(_ s: Double) {}
+    func setSubtitleScale(_ s: Double) {}
 }
 
 #endif

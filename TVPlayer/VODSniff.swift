@@ -18,6 +18,11 @@ enum VODSniff {
         web.load(req)
         let deadline = Date().addingTimeInterval(timeout)
         var clicked = false
+        // 2.5.0（Bug 14）：只认真正的媒体地址（path 后缀；?url= 内嵌的取出来；广告主机去掉），
+        // 有 m3u8 优先 m3u8；先只看到 mp4 时再等最多 2 秒看有没有 m3u8（片头广告多是短 mp4）
+        let ads = VODConfigExtras.adHosts()
+        var seen: [String] = []
+        var mp4Since: Date?
         while Date() < deadline {
             if Task.isCancelled { web.stopLoading(); return nil }
             try? await Task.sleep(nanoseconds: 500_000_000)
@@ -32,10 +37,17 @@ enum VODSniff {
             if let text = try? await web.evaluateJavaScript(js) as? String {
                 for line in text.split(separator: "\n") {
                     let s = String(line)
-                    let low = s.lowercased()
-                    if low.hasPrefix("http"), low.contains(".m3u8") || low.contains(".mp4") {
+                    if !seen.contains(s) { seen.append(s) }
+                }
+                if let best = MediaURL.pickSniffed(seen, adHosts: ads) {
+                    if best.lowercased().contains(".m3u8") {
                         web.stopLoading()
-                        return s
+                        return best
+                    }
+                    if mp4Since == nil { mp4Since = Date() }
+                    if let t = mp4Since, Date().timeIntervalSince(t) >= 2 {
+                        web.stopLoading()
+                        return best
                     }
                 }
             }
@@ -48,7 +60,7 @@ enum VODSniff {
             }
         }
         web.stopLoading()
-        return nil
+        return MediaURL.pickSniffed(seen, adHosts: ads)
     }
 }
 

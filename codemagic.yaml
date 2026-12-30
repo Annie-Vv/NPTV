@@ -6,12 +6,7 @@ workflows:
     environment:
       xcode: latest
       cocoapods: default
-    triggering:
-      events:
-        - push
-      branch_patterns:
-        - pattern: main
-          include: true
+    # 备用构建：不再跟随 push 自动触发（GitHub Actions 是主构建，避免重连 Codemagic 后双构建），需要时在 Codemagic 手动启动
     scripts:
       - name: Tools
         script: |
@@ -31,6 +26,10 @@ workflows:
         script: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/NPTV.app Payload/
+          chmod -R u+w Payload
+          RO=$(find Payload ! -perm -u+w | head -20)
+          if [ -n "$RO" ]; then echo "error: read-only files in Payload:"; echo "$RO"; exit 1; fi
+          ls -1 Payload/NPTV.app/Frameworks Payload/NPTV.app/PlugIns 2>/dev/null || true
           zip -qry NPTV-unsigned.ipa Payload
           ls -lh NPTV-unsigned.ipa
           shasum -a 256 NPTV-unsigned.ipa

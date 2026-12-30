@@ -27,6 +27,7 @@ struct VODSourcesView: View {
     @State private var relayRun = 0
     @State private var tab = 0
     @State private var expandedGroups: Set<String> = ["available"]
+    @State private var deletingConfig: VODConfigSubscription?
 
     private var filteredSources: [VODSource] {
         vod.sources.sorted { (vod.latency[$0.id] ?? Int.max) < (vod.latency[$1.id] ?? Int.max) }
@@ -136,11 +137,73 @@ struct VODSourcesView: View {
                     healthSection
                 }
 
+                if !vod.configs.isEmpty { configSection }
+
                 GlassSection {
                     Button { showImport = true } label: { SettingRow(L("导入 TVBox 配置"), "square.and.arrow.down.fill", .indigo) }
                 } footer: {
                     Text(L("导入苹果CMS站点（type 0 / 1、实际是CMS接口的 type 3）、远程爬虫站点（type 4）和解析接口；jar / js 插件站点 iOS 无法运行，会被跳过。"))
                 }
+    }
+
+    /// 2.5.0：配置订阅（导入过的 TVBox 配置地址，启动时 / 每 12 小时自动同步）
+    @ViewBuilder private var configSection: some View {
+        GlassSection {
+            ForEach(vod.configs) { c in
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.name).font(.subheadline.weight(.medium)).lineLimit(1)
+                            Text(c.url.isEmpty ? L("粘贴内容导入（不能同步）") : TVBoxConfig.splitKey(c.url).url)
+                                .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        if vod.syncing.contains(c.id) {
+                            ProgressView()
+                        } else if c.canSync {
+                            Button(L("立即同步")) { Task { await vod.syncConfig(c.id) } }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        Text(LF("%@ 个影视源", "\(c.sourceCount)"))
+                        if let t = c.lastSync { Text("· " + LF("上次同步 %@", Self.ago(t))) }
+                    }
+                    .font(.caption2).foregroundColor(.secondary)
+                    if !c.lastError.isEmpty {
+                        Text(c.lastError).font(.caption2).foregroundColor(.orange).lineLimit(2)
+                    }
+                    if c.canSync {
+                        Toggle(isOn: Binding(get: { c.autoSync }, set: { vod.setAutoSync(c.id, $0) })) {
+                            Text(L("自动同步")).font(.footnote)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) { deletingConfig = c } label: { Label(L("删除"), systemImage: "trash") }
+                }
+            }
+        } header: {
+            Text(L("配置订阅"))
+        } footer: {
+            Text(L("导入过的 TVBox 配置会记在这里：打开 App 时和每 12 小时自动重新下载，新增站点自动加入、配置里删掉的站点自动移除，你设置的启用 / 停用保持不变。左滑删除。"))
+        }
+        .confirmationDialog(L("删除配置订阅？"), isPresented: Binding(get: { deletingConfig != nil }, set: { if !$0 { deletingConfig = nil } }),
+                            titleVisibility: .visible, presenting: deletingConfig) { c in
+            Button(LF("删除订阅和它的 %@ 个影视源", "\(c.sourceCount)"), role: .destructive) { vod.removeConfig(c.id, removeSources: true) }
+            Button(L("只删除订阅，保留影视源")) { vod.removeConfig(c.id, removeSources: false) }
+            Button(L("取消"), role: .cancel) {}
+        }
+    }
+
+    static func ago(_ d: Date) -> String {
+        let s = Int(Date().timeIntervalSince(d))
+        if s < 60 { return L("刚刚") }
+        if s < 3600 { return LF("%@ 分钟前", "\(s / 60)") }
+        if s < 86400 { return LF("%@ 小时前", "\(s / 3600)") }
+        return LF("%@ 天前", "\(s / 86400)")
     }
 
     @ViewBuilder private var parsesSection: some View {
@@ -188,6 +251,10 @@ struct VODSourcesView: View {
                 GlassSection {
                     Toggle(isOn: $vod.autoNext) { SettingRow(L("自动播放下一集"), "forward.end.fill", .orange) }
                     Toggle(isOn: $vod.skipAds) { SettingRow(L("自动跳过插播广告"), "scissors", .pink) }
+                    Toggle(isOn: Binding(get: { vod.updateAlerts }, set: { v in
+                        vod.updateAlerts = v
+                        if v { VODRefresh.enable() }
+                    })) { SettingRow(L("追剧更新提醒"), "bell.badge.fill", .red) }
                     Button(role: .destructive) { confirmHistory = true } label: { Text(L("清空播放记录")) }
                         .disabled(vod.history.isEmpty)
                     Button {
@@ -462,6 +529,12 @@ struct VODSourceEditView: View {
     @State private var pendingConfig: TVBoxImport?
     @State private var showConfigConfirm = false
     @State private var checkingConfig = false
+    // 2.5.0：TVBox 站点高级字段
+    @State private var headerText = ""
+    @State private var playUrl = ""
+    @State private var timeout = 0
+    @State private var changeable = true
+    @State private var quickSearch = true
 
     var body: some View {
         NavigationView {
@@ -487,6 +560,24 @@ struct VODSourceEditView: View {
                         Text("XML").tag(VODSource.Format.xml)
                     }
                     Toggle(L("参与全局搜索"), isOn: $searchable)
+                    Toggle(L("参与换源搜索同名"), isOn: $changeable)
+                    Toggle(L("参与快速搜索（热门榜点进去）"), isOn: $quickSearch)
+                }
+                GlassSection {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(L("请求头（每行一个 名称: 值）")).font(.caption).foregroundColor(.secondary)
+                        TextEditor(text: $headerText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 64)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    }
+                    TextField(L("playUrl 前缀（可留空）"), text: $playUrl)
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Stepper(value: $timeout, in: 0...60, step: 5) {
+                        Text(timeout == 0 ? L("请求超时：默认") : LF("请求超时：%@ 秒", "\(timeout)"))
+                    }
+                } header: { Text(L("高级（TVBox 站点参数）")) } footer: {
+                    Text(L("请求头会用在这个源的所有请求和播放上（例如 User-Agent、Referer）。playUrl：剧集地址前面加的前缀；json: 开头 = JSON 解析接口，parse:名称 = 用指定的解析接口。"))
                 }
                 GlassSection {
                     Button {
@@ -525,6 +616,8 @@ struct VODSourceEditView: View {
         .onAppear {
             if let s = source {
                 name = s.name; api = s.api; format = s.format; searchable = s.searchable
+                headerText = s.headers.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value)" }.joined(separator: "\n")
+                playUrl = s.playUrl; timeout = Int(s.timeout); changeable = s.changeable; quickSearch = s.quickSearch
             } else if let clip = UIPasteboard.general.string, clip.lowercased().hasPrefix("http"),
                       clip.contains("provide/vod") || clip.contains("api.php") {
                 api = clip.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -544,6 +637,18 @@ struct VODSourceEditView: View {
         // 用户手动打开搜索：清掉“接口不支持搜索”的自动标记（下次搜索会重新判断）
         if searchable && !s.searchable { s.searchUnsupported = false }
         s.searchable = searchable
+        var h: [String: String] = [:]
+        for line in headerText.components(separatedBy: .newlines) {
+            guard let i = line.firstIndex(of: ":") else { continue }
+            let k = line[..<i].trimmingCharacters(in: .whitespaces)
+            let v = line[line.index(after: i)...].trimmingCharacters(in: .whitespaces)
+            if !k.isEmpty, !v.isEmpty { h[k] = v }
+        }
+        s.headers = h
+        s.playUrl = playUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        s.timeout = Double(timeout)
+        s.changeable = changeable
+        s.quickSearch = quickSearch
         return s
     }
 
@@ -557,18 +662,19 @@ struct VODSourceEditView: View {
         if r.skippedParses > 0 {
             lines.append(LF("已跳过 %@ 个本地代理 / 聚合解析（iOS 用不了）", "\(r.skippedParses)"))
         }
-        lines.append(L("导入后不会把这个配置地址存成影视源。"))
+        lines.append(L("导入后不会把这个配置地址存成影视源，而是记成「配置订阅」，以后自动同步。"))
         return lines.joined(separator: "\n")
     }
 
     /// 下载并解析，看看是不是 TVBox 配置；是就弹确认
     private func detectConfig() async -> Bool {
-        guard let u = URL(string: trimmed) else { return false }
+        let (cu, key) = TVBoxConfig.splitKey(trimmed)
+        guard let u = URL(string: cu) else { return false }
         checkingConfig = true
         defer { checkingConfig = false }
         do {
             let data = try await VODService.fetchConfig(u)
-            var r = try TVBoxConfig.parse(data, base: u)
+            var r = try TVBoxConfig.parse(data, base: u, key: key)
             if r.isRepoList { return false }
             if !r.salvagedIDs.isEmpty { r = await VODService.verifySalvaged(r) }
             pendingConfig = r
@@ -582,11 +688,9 @@ struct VODSourceEditView: View {
     private func importPendingConfig() {
         guard let r = pendingConfig else { return }
         pendingConfig = nil
-        VODAdRules.store(r.adRules)
-        _ = vod.apply(r, includeParses: true)
-        for l in r.lives where !store.subscriptions.contains(where: { $0.url == l.url }) {
-            store.addSubscription(name: l.name, url: l.url)
-        }
+        // 2.5.0：记成配置订阅（以后自动同步）；去广告规则 / flags / ads / hosts / doh 一起保存
+        vod.attach(live: store)
+        vod.importConfig(url: trimmed, name: "", result: r, includeParses: true, importLives: true)
         dismiss()
     }
 
@@ -623,7 +727,13 @@ struct VODSourceEditView: View {
             if let r = result { vod.status[d.id] = r }
         } else {
             guard vod.addSource(name: name, api: trimmed, format: format, searchable: searchable) else { dupe = true; return }
-            if let s = vod.sources.last { vod.test([s]) }
+            if var s = vod.sources.last {
+                let d = draft()
+                s.headers = d.headers; s.playUrl = d.playUrl; s.timeout = d.timeout
+                s.changeable = d.changeable; s.quickSearch = d.quickSearch
+                vod.update(s)
+                vod.test([s])
+            }
         }
         dismiss()
     }
@@ -726,7 +836,7 @@ struct VODImportView: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                 }
             } footer: {
-                Text(L("支持 JSON（可带注释）、Base64、图片包装的配置，以及多仓库列表。"))
+                Text(L("支持 JSON（可带注释）、Base64、2423 加密、图片包装的配置，以及多仓库列表；带密钥的配置填「地址;pk;密钥」。用地址导入的配置会记成配置订阅，自动同步。"))
             }
             GlassSection {
                 Button {
@@ -818,7 +928,16 @@ struct VODImportView: View {
             GlassSection {
                 Toggle(LF("把 %@ 个直播源加到订阅", "\(r.lives.count)"), isOn: $importLives)
                 ForEach(r.lives, id: \.self) { l in
-                    Text(l.url).font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(l.name).font(.caption)
+                        Text(l.url.isEmpty ? L("配置内的频道列表（保存为本地订阅）") : l.url)
+                            .font(.caption2).foregroundColor(.secondary).lineLimit(1)
+                        if !l.ua.isEmpty || !l.epg.isEmpty {
+                            Text([l.ua.isEmpty ? nil : "UA", l.referer.isEmpty ? nil : "Referer", l.epg.isEmpty ? nil : L("节目单")]
+                                    .compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption2).foregroundColor(.secondary)
+                        }
+                    }
                 }
             } header: { Text(L("直播")) }
         }
@@ -831,6 +950,8 @@ struct VODImportView: View {
         GlassSection {
             Label(LF("新增 %@ 个影视源", "\(s.added)"), systemImage: "checkmark.circle.fill").foregroundColor(.green)
             if s.duplicate > 0 { Text(LF("%@ 个已存在，未重复添加", "\(s.duplicate)")) }
+            if s.updated > 0 { Text(LF("更新 %@ 个影视源", "\(s.updated)")) }
+            if s.removed > 0 { Text(LF("移除 %@ 个配置里已删除的影视源", "\(s.removed)")) }
             if s.parses > 0 { Text(LF("新增 %@ 个解析接口", "\(s.parses)")) }
             if liveAdded > 0 { Text(LF("新增 %@ 个直播订阅", "\(liveAdded)")) }
             if s.skipped > 0 {
@@ -847,17 +968,20 @@ struct VODImportView: View {
         do {
             let data: Data
             var base: URL?
+            var key = ""
             if mode == 0 {
-                let t = url.trimmingCharacters(in: .whitespacesAndNewlines)
+                // 2.5.0：支持「配置地址;pk;密钥」（AES/ECB 加密配置）
+                let (t, k) = TVBoxConfig.splitKey(url)
                 guard let u = URL(string: t) ?? URL(string: t.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? t) else {
                     error = L("地址无效"); return
                 }
                 data = try await VODService.fetchConfig(u)
                 base = u
+                key = k
             } else {
                 data = Data(text.utf8)
             }
-            var r = try TVBoxConfig.parse(data, base: base)
+            var r = try TVBoxConfig.parse(data, base: base, key: key)
             // 插件站点里转换出来的CMS接口：先实际请求确认能用
             if !r.salvagedIDs.isEmpty { r = await VODService.verifySalvaged(r) }
             parsedBase = base
@@ -865,7 +989,7 @@ struct VODImportView: View {
             importLives = r.sources.isEmpty && !r.lives.isEmpty
             parsed = r
         } catch TVBoxConfig.Failure.notConfig {
-            error = L("没有识别出 TVBox 配置（内容不是 JSON / Base64 / 图片包装的配置）")
+            error = L("没有识别出 TVBox 配置（内容不是 JSON / Base64 / 2423 加密 / 图片包装的配置；带密钥的配置请用「地址;pk;密钥」）")
         } catch {
             self.error = VODErrorText.text(error)
         }
@@ -873,15 +997,12 @@ struct VODImportView: View {
 
     private func apply(_ r: TVBoxImport) {
         // 配置里的去广告规则（和 TVBox / FongMi 一样按主机名 + 正则识别插播广告）
-        VODAdRules.store(r.adRules)
-        var s = vod.apply(r, includeParses: importParses)
+        // 2.5.0：记成配置订阅（地址导入的会自动同步）；去广告规则 / flags / ads / hosts / doh 一起保存
+        vod.attach(live: store)
+        let src = mode == 0 ? url.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+        var s = vod.importConfig(url: src, name: "", result: r, includeParses: importParses, importLives: importLives)
         if !importParses { s.parses = 0 }
-        if importLives {
-            for l in r.lives where !store.subscriptions.contains(where: { $0.url == l.url }) {
-                store.addSubscription(name: l.name, url: l.url)
-                liveAdded += 1
-            }
-        }
+        liveAdded = s.lives
         summary = s
     }
 }

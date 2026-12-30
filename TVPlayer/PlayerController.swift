@@ -24,13 +24,19 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     @Published private(set) var isBuffering = false
     @Published private(set) var videoSize: CGSize = .zero
 
-    // 画面增强：用户在播放页打开的开关
-    @Published private(set) var wantSR = false
-    @Published private(set) var wantFI = false
-    /// 增强实际状态，例如“超分 576p→1152p”“补帧 25→50fps”“当前频道不支持”
-    @Published private(set) var enhanceStatus = ""
-    /// 增强是否真的在跑
-    @Published private(set) var enhanceActive = false
+    /// 2.5.0 回看 / 时移：正在看的回看节目（nil = 直播）
+    struct CatchupPlay: Equatable {
+        var title: String
+        var start: Date
+        /// 节目结束时间；时移是 distantFuture（一直追到直播）
+        var end: Date
+        var timeshift: Bool
+    }
+    @Published private(set) var catchup: CatchupPlay?
+    /// 回看进度（单独的对象：每秒走一次，只有进度条订阅，播放页其他部分不跟着重绘）
+    let catchupClock = CatchupClock()
+    /// 上一个看的频道（“回上一台”）
+    @Published private(set) var previousChannel: Channel?
 
     enum Core { case vlc, system, mpv, ks, aether }
     /// 当前用的内核
@@ -50,10 +56,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 换台用的频道列表（播放页设置；锁屏 / 耳机 / 控制中心的上一首、下一首也用它）
     var zapList: [Channel] = []
 
-    /// 视频容器：里面放 VLC 的画面和增强后的画面，两者二选一显示
+    /// 视频容器：里面放 VLC 的画面和交给画中画的画面（AVSampleBufferDisplayLayer），两者二选一显示
     let videoView = UIView()
     private let vlcView = UIView()
-    private let enhancedView = EnhancedVideoView(frame: .zero)
+    private let tapView = EnhancedVideoView(frame: .zero)
     private let sysView = PlayerLayerView(frame: .zero)
     // 系统内核
     private var sys: AVPlayer?
@@ -118,32 +124,47 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var lastSnap = Date.distantPast
     weak var store: Store?
 
-    // 增强管线
+    // VLC 把画面交给画中画（帧回调模式）
     private var tapMode = false
     private var tap: VLCFrameTap?
-    private var engine: AnyObject?          // EnhanceEngine（iOS 26）
-    private var unsupportedHere = false     // 这个频道已判定不支持，换台前不再尝试
-    private var thermalObserver: NSObjectProtocol?
 
     // 暂停 / 后台
     private var userPaused = false          // 用户手动暂停：看门狗不换线
-    private var inBackground = false        // 在后台：不做画面增强（不占 GPU）
+    private var pausedAt: Date?             // 什么时候暂停的（能回看的频道：继续播放时从暂停的位置时移播放）
+    private var inBackground = false        // 在后台：不截预览图
     private var resumeOnForeground = false  // 关闭后台播放时，回前台继续播
     private var remoteReady = false
     private var lastNowPlaying = ""
+
+    // 2.5.0 音频打断（来电 / 语音消息 / Siri / 别的 App 出声）
+    private var interruptObs: NSObjectProtocol?
+    private var interrupted = false         // 打断中：看门狗不计时、不换线
+    private var wasPlayingBeforeInterrupt = false
+    private var sleepObs: NSObjectProtocol?
+
+    /// 内核正在播的地址（直播 = 线路地址；回看 = 按模板拼出来的回看地址）。内核事件按它对号
+    private var playingURL: String?
+    /// 这次起播的时间（日志里的第一帧耗时）
+    private var lineStartAt = Date()
+    // 回看内部状态
+    private var catchupBase: Double = 0     // 当前这段从节目开头第几秒开始
+    private var catchupPlayed: Double = 0   // 这段已经播了多少秒（墙钟，暂停 / 缓冲不算）
+    private var catchupSegEnd = Date()      // 这段请求到哪个时间点为止
+    private var catchupTried = Set<Int>()   // 回看失败过的线路
+    private var lastTick = Date()
 
     override init() {
         super.init()
         videoView.backgroundColor = .black
         videoView.isUserInteractionEnabled = false
-        for v in [vlcView, enhancedView, sysView] as [UIView] {
+        for v in [vlcView, tapView, sysView] as [UIView] {
             v.frame = videoView.bounds
             v.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             v.isUserInteractionEnabled = false
             videoView.addSubview(v)
         }
         vlcView.backgroundColor = .black
-        enhancedView.isHidden = true
+        tapView.isHidden = true
         sysView.isHidden = true
         holder = makeHolder()
         player.drawable = holder
@@ -159,9 +180,14 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             guard let self = self else { return }
             if play != self.engineIsPlaying { self.togglePause() }
         }
-        thermalObserver = NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification,
-                                                                 object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in self?.checkThermal() }
+        observeInterruptions()
+        // 睡眠定时到点：停止播放（VLC 照常后台回收）、关掉小窗和灵动岛；播放页自己收到通知后关闭
+        sleepObs = NotificationCenter.default.addObserver(forName: .nptvSleepTimerFired, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self = self, self.channel != nil || self.pipActive else { return }
+                LiveLog.i("睡眠定时", "到点，停止播放")
+                self.stop()
+            }
         }
     }
 
@@ -178,7 +204,6 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func retirePlayer() {
         var keep: [AnyObject] = []
         if let t = tap { t.onFrame = nil; keep.append(t) }
-        if let e = engine { keep.append(e) }
         let old = player, oldHolder = holder
         oldHolder.isHidden = true
         player = VLCMediaPlayer()
@@ -205,15 +230,6 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
     private func setVideoSize(_ v: CGSize) { if videoSize != v { videoSize = v } }
     private func setLine(_ i: Int) { if lineIndex != i { lineIndex = i } }
-    private func setEnhanceStatus(_ s: String) { if enhanceStatus != s { enhanceStatus = s } }
-    private func setEnhanceActive(_ v: Bool) { if enhanceActive != v { enhanceActive = v } }
-    private func setWant(_ srIn: Bool, _ fi: Bool) {
-        // 2.3.1：画质增强（超分）已整体移除，永远不开
-        _ = srIn
-        let sr = false
-        if wantSR != sr { wantSR = sr }
-        if wantFI != fi { wantFI = fi }
-    }
 
     /// 后台播放需要 .playback 音频会话（Info.plist 里已声明 audio 后台模式）
     private func activateAudio() {
@@ -222,154 +238,60 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         try? s.setActive(true)
     }
 
-    // MARK: 画面增强
-
-    /// 播放页菜单：打开 / 关闭画质增强、帧率增强
-    func setEnhance(superRes: Bool, frameInterp: Bool) {
-        let enabled = store?.enhanceOn ?? false
-        setWant(enabled && superRes, enabled && frameInterp)
-        unsupportedHere = false
-        if !wantSR && !wantFI { setEnhanceStatus("") }
-        applyEnhance()
-    }
+    // MARK: VLC 画中画（帧回调模式）
 
     /// 开了“回到桌面自动画中画”：VLC 一直把画面交给小窗准备（4K 台数据量太大，不做）
     private var autoTap: Bool {
-        guard store?.autoPiP == true, PiPHub.supported, !pipTapFailed, Enhance.tapAvailable else { return false }
+        guard store?.autoPiP == true, PiPHub.supported, !pipTapFailed, VLCFrameTap.isAvailable else { return false }
         guard #available(iOS 17.0, *) else { return false }
         let n = (channel?.name ?? "").uppercased()
         return !(n.contains("4K") || n.contains("8K"))
     }
 
+    /// VLC 要不要把画面交出来（画中画进行中 / 自动画中画准备）
     private var shouldTap: Bool {
-        // VLC 画中画：后台也要继续把画面交出来
-        if pipTap, !pipTapFailed, Enhance.tapAvailable, #available(iOS 17.0, *) { return true }
-        if autoTap && !(wantSR || wantFI) { return true }
-        guard !inBackground, store?.enhanceOn == true, wantSR || wantFI, !unsupportedHere else { return false }
-        guard #available(iOS 26.0, *) else { return false }
-        return (wantSR && Enhance.superResDevice) || (wantFI && Enhance.frameInterpDevice)
+        if pipTap, !pipTapFailed, VLCFrameTap.isAvailable, #available(iOS 17.0, *) { return true }
+        return autoTap
     }
 
-    /// 根据开关决定要不要切换渲染方式（切换会重连当前线路，约 1 秒）
-    private func applyEnhance() {
-        if wantSR || wantFI {
-            if !Enhance.tapAvailable || !(Enhance.superResDevice || Enhance.frameInterpDevice) {
-                setEnhanceStatus(L("当前设备不支持（需要 iOS 26）"))
-                setWant(false, false)
-            } else if videoSize.height > 1080 {
-                setEnhanceStatus(L("当前频道不支持（4K）"))
-                unsupportedHere = true
-            } else if wantSR && !wantFI && videoSize.height >= 1080 {
-                setEnhanceStatus(L("已是 1080p，不需要超分"))
-                unsupportedHere = true
-            }
-        }
-        if shouldTap == tapMode {
-            if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.want(superRes: wantSR, frameInterp: wantFI) }
-            return
-        }
-        if let c = channel, c.urls.indices.contains(lineIndex), player.media != nil || core == .system || core == .mpv || core == .ks || core == .aether {
-            start(c.urls[lineIndex])
+    /// 交画面的需要变了（回到前台、开关自动画中画）：重连当前线路切换渲染方式（约 1 秒）
+    private func applyTap() {
+        if shouldTap == tapMode { return }
+        if channel != nil, player.media != nil || core == .system || core == .mpv || core == .ks || core == .aether {
+            restartCurrent()
         } else {
             rebuildPlayer(tap: shouldTap)
         }
     }
 
-    /// 重建 VLC 播放器：普通渲染 或 帧回调模式
+    /// 原地重连当前在播的内容（直播线路，或回看的当前位置）
+    private func restartCurrent() {
+        if catchup != nil { _ = startCatchup(offset: catchupPos); return }
+        if let u = currentURL { start(u) }
+    }
+
+    /// 重建 VLC 播放器：普通渲染 或 帧回调模式（只为画中画：画面原样送进显示层）
     private func rebuildPlayer(tap useTap: Bool) {
-        if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.stop(); e.renderer.clear() }
         retirePlayer()
-        tap = nil; engine = nil
-        setEnhanceActive(false)
-        if #available(iOS 17.0, *) { enhancedView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false, completionHandler: nil) }
+        tap = nil
+        if #available(iOS 17.0, *) { tapView.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false, completionHandler: nil) }
 
         player.delegate = self
         tapMode = false
-        let enhanceWanted = (wantSR || wantFI) && store?.enhanceOn == true && !unsupportedHere && !inBackground
-        if useTap, !enhanceWanted, #available(iOS 17.0, *) {
-            // 只为画中画：画面原样送进显示层
+        if useTap, #available(iOS 17.0, *) {
             let t = VLCFrameTap()
-            let renderer = FrameRenderer(renderer: enhancedView.displayLayer.sampleBufferRenderer)
+            let renderer = FrameRenderer(renderer: tapView.displayLayer.sampleBufferRenderer)
             t.onFrame = { pb in renderer.show(pb) }
             if t.attach(to: player) {
                 tap = t; tapMode = true
             } else {
                 pipTap = false; pipTapFailed = true
-            }
-        } else if useTap, #available(iOS 26.0, *) {
-            let t = VLCFrameTap()
-            let renderer = FrameRenderer(renderer: enhancedView.displayLayer.sampleBufferRenderer)
-            let e = EnhanceEngine(renderer: renderer)
-            e.want(superRes: wantSR, frameInterp: wantFI)
-            e.onMode = { [weak self] mode, w, h, fps in
-                Task { @MainActor in self?.modeChanged(mode, w: w, h: h, fps: fps) }
-            }
-            e.onDegrade = { [weak self] msg in
-                Task { @MainActor in self?.degrade(msg) }
-            }
-            t.onFrame = { [weak t, weak e] pb in
-                guard let t = t, let e = e else { return }
-                e.submit(pb, fps: t.fps)
-            }
-            if t.attach(to: player) {
-                tap = t; engine = e; tapMode = true
-                setEnhanceStatus(L("画面增强准备中…"))
-            } else {
-                setEnhanceStatus(L("当前设备不支持"))
-                setWant(false, false)
+                LiveLog.w("画中画", "VLC 交出画面失败，这次运行不再尝试 VLC 画中画")
             }
         }
         if !tapMode { player.drawable = holder }
         vlcView.isHidden = tapMode
-        enhancedView.isHidden = !tapMode
-    }
-
-    @available(iOS 26.0, *)
-    private func modeChanged(_ mode: EnhanceEngine.Mode, w: Int, h: Int, fps: Double) {
-        guard tapMode else { return }
-        if let c = channel {
-            let info = VideoInfo(channel: c.name, width: w, height: h, fps: fps)
-            if store?.nowVideo != info { store?.nowVideo = info }
-        }
-        let f = fps > 0 ? Enhance.fpsText(fps) : "?"
-        let f2 = fps > 0 ? String(Int((fps * 2).rounded())) : "?"
-        var audioDelay = 0
-        var text = ""
-        switch mode {
-        case .off:
-            setEnhanceActive(false)
-            setEnhanceStatus(h > 1080 ? L("当前频道不支持（4K）") : LF("当前频道不支持（%@）", "\(h)p · \(f)fps"))
-            unsupportedHere = true
-            // 不支持就切回普通渲染，省电
-            if let c = channel, c.urls.indices.contains(lineIndex) { start(c.urls[lineIndex]) }
-            return
-        case .superRes(let s):
-            text = LF("超分 %@→%@", "\(h)p", "\(Int((Float(h) * s).rounded()))p")
-            if wantFI { text += " · " + L("补帧不支持") }
-        case .interp:
-            text = LF("补帧 %@→%@", f, f2 + "fps")
-            if wantSR { text += " · " + (h >= 1080 ? L("已是 1080p") : L("超分不支持")) }
-            audioDelay = Int((0.5 / max(fps, 1) + 0.012) * 1_000_000)
-        case .interpAndScale2x:
-            text = LF("超分 %@→%@", "\(h)p", "\(h * 2)p") + " · " + LF("补帧 %@→%@", f, f2 + "fps")
-            audioDelay = Int((0.5 / max(fps, 1) + 0.015) * 1_000_000)
-        }
-        setEnhanceActive(true)
-        setEnhanceStatus(text)
-        // 补帧让画面晚了约半帧 + 处理时间，声音同步往后挪
-        player.currentAudioPlaybackDelay = audioDelay
-    }
-
-    private func degrade(_ msg: String) {
-        setWant(false, false)
-        setEnhanceStatus(L(msg))
-        applyEnhance()
-    }
-
-    private func checkThermal() {
-        guard tapMode else { return }
-        let t = ProcessInfo.processInfo.thermalState
-        if t == .serious || t == .critical { degrade("手机温度较高，已关闭画面增强") }
+        tapView.isHidden = !tapMode
     }
 
     // MARK: 播放
@@ -378,17 +300,19 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         let isNewChannel = channel?.name != c.name
         // 换台时如果不在画中画，回到普通渲染（省电）
         if isNewChannel && !pipActive { pipTap = false }
+        // 记住上一个台（“回上一台”来回切）
+        if isNewChannel, let old = channel { previousChannel = old }
         if channel != c { channel = c }
+        // play 一律是看直播：退出回看 / 时移
+        if catchup != nil {
+            catchup = nil
+            catchupClock.reset()
+        }
         userPaused = false
+        pausedAt = nil
         resumeOnForeground = false
         if isNewChannel {
             triedLines = []
-            unsupportedHere = false
-            // 功能保持关闭：换台后增强回到关闭
-            if !(store?.enhanceKeep ?? false) || !(store?.enhanceOn ?? false) {
-                setWant(false, false)
-            }
-            setEnhanceStatus("")
         }
         let auto = autoSwitch
         autoSwitch = false
@@ -403,15 +327,41 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         setLine(idx)
         triedLines.insert(idx)
         if isNewChannel { lastSnap = Date().addingTimeInterval(-25) }
-        guard c.urls.indices.contains(idx) else { return }
-        // 系统内核的小窗里换到系统播不了的线路：改用 VLC 交出画面，小窗换到 VLC 画面上
+        guard c.urls.indices.contains(idx) else {
+            // 频道没有任何地址：给出提示，不再静默
+            stopEngines()
+            setStatus(L("这个频道没有可用的线路"))
+            setPlaying(false)
+            setBuffering(false)
+            LiveLog.e("起播", "\(c.name)：没有任何线路地址")
+            return
+        }
+        if isNewChannel { LiveLog.i("换台", "\(c.name)（\(c.urls.count) 条线路，从线路 \(idx + 1) 开始）") }
+        startPlayable(c.urls[idx])
+        store?.markRecent(c)
+    }
+
+    /// 起播一个地址；系统内核的小窗里换到系统播不了的地址：改用 VLC 交出画面，小窗换到 VLC 画面上
+    private func startPlayable(_ u: String) {
         let sysPiP = pipActive && core == .system
-        if sysPiP && !(StreamProto.isHTTP(c.urls[idx]) && wantsSystemIgnoringPiP(c.urls[idx])) {
+        if sysPiP && !(StreamProto.isHTTP(u) && wantsSystemIgnoringPiP(u)) {
             pipTap = true
         }
-        start(c.urls[idx])
+        start(u)
         if sysPiP && core == .vlc { swapPiPToVLC() }
-        store?.markRecent(c)
+    }
+
+    /// 回上一台：在当前台和上一个台之间来回切。返回换到的频道
+    @discardableResult
+    func backToPrevious() -> Channel? {
+        guard let p = previousChannel else { return nil }
+        if !zapList.isEmpty, !zapList.contains(where: { $0.name == p.name }), let all = store?.channels,
+           all.contains(where: { $0.name == p.name }) {
+            // 上一个台不在当前换台列表里：换台列表回到全部频道，上下换台不会跳乱
+            zapList = all
+        }
+        play(p)
+        return p
     }
 
     private func wantsSystemIgnoringPiP(_ s: String) -> Bool {
@@ -445,7 +395,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func wantsSystem(_ s: String) -> Bool {
-        if wantSR || wantFI || pipTap { return false }   // 画面增强、VLC 画中画都需要 VLC 交出画面
+        if pipTap { return false }   // VLC 画中画需要 VLC 交出画面
         // 画中画进行中：小窗是哪个内核的就尽量留在哪个内核，避免小窗画面和声音对不上
         if pipActive && core == .vlc { return false }
         if vlcOnly.contains(s) { return false }
@@ -485,6 +435,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         // 画面增强、VLC 画中画、自动画中画都要 VLC 交出画面（AetherEngine 内核暂不接画中画）
         if shouldTap || pipTap || pipActive { return false }
         if !StreamProto.isHTTP(s) || aetherBad.contains(s) || !AetherKernel.available { return false }
+        // AetherEngine 的直播接口只能带 User-Agent：要 Referer / Cookie 等请求头的线路交给 VLC（日志里写明原因）
+        if needsExtraHeaders(s) { return false }
         switch store?.kernel ?? .auto {
         case .aether: return true
         case .auto: return AetherKernel.autoPreferred && !MPVEngine.autoPreferred && !KSEngine.autoPreferred
@@ -507,12 +459,28 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var routeObs: NSObjectProtocol?
     private func watchRoute() {
         guard routeObs == nil else { return }
-        routeObs = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] _ in
+        routeObs = NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] n in
+            let raw = n.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt ?? 0
+            let reason = AVAudioSession.RouteChangeReason(rawValue: raw) ?? .unknown
             Task { @MainActor in
-                guard let self = self, self.store?.kernel == .auto, !self.pipActive, let u = self.currentURL,
+                guard let self = self else { return }
+                // 耳机拔掉 / 蓝牙耳机断开：和系统播放器一样暂停，不从手机外放出声
+                if reason == .oldDeviceUnavailable, self.channel != nil, self.engineIsPlaying {
+                    LiveLog.i("音频", "耳机断开，暂停")
+                    self.userPaused = true
+                    self.pausedAt = Date()
+                    self.pauseEngine()
+                    self.setPlaying(false)
+                    self.pushLive()
+                    return
+                }
+                guard self.store?.kernel == .auto, !self.pipActive, self.catchup == nil, let u = self.currentURL,
                       StreamProto.isHLS(u), let c = self.channel else { return }
                 let want = self.wantsSystem(u)
-                if want != (self.core == .system) { self.play(c, line: self.lineIndex) }
+                if want != (self.core == .system) {
+                    LiveLog.i("内核", want ? "AirPlay 已连接：HLS 线路换系统内核投画面" : "AirPlay 已断开：回到 VLC")
+                    self.play(c, line: self.lineIndex)
+                }
             }
         }
     }
@@ -528,16 +496,69 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if !VODPlayer.ownsEngines, let av = AetherKernel.existing?.view { av.isHidden = e != .aether }
         if e == .system || e == .mpv || e == .ks || e == .aether {
             vlcView.isHidden = true
-            enhancedView.isHidden = true
+            tapView.isHidden = true
         }
-        pip.use(system: e == .system, playerLayer: sysView.playerLayer, sampleLayer: enhancedView.displayLayer,
+        pip.use(system: e == .system, playerLayer: sysView.playerLayer, sampleLayer: tapView.displayLayer,
                 sampleReady: tapMode, auto: (store?.autoPiP ?? false) && (e == .system || tapMode))
+    }
+
+    // MARK: 请求头（2.5.0：订阅里的 #EXTVLCOPT / |User-Agent= / http-header 等，按线路地址存在 Channel.headers）
+
+    /// 当前线路的请求头（回看地址用它所属线路的请求头）
+    private func lineHeaders(_ s: String) -> [String: String] {
+        guard let c = channel else { return [:] }
+        if let h = c.headers[s] { return h }
+        if let u = currentURL, let h = c.headers[u] { return h }
+        return [:]
+    }
+
+    private static func header(_ h: [String: String], _ name: String) -> String? {
+        let l = name.lowercased()
+        return h.first { $0.key.lowercased() == l }?.value
+    }
+
+    /// 除了 User-Agent 还要别的请求头（Referer / Cookie…）
+    private func needsExtraHeaders(_ s: String) -> Bool {
+        lineHeaders(s).keys.contains { $0.lowercased() != "user-agent" }
+    }
+
+    private static func coreName(_ c: Core) -> String {
+        switch c {
+        case .vlc: return "VLC"
+        case .system: return "系统"
+        case .mpv: return "MPV"
+        case .ks: return "KSPlayer"
+        case .aether: return "AetherEngine"
+        }
+    }
+
+    /// 停掉所有内核（不清频道）
+    private func stopEngines() {
+        watchdog?.invalidate()
+        retireSystem()
+        stopMPV()
+        stopKS()
+        stopAether()
+        if player.media != nil || tapMode { rebuildPlayer(tap: false) }
+        playingURL = nil
     }
 
     private func start(_ s: String) {
         linePlayed = false
+        playingURL = s
+        lineStartAt = Date()
+        catchupPlayed = 0
         retireSystem()
         setFormat(StreamFormat())
+        defer {
+            let hdr = lineHeaders(s)
+            let hk = hdr.isEmpty ? "" : " · 请求头 " + hdr.keys.sorted().joined(separator: "/")
+            let kind = catchup.map { $0.timeshift ? "时移" : "回看" } ?? "直播"
+            LiveLog.i("起播", "\(channel?.name ?? "") · \(kind) · \(lineLabel) · 内核 \(Self.coreName(core))\(hk) · \(LiveLog.short(s))")
+            if store?.kernel == .aether, core != .aether, StreamProto.isHTTP(s), needsExtraHeaders(s), AetherKernel.available {
+                LiveLog.w("内核", "AetherEngine 的直播接口只能带 User-Agent，这条线路需要 Referer 等请求头，这次用 \(Self.coreName(core)) 播放")
+            }
+        }
         if wantsSystem(s), let url = URL(string: s) {
             stopMPV()
             stopKS()
@@ -573,10 +594,11 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         let useTap = shouldTap
         rebuildPlayer(tap: useTap)   // 每次起播都换新播放器，旧的在后台回收，换台/换线不再卡主线程
         setCore(.vlc)
-        guard let url = URL(string: s) else { nextLine(reason: L("地址无效")); return }
+        guard let url = URL(string: s) else { recover(reason: L("地址无效")); return }
         activateAudio()
         setupRemote()
         let m = VLCMedia(url: url)
+        let hdr = lineHeaders(s)
         // 网络缓冲 1.5 秒：起播快，同时能扛住小抖动
         var opts: [String: Any] = [
             "network-caching": 1500,
@@ -592,8 +614,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         case "rtmp", "rtmps": opts["rtmp-caching"] = 1500   // 旧版 VLC 选项，不认识会忽略
         default: break
         }
-        // 兼容性：用和系统播放器一样的 UA，部分 CDN 会拦 VLC 默认 UA
-        opts["http-user-agent"] = "AppleCoreMedia/1.0.0.23E244 (iPhone; U; CPU OS 26_4 like Mac OS X; zh_cn)"
+        // 兼容性：用和系统播放器一样的 UA，部分 CDN 会拦 VLC 默认 UA；订阅给了 UA / Referer 就用订阅的
+        opts["http-user-agent"] = Self.header(hdr, "User-Agent") ?? Self.appleUA
+        if let ref = Self.header(hdr, "Referer") ?? Self.header(hdr, "Referrer") { opts["http-referrer"] = ref }
         // 清晰度：自适应（多档）线路直接选最高一档（有分辨率上限时在上限内选最高），不从低清慢慢爬
         opts["adaptive-logic"] = "highest"
         // 换台从 GOP 中间接入时，软解会先吐出灰色花屏帧：不显示损坏帧，等到关键帧再出画面
@@ -639,7 +662,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         mpvLastTime = -1
         e.setVideoEnabled(!inBackground)
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true,
-               maxHeight: store?.maxRes.height ?? -1, aspect: store?.aspect.vlc)
+               maxHeight: store?.maxRes.height ?? -1, aspect: store?.aspect.vlc, headers: lineHeaders(raw))
         setStatus(lineLabel + " " + L("连接中…"))
         setPlaying(false)
         setBuffering(true)
@@ -659,7 +682,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func mpvEvent(_ ev: MPVEvent, raw: String) {
-        guard core == .mpv, currentURL == raw else { return }
+        guard core == .mpv, playingURL == raw else { return }
         switch ev {
         case .started:
             mpvVideoOK = false
@@ -670,7 +693,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             if MPVEngine.existing?.paused == true { return }
             progressed()
             // 正在看的频道每 30 秒截一张，当作列表里的预览图（后台不截）
-            if !inBackground, mpvVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
+            if !inBackground, catchup == nil, mpvVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
                 lastSnap = Date()
                 let path = NSTemporaryDirectory() + "cur-\(UUID().uuidString).jpg"
                 MPVEngine.existing?.screenshot(to: path)
@@ -705,13 +728,14 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             store?.nowVideo = info
         case .ended(let err):
             if !linePlayed { mpvFailed(raw: raw) }   // 一次画面都没出过：可能是 MPV 不支持，同一条线路换 VLC
-            else { recover(reason: err ? L("线路出错") : L("线路中断")) }
+            else { recover(reason: err ? L("线路出错") : L("线路中断"), eof: !err) }
         }
     }
 
     /// MPV 播不了 / 没画面：同一条线路换 VLC 再试，不算换线
     private func mpvFailed(raw: String) {
-        guard core == .mpv, currentURL == raw else { return }
+        guard core == .mpv, playingURL == raw else { return }
+        LiveLog.w("内核", "MPV 打不开 / 没出画面（\(MPVEngine.existing?.lastErrorText ?? "")），同一条线路改用 VLC")
         mpvBad.insert(raw)
         start(raw)
     }
@@ -742,7 +766,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         ksLastTime = -1
         e.setVideoEnabled(!inBackground)
         e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true,
-               maxHeight: store?.maxRes.height ?? -1, aspect: store?.aspect)
+               maxHeight: store?.maxRes.height ?? -1, aspect: store?.aspect, headers: lineHeaders(raw))
         setStatus(lineLabel + " " + L("连接中…"))
         setPlaying(false)
         setBuffering(true)
@@ -761,7 +785,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func ksEvent(_ ev: KSEvent, raw: String) {
-        guard core == .ks, currentURL == raw else { return }
+        guard core == .ks, playingURL == raw else { return }
         switch ev {
         case .opened:
             break
@@ -772,7 +796,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             // 有画面才算播起来（只有声音没画面时交给看门狗 4 秒后换 VLC）
             if ksVideoOK || inBackground { progressed() } else { lastProgress = Date() }
             // 正在看的频道每 30 秒截一张，当作列表里的预览图（后台不截）
-            if !inBackground, ksVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
+            if !inBackground, catchup == nil, ksVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
                 lastSnap = Date()
                 let name = c.name
                 KSEngine.existing?.snapshot { img in
@@ -802,13 +826,14 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             store?.nowVideo = info
         case .ended(let err):
             if !linePlayed { ksFailed(raw: raw) }   // 一次画面都没出过：可能是 KSPlayer 不支持，同一条线路换 VLC
-            else { recover(reason: err ? L("线路出错") : L("线路中断")) }
+            else { recover(reason: err ? L("线路出错") : L("线路中断"), eof: !err) }
         }
     }
 
     /// KSPlayer 播不了 / 没画面：同一条线路换 VLC 再试，不算换线
     private func ksFailed(raw: String) {
-        guard core == .ks, currentURL == raw else { return }
+        guard core == .ks, playingURL == raw else { return }
+        LiveLog.w("内核", "KSPlayer 打不开 / 4 秒没出画面（\(KSEngine.existing?.lastErrorText ?? "")），同一条线路改用 VLC")
         ksBad.insert(raw)
         start(raw)
     }
@@ -831,7 +856,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         aetherVideoOK = false
         aetherLastTime = -1
         aetherCodec = ""
-        e.load(raw, muted: !audioGateOpen, hls: StreamProto.isHLS(raw), userAgent: Self.appleUA, aspect: store?.aspect)
+        e.load(raw, muted: !audioGateOpen, hls: StreamProto.isHLS(raw),
+               userAgent: Self.header(lineHeaders(raw), "User-Agent") ?? Self.appleUA, aspect: store?.aspect)
         setStatus(lineLabel + " " + L("连接中…"))
         setPlaying(false)
         setBuffering(true)
@@ -851,7 +877,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func aetherEvent(_ ev: AetherEvent, raw: String) {
-        guard core == .aether, currentURL == raw else { return }
+        guard core == .aether, playingURL == raw else { return }
         switch ev {
         case .opened:
             break
@@ -862,7 +888,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             // 有画面才算播起来（只有声音没画面时交给看门狗 4 秒后换 VLC）
             if aetherVideoOK || inBackground { progressed() } else { lastProgress = Date() }
             // 正在看的频道每 30 秒截一张，当作列表里的预览图（后台不截）
-            if !inBackground, aetherVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
+            if !inBackground, catchup == nil, aetherVideoOK, Date().timeIntervalSince(lastSnap) > 30, let c = channel {
                 lastSnap = Date()
                 let name = c.name
                 AetherKernel.existing?.snapshot { img in
@@ -896,7 +922,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             store?.nowVideo = info
         case .ended(let err):
             if !linePlayed { aetherFailed(raw: raw) }   // 一次画面都没出过：可能是引擎不支持，同一条线路换 VLC
-            else { recover(reason: err ? L("线路出错") : L("线路中断")) }
+            else { recover(reason: err ? L("线路出错") : L("线路中断"), eof: !err) }
         }
     }
 
@@ -913,7 +939,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     /// AetherEngine 播不了 / 没画面：同一条线路换 VLC 再试，不算换线
     private func aetherFailed(raw: String) {
-        guard core == .aether, currentURL == raw else { return }
+        guard core == .aether, playingURL == raw else { return }
+        LiveLog.w("内核", "AetherEngine 打不开 / 4 秒没出画面（\(AetherKernel.existing?.lastErrorText ?? "")），同一条线路改用 VLC")
         aetherBad.insert(raw)
         start(raw)
     }
@@ -923,7 +950,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func startSystem(_ url: URL, raw: String) {
         activateAudio()
         setupRemote()
-        let item = AVPlayerItem(url: url)
+        let hdr = lineHeaders(raw)
+        let item = hdr.isEmpty ? AVPlayerItem(url: url)
+            : AVPlayerItem(asset: AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": hdr]))
         item.preferredForwardBufferDuration = 2   // 直播：少缓冲一点，起播快、延迟低
         item.preferredPeakBitRate = 0             // 不限码率：4K / 高码率档位也能选
         if let r = store?.maxRes, r != .auto { item.preferredMaximumResolution = r.size }
@@ -962,8 +991,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             },
             nc.addObserver(forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main) { [weak self] _ in
                 Task { @MainActor in
-                    guard let self = self, self.core == .system, self.currentURL == raw else { return }
-                    self.recover(reason: L("线路中断"))
+                    guard let self = self, self.core == .system, self.playingURL == raw else { return }
+                    self.recover(reason: L("线路中断"), eof: true)
                 }
             },
         ]
@@ -994,14 +1023,16 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     }
 
     private func sysStatus(_ st: AVPlayerItem.Status, raw: String) {
-        guard core == .system, currentURL == raw else { return }
+        guard core == .system, playingURL == raw else { return }
         if st == .failed { sysFailed(raw: raw) }
         else if st == .readyToPlay { readSysFormat() }
     }
 
     /// 系统内核播不了（比如 TS 里的 H.265、奇怪的封装），同一条线路换 VLC 再试，不算换线
     private func sysFailed(raw: String) {
-        guard core == .system, currentURL == raw else { return }
+        guard core == .system, playingURL == raw else { return }
+        let err = sys?.currentItem?.error?.localizedDescription ?? "4 秒没播起来"
+        LiveLog.w("内核", "系统内核播不了（\(err)），同一条线路改用 VLC")
         vlcOnly.insert(raw)
         start(raw)
     }
@@ -1081,15 +1112,15 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         guard channel != nil else { return nil }
         guard PiPHub.supported else { return L("这台设备不支持画中画") }
         if core == .system || tapMode {
-            if tapMode { pipTap = true }   // 画面增强中开画中画：到后台也保持交出画面
+            if tapMode { pipTap = true }   // 已在交画面（自动画中画准备）：到后台也保持交出画面
             pip.start()
             if !pip.possible { pendingPiP = 10; tryPendingPiP() }
             return nil
         }
         // VLC 线路：切到“把画面交出来”的模式（重连一下当前线路），画面出来后自动进入画中画
-        guard #available(iOS 17.0, *), Enhance.tapAvailable, !pipTapFailed else { return L("这条线路暂时不支持画中画") }
+        guard #available(iOS 17.0, *), VLCFrameTap.isAvailable, !pipTapFailed else { return L("这条线路暂时不支持画中画") }
         pipTap = true
-        if let c = channel, c.urls.indices.contains(lineIndex) { start(c.urls[lineIndex]) }
+        restartCurrent()
         guard tapMode else { pipTap = false; return L("这条线路暂时不支持画中画") }
         pendingPiP = 25
         tryPendingPiP()
@@ -1126,6 +1157,10 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     var lineLabel: String {
         guard let c = channel else { return "" }
+        // 订阅里给了线路名（$名字）就显示线路名
+        if c.urls.indices.contains(lineIndex), let n = c.lineNames[c.urls[lineIndex]], !n.isEmpty {
+            return c.urls.count > 1 ? "\(n) \(lineIndex + 1)/\(c.urls.count)" : n
+        }
         return c.urls.count > 1 ? LF("线路 %@", "\(lineIndex + 1)/\(c.urls.count)") : LF("线路 %@", "1")
     }
 
@@ -1137,7 +1172,20 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     func switchLine() {
         guard let c = channel, c.urls.count > 1 else { return }
-        play(c, line: (lineIndex + 1) % c.urls.count)
+        pickLine((lineIndex + 1) % c.urls.count)
+    }
+
+    /// 手动选线路：直播换线；回看中就在新线路上接着回看（新线路不支持回看时回到直播）
+    func pickLine(_ i: Int) {
+        guard let c = channel, c.urls.indices.contains(i) else { return }
+        LiveLog.i("换线", "手动切到线路 \(i + 1)")
+        if catchup != nil, Catchup.url(channel: c, lineURL: c.urls[i], start: Date().addingTimeInterval(-60), end: Date()) != nil {
+            setLine(i)
+            catchupTried = []
+            _ = startCatchup(offset: catchupPos)
+            return
+        }
+        play(c, line: i)
     }
 
     /// 换台：d = +1 下一台，-1 上一台。返回换到的频道
@@ -1145,17 +1193,24 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     func zap(_ d: Int) -> Channel? {
         let list = zapList.isEmpty ? (store?.channels ?? []) : zapList
         guard !list.isEmpty else { return nil }
-        let i = list.firstIndex { $0.name == channel?.name } ?? 0
-        let c = list[(i + d + list.count * 2) % list.count]
+        let c: Channel
+        if let i = list.firstIndex(where: { $0.name == channel?.name }) {
+            c = list[(i + d + list.count * 2) % list.count]
+        } else {
+            // 当前台不在列表里：下一台从第一个开始，上一台从最后一个开始
+            c = d > 0 ? list[0] : list[list.count - 1]
+        }
         play(c)
         return c
     }
 
     /// 线路出问题：这条线路刚才能播，先原地重连一次（网络抖一下最常见，主线路画质最好）；
-    /// 重连后还不行，再换下一条线路
-    private func recover(reason: String) {
+    /// 重连后还不行，再换下一条线路。eof = 流正常结束（回看播到段尾）
+    private func recover(reason: String, eof: Bool = false) {
+        if catchup != nil { catchupRecover(reason, eof: eof); return }
         if linePlayed, Date().timeIntervalSince(lastReconnect) > 45, let u = currentURL {
             lastReconnect = Date()
+            LiveLog.w("看门狗", "\(reason)：原线路重连一次（\(lineLabel)）")
             setStatus(reason + "，" + L("重新连接…"))
             start(u)
             return
@@ -1170,17 +1225,19 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             if everPlayed && retryRounds < 3 {
                 retryRounds += 1
                 triedLines = []
+                LiveLog.w("换线", "\(c.name)：\(reason)，所有线路都试过，2 秒后整轮重试（第 \(retryRounds) 轮）")
                 setStatus(LF("%@，正在重试", reason))
                 setBuffering(true)
                 let name = c.name
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(nanoseconds: 2_000_000_000)
-                    guard let self = self, let cur = self.channel, cur.name == name, !self.userPaused else { return }
+                    guard let self = self, let cur = self.channel, cur.name == name, !self.userPaused, self.catchup == nil else { return }
                     self.autoSwitch = true
                     self.play(cur, line: self.store?.preferredLine[name] ?? 0)
                 }
                 return
             }
+            LiveLog.e("换线", "\(c.name)：所有线路都无法播放（\(reason)）")
             setStatus(LF("所有线路都无法播放（%@）", reason))
             setBuffering(false)
             watchdog?.invalidate()
@@ -1188,12 +1245,14 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         }
         var n = (lineIndex + 1) % c.urls.count
         while triedLines.contains(n) { n = (n + 1) % c.urls.count }
+        LiveLog.w("换线", "\(c.name)：\(reason)，自动切到线路 \(n + 1)")
         setStatus(LF("%@，切换到线路 %@", reason, "\(n + 1)"))
         autoSwitch = true
         play(c, line: n)
     }
 
     func stop() {
+        if let c = channel { LiveLog.i("停止", c.name) }
         watchdog?.invalidate()
         pendingPiP = 0
         pipTap = false
@@ -1205,27 +1264,25 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         setFormat(StreamFormat())
         setCore(.vlc)
         if player.media != nil || tapMode {
-            if #available(iOS 26.0, *), let e = engine as? EnhanceEngine { e.stop(); e.renderer.clear() }
-            retirePlayer()
-            tap = nil; engine = nil; tapMode = false
-            setEnhanceActive(false)
+            retirePlayer()   // VLC 在后台 stop / 销毁
+            tap = nil; tapMode = false
             player.delegate = self
             player.drawable = holder
             vlcView.isHidden = false
-            enhancedView.isHidden = true
+            tapView.isHidden = true
         }
         setPlaying(false)
         setBuffering(false)
         userPaused = false
+        pausedAt = nil
+        interrupted = false
+        wasPlayingBeforeInterrupt = false
         resumeOnForeground = false
+        playingURL = nil
+        if catchup != nil { catchup = nil }
+        catchupClock.reset()
         LiveNow.end()
         clearNowPlaying()
-        // 功能保持关闭：退出播放后增强回到关闭
-        if !(store?.enhanceKeep ?? false) {
-            setWant(false, false)
-        }
-        setEnhanceStatus("")
-        if tapMode { rebuildPlayer(tap: false) }
         channel = nil
     }
 
@@ -1263,6 +1320,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     func togglePause() {
         if engineIsPlaying {
             userPaused = true
+            pausedAt = Date()
             pauseEngine()
             setPlaying(false)
         } else {
@@ -1273,6 +1331,20 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     private func resume() {
         guard hasMedia else { return }
+        let pausedFor = pausedAt.map { Date().timeIntervalSince($0) } ?? 0
+        let from = pausedAt
+        pausedAt = nil
+        // 时移：能回看的频道在直播里暂停超过 10 秒，继续播放时从暂停的那一刻接着看（APTV 同款）
+        if catchup == nil, pausedFor > 10, let t = from, channel?.supportsCatchup == true {
+            startTimeshift(from: t)
+            return
+        }
+        // 回看 / 时移里暂停太久（连接多半已被服务器断开）：在原来的位置重新请求
+        if catchup != nil, pausedFor > 30 {
+            userPaused = false
+            catchupTried = []
+            if startCatchup(offset: catchupPos) { return }
+        }
         userPaused = false
         lastProgress = Date()
         startedAt = Date()
@@ -1299,6 +1371,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if !allow {
             if engineIsPlaying {
                 userPaused = true
+                pausedAt = Date()
                 pauseEngine()
                 setPlaying(false)
                 resumeOnForeground = true
@@ -1323,10 +1396,6 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         if core == .ks { KSEngine.existing?.setVideoEnabled(false) }
         // AetherEngine：后台由引擎自己处理（原生路径继续出声，软件路径转纯音频）
         if core == .aether { AetherKernel.existing?.setVideoEnabled(false) }
-        // 继续播声音；画面增强先停掉（后台不能用 GPU），回到前台再恢复
-        if tapMode, !pipTap, !autoTap, let c = channel, c.urls.indices.contains(lineIndex) {
-            start(c.urls[lineIndex])
-        }
     }
 
     /// App 回到前台
@@ -1346,7 +1415,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             resume()
         }
         pushLive()
-        if shouldTap != tapMode { applyEnhance() }
+        if shouldTap != tapMode { applyTap() }
     }
 
     // MARK: 锁屏 / 控制中心 / 耳机
@@ -1386,7 +1455,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func updateNowPlaying() {
         guard let c = channel else { return }
         let now = store?.nowNext(c).now
-        let title = now?.title ?? L("直播中")
+        var title = now?.title ?? L("直播中")
+        if let cu = catchup { title = cu.timeshift ? L("时移") + " · " + title : L("回看") + " · " + cu.title }
         let key = "\(c.name)|\(title)|\(isPlaying)"
         if key == lastNowPlaying { return }
         lastNowPlaying = key
@@ -1394,7 +1464,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             MPMediaItemPropertyTitle: title,
             MPMediaItemPropertyArtist: c.name,
             MPMediaItemPropertyAlbumTitle: "NPTV",
-            MPNowPlayingInfoPropertyIsLiveStream: true,
+            MPNowPlayingInfoPropertyIsLiveStream: catchup == nil,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         if let img = Thumbs.shared.cached(c.name) {
@@ -1421,29 +1491,41 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     private func startWatchdog() {
         watchdog?.invalidate()
-        watchdog = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        // .common 模式：横屏滑动频道面板时看门狗、灵动岛照常走（默认模式在滑动时会停）
+        let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.check() }
         }
+        RunLoop.main.add(t, forMode: .common)
+        watchdog = t
+        lastTick = Date()
     }
 
     private func check() {
         guard channel != nil, hasMedia else { return }
+        // 回看进度：真的在播才走（暂停 / 缓冲 / 打断不算）
+        let now = Date()
+        let dt = now.timeIntervalSince(lastTick)
+        lastTick = now
+        if catchup != nil {
+            if isPlaying, !userPaused, !interrupted, !isBuffering, dt > 0, dt < 3 { catchupPlayed += dt }
+            updateCatchupClock()
+        }
         pushLive()
-        if userPaused { return }
+        if userPaused || interrupted { return }
         let idle = Date().timeIntervalSince(lastProgress)
         // 起播 15 秒内没画面，或播放中卡住 10 秒，换线
         // 系统内核 10 秒没起来：同一条线路换 VLC 再试一次
-        if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 4, let u = currentURL { sysFailed(raw: u); return }
+        if core == .system && !isPlaying && Date().timeIntervalSince(startedAt) > 4, let u = playingURL { sysFailed(raw: u); return }
         // MPV 有声音没画面超过 4 秒：同一条线路换 VLC 再试一次（完全连不上的线路照常 8 秒换下一条，不多等）
-        if core == .mpv, isPlaying, !mpvVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
+        if core == .mpv, isPlaying, !mpvVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = playingURL {
             mpvFailed(raw: u); return
         }
         // KSPlayer 4 秒还没出第一帧画面（不管有没有声音）：同一条线路换 VLC 再试一次
-        if core == .ks, !ksVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
+        if core == .ks, !ksVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = playingURL {
             ksFailed(raw: u); return
         }
         // AetherEngine 4 秒还没出第一帧画面（不管有没有声音）：同一条线路换 VLC 再试一次
-        if core == .aether, !aetherVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = currentURL {
+        if core == .aether, !aetherVideoOK, !inBackground, Date().timeIntervalSince(startedAt) > 4, let u = playingURL {
             aetherFailed(raw: u); return
         }
         // VLC 显示在播但 8 秒还没解出一帧画面（黑屏没声音，录屏里 4K 台出现过）：当作没连上，重连 / 换线
@@ -1457,6 +1539,231 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         else if isPlaying && idle > 5 && linePlayed && Date().timeIntervalSince(lastReconnect) > 45 { recover(reason: L("画面卡住")) }
         else if isPlaying && idle > 8 { recover(reason: L("画面卡住")) }
     }
+
+    // MARK: 2.5.0 音频打断（来电 / 语音消息 / Siri / 别的 App 出声），四个内核都一样处理
+
+    private func observeInterruptions() {
+        guard interruptObs == nil else { return }
+        interruptObs = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] n in
+            MainActor.assumeIsolated {
+                guard let self = self, self.channel != nil,
+                      let raw = n.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if type == .began {
+                    // 系统已经把声音停了：内核也暂停，播放键显示“播放”，看门狗不把它当卡住去换线
+                    self.interrupted = true
+                    if !self.userPaused, self.isPlaying || self.engineIsPlaying { self.wasPlayingBeforeInterrupt = true }
+                    if self.hasMedia { self.pauseEngine() }
+                    if self.pausedAt == nil { self.pausedAt = Date() }
+                    self.setPlaying(false)
+                    LiveLog.i("音频", "声音被打断（来电 / 消息 / 别的 App），暂停")
+                    self.pushLive()
+                } else {
+                    self.interrupted = false
+                    let o = n.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+                    let should = AVAudioSession.InterruptionOptions(rawValue: o).contains(.shouldResume)
+                    let bgOK = !self.inBackground || (self.store?.backgroundPlay ?? true)
+                    if self.wasPlayingBeforeInterrupt, !self.userPaused, should, bgOK {
+                        self.wasPlayingBeforeInterrupt = false
+                        LiveLog.i("音频", "打断结束，继续播放")
+                        self.resume()
+                    } else if self.wasPlayingBeforeInterrupt {
+                        // 系统没说可以恢复：保持暂停，等用户点播放（看门狗不换线）
+                        self.wasPlayingBeforeInterrupt = false
+                        self.userPaused = true
+                        LiveLog.i("音频", "打断结束，系统未允许自动恢复，保持暂停")
+                    }
+                    self.lastProgress = Date()
+                    self.startedAt = Date()
+                    self.pushLive()
+                }
+            }
+        }
+    }
+
+    // MARK: 2.5.0 回看 / 时移
+
+    /// 回看进度（秒，从节目 / 时移起点算）
+    var catchupPos: Double { catchupBase + catchupPlayed }
+
+    /// 回看的总长：节目 = 节目时长；时移 = 起点到现在
+    var catchupDuration: Double {
+        guard let cu = catchup else { return 0 }
+        return cu.timeshift ? max(Date().timeIntervalSince(cu.start), 0) : max(cu.end.timeIntervalSince(cu.start), 0)
+    }
+
+    private func updateCatchupClock() {
+        guard catchup != nil else { catchupClock.reset(); return }
+        let d = catchupDuration
+        catchupClock.set(position: min(catchupPos, d), duration: d, paused: userPaused || !isPlaying)
+    }
+
+    /// 能回看的线路地址：优先当前线路，再试其他没失败过的线路
+    private func catchupTarget(start: Date, end: Date) -> (line: Int, url: String)? {
+        guard let c = channel else { return nil }
+        let order = [lineIndex] + c.urls.indices.filter { $0 != lineIndex }
+        for i in order where c.urls.indices.contains(i) && !catchupTried.contains(i) {
+            if let u = Catchup.url(channel: c, lineURL: c.urls[i], start: start, end: end) { return (i, u) }
+        }
+        return nil
+    }
+
+    /// 回看一个已经开始的节目（从节目开头播）。返回要提示的文字（nil = 已开始播放）
+    @discardableResult
+    func playCatchup(_ p: Programme) -> String? {
+        guard let c = channel else { return nil }
+        guard c.supportsCatchup else { return L("这个频道不支持回看") }
+        guard p.start < Date().addingTimeInterval(-5) else { return L("节目还没开始") }
+        let old = catchup
+        catchupTried = []
+        catchup = CatchupPlay(title: p.title, start: p.start, end: p.stop, timeshift: false)
+        LiveLog.i("回看", "\(c.name) · \(p.title) · \(Fmt.hm.string(from: p.start))–\(Fmt.hm.string(from: p.stop))")
+        if startCatchup(offset: 0) { return nil }
+        catchup = old
+        LiveLog.e("回看", "\(c.name)：没有支持回看的线路")
+        return L("这个频道的线路都不支持回看")
+    }
+
+    /// 时移：从某个时间点接着看（直播里暂停后继续播放时用）
+    private func startTimeshift(from t: Date) {
+        guard let c = channel else { return }
+        catchupTried = []
+        catchup = CatchupPlay(title: L("时移"), start: t, end: .distantFuture, timeshift: true)
+        LiveLog.i("时移", "\(c.name)：从 \(Fmt.hm.string(from: t)) 接着播")
+        if !startCatchup(offset: 0) {
+            // 线路都拼不出回看地址：回到直播
+            LiveLog.w("时移", "\(c.name)：没有支持回看的线路，回到直播")
+            play(c, line: lineIndex)
+        }
+    }
+
+    /// 回看里拖进度条：在新位置重新请求（主流 IPTV 回看都是按时间重新拼地址，不依赖服务器支持拖动）
+    func seekCatchup(to seconds: Double) {
+        guard catchup != nil else { return }
+        let t = min(max(seconds, 0), max(catchupDuration - 3, 0))
+        LiveLog.i("回看", "跳到 \(Int(t)) 秒")
+        catchupTried = []
+        _ = startCatchup(offset: t)
+    }
+
+    /// 回到直播（回看 / 时移里点“返回直播”）
+    func backToLive() {
+        guard let c = channel else { return }
+        LiveLog.i("回看", "\(c.name)：返回直播")
+        triedLines = []
+        play(c, line: store?.preferredLine[c.name] ?? lineIndex)
+    }
+
+    /// 从节目开头第 offset 秒起播一段回看；结束时间 = 节目结束和现在里早的那个（服务器一般不接受未来的结束时间）
+    private func startCatchup(offset: Double) -> Bool {
+        guard let cu = catchup else { return false }
+        let now = Date()
+        let segStart = cu.start.addingTimeInterval(max(0, offset))
+        let segEnd = min(cu.end, now)
+        if segEnd.timeIntervalSince(segStart) < 3 {
+            // 已经追到直播
+            backToLive()
+            return true
+        }
+        guard let t = catchupTarget(start: segStart, end: segEnd) else { return false }
+        setLine(t.line)
+        catchupBase = max(0, offset)
+        catchupSegEnd = segEnd
+        keepPref = true          // 回看用的线路不记成直播首选
+        userPaused = false
+        pausedAt = nil
+        startPlayable(t.url)
+        catchupPlayed = 0
+        updateCatchupClock()
+        return true
+    }
+
+    /// 回看出问题 / 播到段尾
+    private func catchupRecover(_ reason: String, eof: Bool) {
+        guard let cu = catchup else { return }
+        if eof && linePlayed {
+            if catchupSegEnd < cu.end.addingTimeInterval(-5) {
+                // 这段请求只到“当时的现在”（正在播的节目 / 时移）：还落后直播 10 秒以上就接着请求下一段，否则回直播
+                if Date().timeIntervalSince(catchupSegEnd) > 10 {
+                    catchupTried = []
+                    _ = startCatchup(offset: catchupSegEnd.timeIntervalSince(cu.start))
+                } else {
+                    backToLive()
+                }
+                return
+            }
+            // 节目播完：下一个节目也已经播完就接着回看它，否则回直播（APTV 同款）
+            if !cu.timeshift, let c = channel,
+               let next = store?.programmes(for: c).first(where: { $0.start >= cu.end.addingTimeInterval(-30) && $0.start > cu.start }),
+               next.stop <= Date() {
+                LiveLog.i("回看", "节目播完，接着回看下一个：\(next.title)")
+                playCatchup(next)
+            } else {
+                LiveLog.i("回看", "节目播完，回到直播")
+                backToLive()
+            }
+            return
+        }
+        LiveLog.w("回看", "\(reason)（\(lineLabel)）")
+        // 播过画面：先原地重连一次
+        if linePlayed, Date().timeIntervalSince(lastReconnect) > 45 {
+            lastReconnect = Date()
+            setStatus(reason + "，" + L("重新连接…"))
+            _ = startCatchup(offset: catchupPos)
+            return
+        }
+        // 换一条支持回看的线路
+        catchupTried.insert(lineIndex)
+        if startCatchup(offset: catchupPos) {
+            LiveLog.w("回看", "改用线路 \(lineIndex + 1)")
+            return
+        }
+        LiveLog.e("回看", "\(channel?.name ?? "")：回看失败（\(reason)）")
+        setStatus(LF("回看失败（%@）", reason))
+        setPlaying(false)
+        setBuffering(false)
+        watchdog?.invalidate()
+    }
+
+    // MARK: 2.5.0 音轨 / 字幕（M1）
+
+    /// 当前内核的音轨 / 字幕（打开菜单时读一次，不放进播放中的刷新）
+    func trackList() -> PlayerTrackList {
+        switch core {
+        case .vlc:
+            guard player.media != nil else { return PlayerTrackList(audioSupported: true, subtitleSupported: true) }
+            return PlayerTracks.vlc(player)
+        case .system: return PlayerTracks.system(sys?.currentItem)
+        case .mpv: return MPVEngine.existing?.tracks ?? .unsupported
+        case .ks: return KSEngine.existing?.tracks ?? .unsupported
+        case .aether: return AetherKernel.existing?.tracks ?? .unsupported
+        }
+    }
+
+    func selectAudioTrack(_ id: Int) {
+        LiveLog.i("音轨", "切到 \(id)（\(Self.coreName(core))）")
+        switch core {
+        case .vlc: PlayerTracks.selectVLC(player, audio: id)
+        case .system: PlayerTracks.selectSystem(sys?.currentItem, audio: id)
+        case .mpv: MPVEngine.existing?.setAudioTrack(id)
+        case .ks: KSEngine.existing?.setAudioTrack(id)
+        case .aether: break
+        }
+    }
+
+    func selectSubtitle(_ id: Int) {
+        LiveLog.i("字幕", "切到 \(id)（\(Self.coreName(core))）")
+        switch core {
+        case .vlc: PlayerTracks.selectVLC(player, subtitle: id)
+        case .system: PlayerTracks.selectSystem(sys?.currentItem, subtitle: id)
+        case .mpv: MPVEngine.existing?.setSubtitleTrack(id)
+        case .ks: KSEngine.existing?.setSubtitleTrack(id)
+        case .aether: break
+        }
+    }
+
+    /// 当前内核名（界面显示用）
+    var coreDisplayName: String { core == .system ? L("系统") : Self.coreName(core) }
 
     // MARK: VLCMediaPlayerDelegate
 
@@ -1473,6 +1780,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         lastProgress = Date()
         syncAudioGate()
         if !isPlaying {
+            if !linePlayed {
+                LiveLog.i("出画面", "\(channel?.name ?? "") · \(lineLabel) · \(Self.coreName(core)) · \(LiveLog.ms(lineStartAt)) ms")
+            }
             setPlaying(true)
             setBuffering(false)
             userPaused = false
@@ -1500,9 +1810,9 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
                 if store?.nowVideo != info { store?.nowVideo = info }
             }
         }
-        // 在后台不截图
-        if !inBackground {
-            // 增强模式下 VLC 截图可能失效：直接用最近一帧做预览图
+        // 在后台 / 回看时不截图（预览图是直播画面）
+        if !inBackground && catchup == nil {
+            // 交画面（画中画）模式下 VLC 截图可能失效：直接用最近一帧做预览图
             if tapMode, Date().timeIntervalSince(lastSnap) > 30, let pb = tap?.latest, let c = channel {
                 lastSnap = Date()
                 let name = c.name
@@ -1555,7 +1865,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         guard core == .vlc else { return }
         switch player.state {
         case .error: recover(reason: L("线路出错"))
-        case .ended: recover(reason: L("线路中断"))
+        case .ended: recover(reason: L("线路中断"), eof: true)
         case .buffering: setBuffering(!isPlaying)
         case .paused: setPlaying(false)
         case .stopped: break
@@ -1568,7 +1878,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 /// 适应 = 完整显示（可能有黑边）；填充 = 等比放大铺满、裁掉边缘；拉伸 = 拉满整个区域、不裁切。
 /// 用容器的大小 + 缩放实现，VLC 画面和增强画面（AVSampleBufferDisplayLayer）都一样生效。
 final class VideoHost: UIView {
-    var mode: FitMode = .fill { didSet { if mode != oldValue { setNeedsLayout() } } }
+    var mode: FitMode = .fit { didSet { if mode != oldValue { setNeedsLayout() } } }
     var aspect: CGFloat = 16.0 / 9.0
     weak var video: UIView?
 

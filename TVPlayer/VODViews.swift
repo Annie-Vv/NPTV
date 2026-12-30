@@ -57,6 +57,10 @@ actor PosterCache {
         guard let u = URL(string: url) ?? URL(string: enc) else { return nil }
         var req = URLRequest(url: u, timeoutInterval: 12)
         req.setValue(VODService.userAgent, forHTTPHeaderField: "User-Agent")
+        // 2.5.0：豆瓣图片没有 Referer 返回 418
+        if let h = u.host?.lowercased(), h.hasSuffix("doubanio.com") || h.hasSuffix("douban.com") {
+            req.setValue("https://movie.douban.com/", forHTTPHeaderField: "Referer")
+        }
         guard let (d, r) = try? await VODService.session.data(for: req),
               (r as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
               let i = decode(d) else { return nil }
@@ -160,6 +164,13 @@ final class VODBrowseModel: ObservableObject {
     @Published var error: String?
     @Published var page = 0
     @Published var pageCount = 1
+    /// 2.5.0：type 4 筛选条件（首页 filters，按顶级分类 id）和已选值
+    @Published var filters: [String: [VODFilter]] = [:]
+    @Published var selected: [String: String] = [:]
+    /// 2.5.0：苹果CMS 没有服务端筛选：对已加载的影片做 年份 / 地区 / 类型 筛选（当前页筛选）
+    @Published var localFilter: [String: String] = [:]
+    private var catNames: [String] = []
+    private var isT4 = false
     private(set) var sourceID: UUID?
     private var task: Task<Void, Never>?
     private var catTask: Task<Void, Never>?
@@ -178,13 +189,77 @@ final class VODBrowseModel: ObservableObject {
         return top
     }
 
+    /// 当前分类可用的筛选项（TVBox 按顶级分类 id 给）
+    var currentFilters: [VODFilter] {
+        guard isT4, !top.isEmpty else { return [] }
+        return filters[top] ?? (sub.isEmpty ? [] : filters[sub] ?? [])
+    }
+
+    /// 实际请求带的筛选（只带和默认值不同的）
+    var activeFilters: [String: String] {
+        var out: [String: String] = [:]
+        for f in currentFilters {
+            if let v = selected[f.key], v != f.defaultValue || !f.initial.isEmpty { out[f.key] = v }
+            else if !f.initial.isEmpty { out[f.key] = f.initial }
+        }
+        return out
+    }
+
+    func setFilter(_ key: String, _ value: String, source: VODSource) {
+        guard selected[key] != value else { return }
+        selected[key] = value
+        reload(source)
+    }
+
+    // MARK: 当前页筛选（苹果CMS）
+
+    struct LocalKey: Identifiable { var key: String; var name: String; var id: String { key } }
+    static let localKeys: [LocalKey] = [LocalKey(key: "type", name: L("类型")), LocalKey(key: "year", name: L("年份")),
+                                        LocalKey(key: "area", name: L("地区"))]
+
+    static func localValue(_ it: VODItem, _ key: String) -> String {
+        switch key {
+        case "type": return it.typeName.trimmingCharacters(in: .whitespaces)
+        case "year": return it.year.trimmingCharacters(in: .whitespaces)
+        default: return it.area.trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    /// 已加载影片里出现过的值（按出现次数排序，最多 20 个）
+    func localOptions(_ key: String) -> [String] {
+        var count: [String: Int] = [:]
+        for it in items {
+            let v = Self.localValue(it, key)
+            if !v.isEmpty { count[v, default: 0] += 1 }
+        }
+        let sorted = count.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key > $1.key }.map { $0.key }
+        return Array((key == "year" ? sorted.sorted(by: >) : sorted).prefix(20))
+    }
+
+    var shownItems: [VODItem] {
+        let f = localFilter.filter { !$0.value.isEmpty }
+        guard !f.isEmpty else { return items }
+        return items.filter { it in f.allSatisfy { Self.localValue(it, $0.key) == $0.value } }
+    }
+
     func setSource(_ s: VODSource?, store: VODStore) {
-        guard let s = s else { sourceID = nil; categories = []; items = []; error = nil; return }
+        guard let s = s else { sourceID = nil; categories = []; items = []; error = nil; filters = [:]; return }
         if sourceID == s.id && (!items.isEmpty || loading) { return }
         sourceID = s.id
+        catNames = s.categories
+        isT4 = s.isT4
         top = ""; sub = ""
+        selected = [:]; localFilter = [:]
+        filters = [:]
         categories = store.categoryCache[s.id] ?? []
         reload(s)
+        if s.isT4 {
+            Task {
+                let f = await VODService.cachedFilters(s)
+                guard self.sourceID == s.id, self.filters.isEmpty, !f.isEmpty else { return }
+                self.filters = f
+            }
+        }
         if categories.isEmpty {
             catTask?.cancel()
             catTask = Task {
@@ -195,8 +270,11 @@ final class VODBrowseModel: ObservableObject {
                     if self.categories.isEmpty { self.categories = c.categories }
                     if c.age < VODPageCache.ttl { return }
                 }
-                let c = (try? await VODService.categories(s)) ?? []
-                guard !Task.isCancelled, self.sourceID == s.id, !c.isEmpty else { return }
+                guard let h = try? await VODService.home(s) else { return }
+                let c = h.categories
+                guard !Task.isCancelled, self.sourceID == s.id else { return }
+                if !h.filters.isEmpty { self.filters = h.filters }
+                guard !c.isEmpty else { return }
                 store.categoryCache[s.id] = c
                 self.categories = c
             }
@@ -205,12 +283,14 @@ final class VODBrowseModel: ObservableObject {
 
     func selectTop(_ id: String, source: VODSource) {
         top = id
+        selected = [:]; localFilter = [:]
         sub = children(id).first?.id ?? ""
         reload(source)
     }
 
     func selectSub(_ id: String, source: VODSource) {
         sub = id
+        localFilter = [:]
         reload(source)
     }
 
@@ -224,25 +304,27 @@ final class VODBrowseModel: ObservableObject {
         pageCount = 1
         error = nil
         let t = typeID
+        let f = activeFilters
         task = Task {
-            if let c = await VODService.cachedList(s, type: t, page: 1) {
-                guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t else { return }
+            if let c = await VODService.cachedList(s, type: t, page: 1, filters: f) {
+                guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t, self.activeFilters == f else { return }
                 self.apply(c.page, replace: true)
                 if c.age < VODPageCache.ttl { return }
                 VODLog.i("缓存", "\(s.name)：先显示 \(Int(c.age / 60)) 分钟前的缓存，后台刷新")
                 await self.revalidate(s, type: t)
                 return
             }
-            guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t else { return }
+            guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t, self.activeFilters == f else { return }
             self.loadMore(s)
         }
     }
 
     /// 后台刷新第一页（不显示转圈；失败保留缓存内容）
     private func revalidate(_ s: VODSource, type t: String?, force: Bool = false) async {
+        let f = activeFilters
         do {
-            let p = try await VODService.list(s, type: t, page: 1)
-            guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t, force || self.page <= 1 else { return }
+            let p = try await VODService.list(s, type: t, page: 1, filters: f)
+            guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t, self.activeFilters == f, force || self.page <= 1 else { return }
             self.apply(p, replace: true)
             self.error = nil
         } catch {
@@ -280,7 +362,8 @@ final class VODBrowseModel: ObservableObject {
         if p.items.isEmpty { pageCount = page }
         // 这一页全是已有的影片（接口不认页码）：不再往下翻
         if !replace && fresh.isEmpty { pageCount = page }
-        if categories.isEmpty, !p.categories.isEmpty { categories = p.categories }
+        if categories.isEmpty, !p.categories.isEmpty { categories = VODCategoryFilter.apply(p.categories, names: catNames) }
+        if isT4, filters.isEmpty, !p.filters.isEmpty { filters = p.filters }
     }
 
     /// 快到底部时预取下一页（最后 12 个之内出现就开始加载）
@@ -294,11 +377,12 @@ final class VODBrowseModel: ObservableObject {
         loading = true
         let next = page + 1
         let t = typeID
+        let f = activeFilters
         task = Task {
             defer { if !Task.isCancelled { self.loading = false } }
             do {
-                let p = try await VODService.list(s, type: t, page: next)
-                guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t else { return }
+                let p = try await VODService.list(s, type: t, page: next, filters: f)
+                guard !Task.isCancelled, self.sourceID == s.id, self.typeID == t, self.activeFilters == f else { return }
                 self.apply(p, replace: next == 1)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -350,11 +434,14 @@ enum VODErrorText {
 struct VODHomeView: View {
     @EnvironmentObject var vod: VODStore
     @EnvironmentObject var store: Store
+    @EnvironmentObject var player: VODPlayer
     @StateObject private var model = VODBrowseModel()
     @State private var showManage = false
     @State private var showImport = false
     @State private var showAdd = false
     @State private var showSourcePicker = false
+    /// 2.5.0：豆瓣热门 / 外部（Siri、链接）打开的搜索
+    @State private var searchQuery: VODSearchQuery?
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -386,10 +473,33 @@ struct VODHomeView: View {
             }
             .navigationBarHidden(true)
             .sheet(isPresented: $showImport) { VODImportView().environmentObject(vod).environmentObject(store) }
-            .sheet(isPresented: $showAdd) { VODSourceEditView(source: nil).environmentObject(vod) }
+            .sheet(isPresented: $showAdd) { VODSourceEditView(source: nil).environmentObject(vod).environmentObject(store) }
+            .sheet(item: $searchQuery) { q in
+                NavigationView {
+                    VODSearchView(initialQuery: q.text, scope: q.scope)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarLeading) {
+                                Button(L("关闭")) { searchQuery = nil }
+                            }
+                        }
+                }
+                .navigationViewStyle(StackNavigationViewStyle())
+                .environmentObject(vod)
+                .environmentObject(player)
+                .environmentObject(store)
+            }
         }
         .navigationViewStyle(StackNavigationViewStyle())
-        .onAppear { model.setSource(vod.currentSource, store: vod) }
+        .onAppear {
+            model.setSource(vod.currentSource, store: vod)
+            // 兜底：RootView 没有 attach 时，配置订阅同步也能把直播源加进直播订阅
+            vod.attach(live: store)
+        }
+        // 2.5.0：外部发来的影视搜索（object = 关键词）
+        .onReceive(NotificationCenter.default.publisher(for: .nptvVODSearch)) { n in
+            guard let k = (n.object as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !k.isEmpty else { return }
+            searchQuery = VODSearchQuery(text: k)
+        }
         .onChange(of: vod.currentSource?.id) { _ in model.setSource(vod.currentSource, store: vod) }
         .onChange(of: vod.currentSource?.api) { _ in
             if let s = vod.currentSource { model.setSource(nil, store: vod); model.setSource(s, store: vod) }
@@ -473,8 +583,47 @@ struct VODHomeView: View {
             if !kids.isEmpty {
                 chips(kids, selected: model.sub, small: true) { model.selectSub($0, source: s) }
             }
+            // 2.5.0：type 4 筛选（首页 filters，每个筛选项一行）
+            ForEach(model.currentFilters, id: \.key) { f in
+                chips(f.values.map { VODCategory(id: $0.v, name: $0.n, parent: "") },
+                      selected: model.selected[f.key] ?? f.defaultValue, small: true) { model.setFilter(f.key, $0, source: s) }
+            }
+            // 苹果CMS：当前页筛选（只筛已加载的影片）
+            if !s.isT4, !model.items.isEmpty { localFilterBar }
         }
         .padding(.vertical, 6)
+    }
+
+    private var localFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                Text(L("当前页筛选")).font(.caption2.weight(.semibold)).foregroundColor(.secondary)
+                ForEach(VODBrowseModel.localKeys) { k in
+                    let opts = model.localOptions(k.key)
+                    let cur = model.localFilter[k.key] ?? ""
+                    if opts.count > 1 || !cur.isEmpty {
+                        Menu {
+                            Button(L("全部")) { model.localFilter[k.key] = "" }
+                            ForEach(opts, id: \.self) { o in
+                                Button { model.localFilter[k.key] = o } label: {
+                                    if o == cur { Label(o, systemImage: "checkmark") } else { Text(o) }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(cur.isEmpty ? k.name : cur)
+                                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                            }
+                            .font(.caption.weight(cur.isEmpty ? .medium : .bold))
+                            .foregroundColor(cur.isEmpty ? .primary.opacity(0.85) : .red)
+                            .padding(.horizontal, 11).padding(.vertical, 5)
+                            .glassBG(.capsule)
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+        }
     }
 
     private func chips(_ list: [VODCategory], selected: String, small: Bool = false, pick: @escaping (String) -> Void) -> some View {
@@ -512,8 +661,13 @@ struct VODHomeView: View {
     private func grid(_ s: VODSource) -> some View {
         ScrollView {
             if model.top.isEmpty, !continueList.isEmpty { continueRow }
+            // 2.5.0：豆瓣热门（点一部 = 快速搜索同名）
+            if model.top.isEmpty {
+                VODDoubanSection { t in searchQuery = VODSearchQuery(text: t, scope: .quick) }
+                    .padding(.bottom, 10)
+            }
             LazyVGrid(columns: columns, spacing: 16) {
-                ForEach(model.items) { it in
+                ForEach(model.shownItems) { it in
                     NavigationLink { VODDetailView(item: it) } label: { PosterCard(item: it) }
                         .buttonStyle(PressStyle())
                         .onAppear { model.prefetch(it, s) }
@@ -569,6 +723,9 @@ struct VODHomeView: View {
         } else if model.loading {
             // 只在翻页时出现在列表底部（第一页有缓存时不会转圈）
             ProgressView().padding(.vertical, 18)
+        } else if model.hasMore, model.shownItems.count < model.items.count {
+            // 当前页筛选时滚不到底：手动加载下一页
+            Button(L("加载更多")) { model.loadMore(s) }.font(.footnote.weight(.semibold)).padding(.vertical, 14)
         } else if model.items.isEmpty && model.page > 0 {
             Text(L("这个分类没有影片")).font(.footnote).foregroundColor(.secondary).padding(.top, 40)
         } else if !model.hasMore && !model.items.isEmpty {
@@ -595,6 +752,8 @@ struct VODDetailView: View {
     @State private var searchQuery: VODSearchQuery?
     /// 失效剧集记录变化时刷新“失效”标记
     @ObservedObject private var dead = VODDead.shared
+    /// 2.5.0：离线下载状态
+    @ObservedObject private var dl = VODDownloads.shared
 
     init(item: VODItem) { _item = State(initialValue: item) }
 
@@ -631,7 +790,7 @@ struct VODDetailView: View {
             }
             .sheet(item: $searchQuery) { q in
                 NavigationView {
-                    VODSearchView(initialQuery: q.text)
+                    VODSearchView(initialQuery: q.text, scope: q.scope)
                         .toolbar {
                             ToolbarItem(placement: .navigationBarLeading) {
                                 Button(L("关闭")) { searchQuery = nil }
@@ -661,9 +820,12 @@ struct VODDetailView: View {
         .onChange(of: line) { _ in warmCurrent() }
         .fullScreenCover(item: $session, onDismiss: {
             session = nil
+            // 2.5.0（Bug 10）：播放中进度只做静默更新，关掉播放页时落盘并刷新界面
+            vod.flushProgress()
             if let q = pendingSearch {
                 pendingSearch = nil
-                searchQuery = VODSearchQuery(text: q)
+                // 换源搜索同名：只搜 changeable 的源
+                searchQuery = VODSearchQuery(text: q, scope: .change)
             }
         }) { s in
             VODPlayerScreen(session: s)
@@ -776,6 +938,19 @@ struct VODDetailView: View {
             HStack {
                 Text(L("播放线路")).font(.headline)
                 Spacer()
+                // 2.5.0：离线下载（当前线路）
+                if lines.indices.contains(line) {
+                    Menu {
+                        Button { dl.enqueueAll(item: item, line: lines[line], source: vod.source(item.sourceID)) } label: {
+                            Label(LF("下载全部 %@ 集", "\(lines[line].episodes.count)"), systemImage: "square.and.arrow.down.on.square")
+                        }
+                        Button { dl.enqueue(item: item, line: lines[line], episodeIndex: targetEpisode(line), source: vod.source(item.sourceID)) } label: {
+                            Label(L("下载当前集"), systemImage: "square.and.arrow.down")
+                        }
+                    } label: {
+                        Label(L("下载"), systemImage: "arrow.down.circle").font(.caption.weight(.semibold))
+                    }
+                }
                 Button { withAnimation { reversed.toggle() } } label: {
                     Label(reversed ? L("倒序") : L("正序"), systemImage: "arrow.up.arrow.down").font(.caption.weight(.semibold))
                 }
@@ -831,6 +1006,18 @@ struct VODDetailView: View {
                 }
                 // 按下（还没松手）就预解析这一集：松手时地址多半已经准备好
                 .buttonStyle(WarmPressStyle { warm(line: line, episode: i) })
+                .overlay(alignment: .topTrailing) {
+                    VODDownloadBadge(task: dl.task(forEpisodeURL: eps[i].url, sourceID: item.sourceID)).padding(3)
+                }
+                .contextMenu {
+                    if let t = dl.task(forEpisodeURL: eps[i].url, sourceID: item.sourceID) {
+                        Button(role: .destructive) { dl.delete(t.id) } label: { Label(L("删除下载"), systemImage: "trash") }
+                    } else {
+                        Button { dl.enqueue(item: item, line: lines[line], episodeIndex: i, source: vod.source(item.sourceID)) } label: {
+                            Label(L("下载这一集"), systemImage: "arrow.down.circle")
+                        }
+                    }
+                }
             }
         }
     }
@@ -943,6 +1130,22 @@ final class VODSearchModel: ObservableObject {
 struct VODSearchQuery: Identifiable {
     let id = UUID()
     let text: String
+    var scope: VODSearchScope = .all
+}
+
+/// 2.5.0：搜索范围（照 TVBox：全局搜索看 searchable；换源搜索同名还要 changeable；首页热门点进去是快速搜索，还要 quickSearch）
+enum VODSearchScope {
+    case all, change, quick
+
+    func filter(_ list: [VODSource]) -> [VODSource] {
+        switch self {
+        case .all: return list.filter { $0.searchable }
+        case .change: return list.filter { $0.searchable && $0.changeable }
+        case .quick:
+            let q = list.filter { $0.searchable && $0.quickSearch }
+            return q.isEmpty ? list.filter { $0.searchable } : q
+        }
+    }
 }
 
 struct VODSearchView: View {
@@ -953,9 +1156,11 @@ struct VODSearchView: View {
     /// 打开时就搜索这个词（「换源搜索同名」）
     private let initialQuery: String
 
-    init(initialQuery: String = "") { self.initialQuery = initialQuery }
+    private let scope: VODSearchScope
 
-    private var sources: [VODSource] { vod.enabledSources.filter { $0.searchable } }
+    init(initialQuery: String = "", scope: VODSearchScope = .all) { self.initialQuery = initialQuery; self.scope = scope }
+
+    private var sources: [VODSource] { scope.filter(vod.enabledSources) }
 
     var body: some View {
         ZStack {
@@ -1056,6 +1261,7 @@ struct VODSearchView: View {
 
 struct VODLibraryView: View {
     @EnvironmentObject var vod: VODStore
+    @ObservedObject private var dl = VODDownloads.shared
     @State private var tab = 0
     @State private var confirmClear = false
 
@@ -1071,6 +1277,24 @@ struct VODLibraryView: View {
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16).padding(.vertical, 8)
+                // 2.5.0：离线下载入口 + 追剧更新提醒
+                HStack(spacing: 10) {
+                    NavigationLink { VODDownloadsView() } label: {
+                        Label(dl.activeCount > 0 ? LF("下载（%@ 个进行中）", "\(dl.activeCount)") : L("下载"), systemImage: "arrow.down.circle")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .glassControl(.capsule, opacity: 0.45)
+                    }
+                    Spacer()
+                    if tab == 1 {
+                        Toggle(isOn: Binding(get: { vod.updateAlerts }, set: { v in
+                            vod.updateAlerts = v
+                            if v { VODRefresh.enable() }
+                        })) { Text(L("追剧更新提醒")).font(.footnote) }
+                        .fixedSize()
+                    }
+                }
+                .padding(.horizontal, 16).padding(.bottom, 4)
                 if list.isEmpty {
                     Spacer()
                     Text(tab == 0 ? L("还没有播放记录") : L("还没有收藏")).foregroundColor(.secondary)

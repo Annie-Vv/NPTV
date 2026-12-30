@@ -9,7 +9,7 @@ struct NPTVApp: App {
             RootView()
                 .environmentObject(store)
                 .liquidGlassVersion(.v27)
-                .task { await store.reload() }
+                .task { await store.autoRefreshIfDue(launch: true) }
         }
     }
 }
@@ -28,10 +28,15 @@ struct RootView: View {
     @State private var coverDrag = CoverDrag()
     @Environment(\.scenePhase) private var scenePhase
     @State private var showSplash = true
+    /// 2.5.0：深链 / 外部文件
+    @State private var pendingPlay: String?
+    @State private var importConfirm: String?
+    @State private var restoreCandidate: LiveBackup.Parsed?
+    @State private var linkMessage: String?
 
     var body: some View {
         // 播放页往右拖时，下面的频道列表从略小、略暗慢慢恢复，像系统返回一样（只有这一层跟着手势刷新）
-        CoverScale(drag: coverDrag, active: playing != nil, content: tabs)
+        withLinks(CoverScale(drag: coverDrag, active: playing != nil, content: tabs))
             .background(AppBackground())
             .overlay(UpdateLayer())
             .overlay { if showSplash { SplashView(showing: $showSplash) } }
@@ -46,16 +51,23 @@ struct RootView: View {
                 Thumbs.shared.paused = n != nil || player.pipActive
                 if n == nil && !player.pipActive { prefetchThumbs() }
             }
-            .onChange(of: store.channels.count) { _ in prefetchThumbs() }
+            .onChange(of: store.channels.count) { _ in
+                prefetchThumbs()
+                if let n = pendingPlay { pendingPlay = nil; playByName(n) }
+            }
             .onChange(of: scenePhase) { ph in
                 switch ph {
                 case .background:
                     player.enterBackground()
                     vodPlayer.enterBackground()
+                    // 家长锁：切到后台重新上锁
+                    store.parentalUnlocked = false
                 case .active:
                     player.enterForeground()
                     vodPlayer.enterForeground()
                     Updater.shared.autoCheckIfNeeded()
+                    ReminderCenter.shared.prune()
+                    Task { await store.autoRefreshIfDue(launch: false) }
                 default: break
                 }
             }
@@ -99,21 +111,77 @@ struct RootView: View {
             }
     }
 
+    /// 2.5.0：深链、外部文件、自动刷新、测速排序时机
+    private func withLinks<V: View>(_ content: V) -> some View {
+        content
+            // 播放器在用（含画中画）时，线路测速排序先不改顺序
+            .onReceive(player.$channel.map { $0 != nil }.removeDuplicates()) { busy in
+                store.playerBusy = busy
+            }
+            // 2.5.0：深链 nptv://…（URL Scheme / 小组件 / 通知 / 快捷指令）和从别的 App 打开的文件
+            .onOpenURL { url in handleLink(url) }
+            .onReceive(DeepLinkCenter.shared.$pending) { u in
+                guard let u = u else { return }
+                DispatchQueue.main.async {
+                    DeepLinkCenter.shared.pending = nil
+                    handleLink(u)
+                }
+            }
+            // 订阅定时自动刷新：前台每 30 分钟看一次是否到时间
+            .task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 1_800_000_000_000)
+                    if scenePhase == .active { await store.autoRefreshIfDue(launch: false) }
+                }
+            }
+            .alert(L("添加直播订阅？"), isPresented: Binding(get: { importConfirm != nil }, set: { if !$0 { importConfirm = nil } })) {
+                Button(L("取消"), role: .cancel) { importConfirm = nil }
+                Button(L("添加")) {
+                    if let u = importConfirm { store.addSubscription(name: "", url: u); withAnimation { tab = 1 } }
+                    importConfirm = nil
+                }
+            } message: {
+                Text(importConfirm ?? "")
+            }
+            .background(
+                Color.clear.frame(width: 0, height: 0)
+                    .alert(L("恢复这个备份？"), isPresented: Binding(get: { restoreCandidate != nil }, set: { if !$0 { restoreCandidate = nil } })) {
+                        Button(L("取消"), role: .cancel) { restoreCandidate = nil }
+                        Button(L("恢复"), role: .destructive) {
+                            if let p = restoreCandidate {
+                                LiveBackup.apply(p, store: store)
+                                linkMessage = p.hasVOD ? L("已恢复。影视源等影视数据需要重新打开 App 后生效。") : L("已恢复")
+                            }
+                            restoreCandidate = nil
+                        }
+                    } message: {
+                        Text(L("当前的订阅、收藏和设置会被备份里的内容覆盖。"))
+                    }
+            )
+            .overlay(
+                Color.clear.frame(width: 0, height: 0)
+                    .alert(linkMessage ?? "", isPresented: Binding(get: { linkMessage != nil }, set: { if !$0 { linkMessage = nil } })) {
+                        Button(L("好"), role: .cancel) {}
+                    }
+            )
+    }
+
     @ViewBuilder private var tabs: some View {
         if #available(iOS 18.0, *) {
             TabView(selection: $tab) {
-                Tab(L("首页"), systemImage: "play.tv.fill", value: 0) { HomeView(open: open, goConfig: goConfig) }
+                Tab(L("首页"), systemImage: "play.tv.fill", value: 0) { HomeView(open: open, goConfig: goConfig, catchup: openCatchup) }
                 Tab(L("影视"), systemImage: "film.fill", value: 4) { VODHomeView() }
                 Tab(L("配置"), systemImage: "list.bullet.rectangle.portrait.fill", value: 1) { ConfigView() }
                 Tab(L("设置"), systemImage: "gearshape.fill", value: 2) { SettingsView() }
-                Tab(value: 3, role: .search) { SearchView(open: open) }
+                Tab(value: 3, role: .search) { SearchView(open: open, catchup: openCatchup) }
             }
             .tint(.red)
+            .nptvSidebarAdaptable()
         } else {
             TabView(selection: $tab) {
-                HomeView(open: open, goConfig: goConfig).tabItem { Label(L("首页"), systemImage: "play.tv.fill") }.tag(0)
+                HomeView(open: open, goConfig: goConfig, catchup: openCatchup).tabItem { Label(L("首页"), systemImage: "play.tv.fill") }.tag(0)
                 VODHomeView().tabItem { Label(L("影视"), systemImage: "film.fill") }.tag(4)
-                SearchView(open: open).tabItem { Label(L("搜索"), systemImage: "magnifyingglass") }.tag(3)
+                SearchView(open: open, catchup: openCatchup).tabItem { Label(L("搜索"), systemImage: "magnifyingglass") }.tag(3)
                 ConfigView().tabItem { Label(L("配置"), systemImage: "list.bullet.rectangle.portrait.fill") }.tag(1)
                 SettingsView().tabItem { Label(L("设置"), systemImage: "gearshape.fill") }.tag(2)
             }
@@ -129,13 +197,84 @@ struct RootView: View {
         // 看直播时停掉点播（播放器在后台回收）
         if vodPlayer.active { vodPlayer.stop() }
         player.store = store
-        zapList = list
+        var l = list.isEmpty ? store.visibleChannels : list
+        if !l.contains(where: { $0.name == c.name }) { l.insert(c, at: 0) }
+        zapList = l
         player.play(c)
         playing = c
     }
 
+    /// 节目单里点“回看”：打开频道，再让播放器从节目开头回看
+    private func openCatchup(_ c: Channel, _ p: Programme) {
+        open(c, store.visibleChannels)
+        if let msg = player.playCatchup(p) { linkMessage = msg }
+    }
+
+    // MARK: 深链
+
+    private func handleLink(_ url: URL) {
+        if url.isFileURL { handleFile(url); return }
+        guard url.scheme?.lowercased() == DeepLink.scheme else { return }
+        if Updater.shared.blocking != nil { return }
+        switch url.host?.lowercased() ?? "" {
+        case "play":
+            guard let n = DeepLink.param(url, "name"), !n.isEmpty else { return }
+            withAnimation { tab = 0 }
+            if store.channels.isEmpty { pendingPlay = n } else { playByName(n) }
+        case "group":
+            guard let g = DeepLink.param(url, "name"), !g.isEmpty else { return }
+            if playing != nil { playing = nil }
+            withAnimation { tab = 0 }
+            store.requestedGroup = g
+        case "import":
+            guard let u = DeepLink.param(url, "url")?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  u.lowercased().hasPrefix("http") else { return }
+            importConfirm = u
+        case "vod":
+            let wd = DeepLink.param(url, "wd") ?? DeepLink.param(url, "q") ?? ""
+            if playing != nil { playing = nil }
+            withAnimation { tab = 4 }
+            guard !wd.isEmpty else { return }
+            // 等影视页出现后再发
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                NotificationCenter.default.post(name: .nptvVODSearch, object: wd)
+            }
+        default:
+            break
+        }
+    }
+
+    /// 从“文件”/隔空投送/其他 App 打开的文件：.json 当备份恢复（先确认），m3u / txt 当直播源导入
+    private func handleFile(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        if ext == "json" {
+            guard let d = LiveBackup.read(url), let p = LiveBackup.parse(d) else {
+                linkMessage = L("这不是 NPTV 备份文件。TVBox 配置请在“影视 › 影视源”里用地址导入。")
+                return
+            }
+            restoreCandidate = p
+        } else {
+            if let err = store.importLocalSource(url) { linkMessage = err } else { withAnimation { tab = 1 } }
+        }
+    }
+
+    private func playByName(_ n: String) {
+        guard let c = store.findChannel(n) else {
+            linkMessage = LF("没有找到频道“%@”", n)
+            return
+        }
+        if store.hiddenGroups.contains(c.group) || store.isLockedGroup(c.group) {
+            Task {
+                guard await store.unlockParental() else { return }
+                open(c, store.visibleChannels)
+            }
+        } else {
+            open(c, store.visibleChannels)
+        }
+    }
+
     private func prefetchThumbs() {
-        Thumbs.shared.prefetch(store.channels.compactMap { c in
+        Thumbs.shared.prefetch(store.visibleChannels.compactMap { c in
             let i = store.preferredLine[c.name] ?? 0
             let u = c.urls.indices.contains(i) ? c.urls[i] : c.urls.first
             return u.map { (c.name, $0) }
@@ -164,6 +303,7 @@ struct HomeView: View {
     @EnvironmentObject var store: Store
     let open: (Channel, [Channel]) -> Void
     var goConfig: () -> Void = {}
+    var catchup: ((Channel, Programme) -> Void)? = nil
     @State private var group = "全部"   // 内部用中文键：全部 / 收藏 / 最近 / 订阅里的分组名
 
     private var groupTabs: [String] { store.groupTabs }
@@ -187,10 +327,55 @@ struct HomeView: View {
                     else { Text(L("没有频道，去“配置”里添加订阅")).foregroundColor(.secondary) }
                     Spacer()
                 } else {
-                    ChannelGrid(list: list, open: open)
-                        .animation(.spring(response: 0.4, dampingFraction: 0.85), value: group)
+                    if store.isLockedGroup(group) {
+                        Spacer()
+                        lockedPrompt
+                        Spacer()
+                    } else {
+                        ChannelGrid(list: list, open: open, catchup: catchup)
+                            .animation(.spring(response: 0.4, dampingFraction: 0.85), value: group)
+                    }
                 }
             }
+        }
+        // 深链 nptv://group?name=
+        .onReceive(store.$requestedGroup) { g in
+            guard let g = g else { return }
+            DispatchQueue.main.async {
+                store.requestedGroup = nil
+                if let t = groupTabs.first(where: { $0 == g || $0 == "my:" + g }) { select(t) }
+            }
+        }
+        // 分组被隐藏 / 订阅换了：回到“全部”
+        .onChange(of: groupTabs) { tabs in
+            if !tabs.contains(group) { group = "全部" }
+        }
+    }
+
+    private var lockedPrompt: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "lock.fill").font(.system(size: 38, weight: .semibold)).foregroundColor(.red)
+            Text(L("这个分组已上锁")).font(.headline)
+            Button {
+                Task { _ = await store.unlockParental() }
+            } label: {
+                Label(L("验证并解锁"), systemImage: "faceid")
+                    .font(.subheadline.weight(.semibold)).foregroundColor(.white)
+                    .padding(.horizontal, 18).padding(.vertical, 10)
+            }
+            .glassStyleButton(shape: .capsule, prominent: true, tint: .red)
+        }
+    }
+
+    private func select(_ t: String) {
+        if store.isLockedGroup(t) {
+            Task {
+                if await store.unlockParental() {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { group = t }
+                }
+            }
+        } else {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { group = t }
         }
     }
 
@@ -208,10 +393,10 @@ struct HomeView: View {
                     ForEach(groupTabs, id: \.self) { t in
                         let on = group == t
                         Button {
-                            withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) { group = t }
+                            select(t)
                             withAnimation { proxy.scrollTo(t, anchor: .center) }
                         } label: {
-                            Text(Self.groupTitle(t))
+                            (store.lockedGroups.contains(t) ? Text(Image(systemName: "lock.fill")) + Text(" ") + Text(Self.groupTitle(t)) : Text(Self.groupTitle(t)))
                                 .font(.subheadline.weight(on ? .semibold : .medium))
                                 .foregroundColor(on ? .white : .primary.opacity(0.85))
                                 .padding(.horizontal, 16).padding(.vertical, 8)
@@ -254,11 +439,26 @@ struct HomeView: View {
     }
 }
 
+/// 频道长按菜单打开的面板
+enum ChannelSheet: Identifiable {
+    case epg(Channel)
+    case lines(Channel)
+    var id: String {
+        switch self {
+        case .epg(let c): return "epg|" + c.name
+        case .lines(let c): return "lines|" + c.name
+        }
+    }
+}
+
 /// 两列频道卡片
 struct ChannelGrid: View {
     @EnvironmentObject var store: Store
     let list: [Channel]
     let open: (Channel, [Channel]) -> Void
+    /// 节目单里点“回看”：打开频道并从节目开头回看（RootView 接到播放器）
+    var catchup: ((Channel, Programme) -> Void)? = nil
+    @State private var sheet: ChannelSheet?
 
     var body: some View {
         ScrollView {
@@ -271,6 +471,14 @@ struct ChannelGrid: View {
                                 Label(store.isFav(c) ? L("取消收藏") : L("收藏"), systemImage: store.isFav(c) ? "star.slash" : "star")
                             }
                             GroupMenuItems(channel: c)
+                            Button { sheet = .epg(c) } label: {
+                                Label(L("节目单与预约"), systemImage: "calendar")
+                            }
+                            if c.urls.count > 1 {
+                                Button { sheet = .lines(c) } label: {
+                                    Label(LF("线路与测速（%@）", "\(c.urls.count)"), systemImage: "speedometer")
+                                }
+                            }
                         }
                 }
             }
@@ -279,6 +487,12 @@ struct ChannelGrid: View {
             .padding(.bottom, 24)
         }
         .refreshable { await store.reload() }
+        .sheet(item: $sheet) { s in
+            switch s {
+            case .epg(let c): LiveEPGSheet(channel: c, onCatchup: catchup).environmentObject(store)
+            case .lines(let c): LiveLinesSheet(name: c.name).environmentObject(store)
+            }
+        }
     }
 }
 
@@ -286,13 +500,15 @@ struct ChannelGrid: View {
 struct SearchView: View {
     @EnvironmentObject var store: Store
     let open: (Channel, [Channel]) -> Void
+    var catchup: ((Channel, Programme) -> Void)? = nil
     @State private var q = ""
     @FocusState private var focused: Bool
 
     private var results: [Channel] {
         let k = q.trimmingCharacters(in: .whitespaces)
-        guard !k.isEmpty else { return store.channels }
-        return store.channels.filter { $0.name.localizedCaseInsensitiveContains(k) ||
+        let all = store.visibleChannels
+        guard !k.isEmpty else { return all }
+        return all.filter { $0.name.localizedCaseInsensitiveContains(k) ||
             (store.nowNext($0).now?.title.localizedCaseInsensitiveContains(k) ?? false) }
     }
 
@@ -323,7 +539,7 @@ struct SearchView: View {
                     Text(LF("没有找到“%@”", q)).foregroundColor(.secondary)
                     Spacer()
                 } else {
-                    ChannelGrid(list: results, open: open)
+                    ChannelGrid(list: results, open: open, catchup: catchup)
                 }
             }
         }
@@ -339,6 +555,11 @@ struct ConfigView: View {
     @State private var selecting = false
     @State private var selected = Set<UUID>()
     @State private var confirmDelete = false
+    /// 2.5.0：编辑订阅 / 从文件导入 / 测速
+    @State private var editing: Subscription?
+    @State private var importingFile = false
+    @State private var importError: String?
+    @State private var sortingAll = false
 
     private var urlOK: Bool {
         let u = newURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -380,7 +601,8 @@ struct ConfigView: View {
                                                              startPoint: .top, endPoint: .bottom)))
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(s.name).foregroundColor(.primary).font(.body.weight(.medium)).lineLimit(1)
-                                    Text(URL(string: s.url)?.host ?? s.url).font(.caption).foregroundColor(.secondary).lineLimit(1)
+                                    Text(s.isLocalFile ? LF("本地文件 · %@", URL(string: s.url)?.lastPathComponent ?? "") : (URL(string: s.url)?.host ?? s.url))
+                                        .font(.caption).foregroundColor(.secondary).lineLimit(1)
                                 }
                                 Spacer()
                                 if s.id == store.currentSubID {
@@ -390,6 +612,21 @@ struct ConfigView: View {
                                 }
                             }
                             .padding(.vertical, 2)
+                        }
+                        .contextMenu {
+                            Button { editing = s } label: { Label(L("编辑"), systemImage: "pencil") }
+                            if s.id != store.currentSubID {
+                                Button { Task { await store.select(s) } } label: { Label(L("切换到这个订阅"), systemImage: "arrow.right.circle") }
+                            } else {
+                                Button { Task { await store.reload() } } label: { Label(L("刷新"), systemImage: "arrow.clockwise") }
+                            }
+                            if !s.isLocalFile {
+                                Button { UIPasteboard.general.string = s.url } label: { Label(L("复制订阅地址"), systemImage: "doc.on.doc") }
+                            }
+                            Button(role: .destructive) { store.removeSubscriptions(ids: [s.id]) } label: { Label(L("删除"), systemImage: "trash") }
+                        }
+                        .swipeActions(edge: .leading) {
+                            Button { editing = s } label: { Label(L("编辑"), systemImage: "pencil") }.tint(.orange)
                         }
                     }
                     .onDelete { idx in store.removeSubscriptions(at: idx) }
@@ -426,7 +663,7 @@ struct ConfigView: View {
                     }
                 } footer: {
                     if !store.subscriptions.isEmpty {
-                        Text(selecting ? L("点按勾选要删除的订阅。") : L("点一下切换，左滑删除；点“多选”可全选批量删除。"))
+                        Text(selecting ? L("点按勾选要删除的订阅。") : L("点一下切换，左滑删除，右滑或长按编辑（UA / Referer / 节目单 / 自动刷新）；点“多选”可全选批量删除。"))
                     }
                 }
 
@@ -460,13 +697,50 @@ struct ConfigView: View {
                     .disabled(!urlOK)
                     .listRowBackground(Color.clear)
                     .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                    Button { importingFile = true } label: {
+                        Label(L("从文件导入 m3u / txt"), systemImage: "doc.badge.plus")
+                    }
                 } header: { Text(L("添加订阅")) } footer: {
-                    Text(L("订阅里的线路支持 HLS、HTTP、RTMP、RTSP、UDP/RTP 组播转发等协议；同名频道会合并成一个频道的多条线路。"))
+                    Text(L("订阅里的线路支持 HLS、HTTP、RTMP、RTSP、UDP/RTP 组播转发等协议；同名频道会合并成一个频道的多条线路。支持 m3u（含 #EXTVLCOPT / |User-Agent= 请求头、回看 catchup）和 TXT（#genre# 分组、$线路名），GBK 编码也能识别。"))
+                }
+
+                if !store.channels.isEmpty {
+                    GlassSection {
+                        Button {
+                            sortingAll = true
+                            Task {
+                                await store.sortFavoritesAndRecentsBySpeed()
+                                sortingAll = false
+                            }
+                        } label: {
+                            HStack {
+                                Label(L("收藏和最近频道：线路测速排序"), systemImage: "speedometer")
+                                Spacer()
+                                if sortingAll { ProgressView() }
+                            }
+                        }
+                        .disabled(sortingAll || (store.favorites.isEmpty && store.recents.isEmpty))
+                    } header: { Text(L("线路")) } footer: {
+                        Text(L("给有多条线路的频道测速，延迟低的排前面，手选的首选线路保持第一。单个频道可以在首页长按 › 线路与测速。"))
+                    }
                 }
             }
             .modifier(ClearList())
             .background(AppBackground())
             .navigationTitle(L("配置"))
+            .sheet(item: $editing) { s in
+                SubscriptionEditView(sub: s).environmentObject(store)
+            }
+            .background(
+                Color.clear.frame(width: 0, height: 0)
+                    .fileImporter(isPresented: $importingFile, allowedContentTypes: LiveFileTypes.sources, allowsMultipleSelection: false) { r in
+                        guard case .success(let urls) = r, let u = urls.first else { return }
+                        importError = store.importLocalSource(u)
+                    }
+                    .alert(importError ?? "", isPresented: Binding(get: { importError != nil }, set: { if !$0 { importError = nil } })) {
+                        Button(L("好"), role: .cancel) {}
+                    }
+            )
             .alert(LF("删除所选 %@ 个订阅？", "\(selected.count)"), isPresented: $confirmDelete) {
                 Button(L("取消"), role: .cancel) {}
                 Button(L("删除"), role: .destructive) {
@@ -639,7 +913,7 @@ struct ChannelCard: View {
                         .padding(6)
                     }
                     .overlay(alignment: .bottomLeading) {
-                        Logo(url: channel.logo, name: channel.name)
+                        Logo(url: store.logoURL(for: channel), name: channel.name)
                             .frame(width: 46, height: 28)
                             .padding(6)
                     }
@@ -702,7 +976,7 @@ struct ChannelCard: View {
         } else {
             ZStack {
                 LinearGradient(colors: [Color.white.opacity(0.08), Color.white.opacity(0.02)], startPoint: .top, endPoint: .bottom)
-                Logo(url: channel.logo, name: channel.name).frame(width: 80, height: 48).opacity(0.85)
+                Logo(url: store.logoURL(for: channel), name: channel.name).frame(width: 80, height: 48).opacity(0.85)
             }
         }
     }
@@ -730,7 +1004,7 @@ struct Logo: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.black.opacity(0.35)))
-        .task(id: "\(gen)|\(url)") { img = await LogoCache.shared.image(url) }
+        .task(id: "\(gen)|\(url)|\(name)") { img = await LogoCache.shared.image(url, name: name) }
         .onReceive(NotificationCenter.default.publisher(for: LogoCache.clearedNote)) { _ in
             img = nil
             gen += 1
@@ -742,6 +1016,9 @@ actor LogoCache {
     static let shared = LogoCache()
     private var mem: [String: UIImage] = [:]
     private var failed = Set<String>()
+    /// 2.5.0：失败记录存盘（3 天内不再请求同一个台标，频道多时不反复打网络）
+    private var failedLoaded = false
+    private var failedAt: [String: Double] = [:]
     private let dir: URL = {
         let d = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("logos")
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
@@ -758,27 +1035,65 @@ actor LogoCache {
     func clear() {
         mem.removeAll()
         failed.removeAll()
+        failedAt.removeAll()
+        failedLoaded = true
         CacheSize.clear(dir)
         let n = Self.clearedNote
         DispatchQueue.main.async { NotificationCenter.default.post(name: n, object: nil) }
     }
 
-    func image(_ url: String) async -> UIImage? {
-        guard !url.isEmpty else { return nil }
-        if let i = mem[url] { return i }
-        if failed.contains(url) { return nil }
-        let f = dir.appendingPathComponent(Data(url.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_") + ".png")
+    func image(_ url: String) async -> UIImage? { await image(url, name: "") }
+
+    /// 2.5.0：订阅里的台标 → 节目单里的 <icon> → 按频道名到台标库（fanmingming/live）找。失败的记下来不再请求
+    private var failedFile: URL { dir.appendingPathComponent("failed.plist") }
+
+    private func loadFailed() {
+        guard !failedLoaded else { return }
+        failedLoaded = true
+        if let d = try? Data(contentsOf: failedFile),
+           let m = try? PropertyListSerialization.propertyList(from: d, options: [], format: nil) as? [String: Double] {
+            let now = Date().timeIntervalSince1970
+            failedAt = m.filter { now - $0.value < 3 * 86400 }
+            failed.formUnion(failedAt.keys)
+        }
+    }
+
+    private func markFailed(_ key: String) {
+        failed.insert(key)
+        failedAt[key] = Date().timeIntervalSince1970
+        if let d = try? PropertyListSerialization.data(fromPropertyList: failedAt, format: .binary, options: 0) {
+            try? d.write(to: failedFile)
+        }
+    }
+
+    func image(_ url: String, name: String) async -> UIImage? {
+        let key = url.isEmpty ? "name:" + LiveText.normalize(name) : url
+        guard !url.isEmpty || !name.isEmpty else { return nil }
+        loadFailed()
+        if let i = mem[key] { return i }
+        if failed.contains(key) { return nil }
+        let f = dir.appendingPathComponent(Data(key.utf8).base64EncodedString().replacingOccurrences(of: "/", with: "_") + ".png")
         if let d = try? Data(contentsOf: f), let i = UIImage(data: d)?.preparingForDisplay() {
-            mem[url] = i
+            mem[key] = i
             return i
         }
-        var cands = [url]
-        if let r = url.range(of: "live.fanmingming.cn/tv/") {
-            let file = String(url[r.upperBound...])
-            cands = ["https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/\(file)",
-                     "https://fastly.jsdelivr.net/gh/fanmingming/live@main/tv/\(file)",
-                     url,
-                     "https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/\(file)"]
+        var cands: [String] = []
+        if !url.isEmpty {
+            cands = [url]
+            if let r = url.range(of: "live.fanmingming.cn/tv/") {
+                let file = String(url[r.upperBound...])
+                cands = ["https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/\(file)",
+                         "https://fastly.jsdelivr.net/gh/fanmingming/live@main/tv/\(file)",
+                         url,
+                         "https://gcore.jsdelivr.net/gh/fanmingming/live@main/tv/\(file)"]
+            }
+        }
+        if !name.isEmpty {
+            if let icon = LiveLogoIndex.shared.icon(for: name), !cands.contains(icon) { cands.append(icon) }
+            for n in LiveText.logoNames(name).prefix(2) {
+                let file = n.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? n
+                cands.append("https://cdn.jsdelivr.net/gh/fanmingming/live@main/tv/\(file).png")
+            }
         }
         for c in cands {
             let enc = c.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? c
@@ -790,11 +1105,11 @@ actor LogoCache {
                let i = UIImage(data: res.0)?.preparingForDisplay() {
                 let d = res.0
                 try? d.write(to: f)
-                mem[url] = i
+                mem[key] = i
                 return i
             }
         }
-        failed.insert(url)
+        markFailed(key)
         return nil
     }
 }
