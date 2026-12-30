@@ -174,6 +174,12 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
     private var bufferPiP: AVPictureInPictureController?
     private var useSystem = false
     private var bufferReady = false
+    /// 2.6.1 回桌面自动画中画现在允不允许（开关开 + 播放页在屏幕上 + 真在出画面播放；由播放器算好传进来）
+    private var autoAllowed = false
+    /// 2.6.1 这次小窗是不是用户点按钮 / 换内核接力开的（这类不受自动画中画条件限制）
+    private var manualRequested = false
+    /// 2.6.1 刚被兜底关掉的误弹小窗：它的“已关闭”回调不当成用户关小窗
+    private var vetoed = false
 
     static var supported: Bool { AVPictureInPictureController.isPictureInPictureSupported() }
 
@@ -211,11 +217,33 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
             c.delegate = self
             bufferPiP = c
         }
-        if #available(iOS 14.2, *) {
-            layerPiP?.canStartPictureInPictureAutomaticallyFromInline = auto && system
-            bufferPiP?.canStartPictureInPictureAutomaticallyFromInline = auto && !system && sampleReady
-        }
+        applyAuto(auto)
         bufferPiP?.invalidatePlaybackState()
+    }
+
+    /// 2.6.1 只改“回桌面能不能自动开小窗”（播放状态 / 播放页显示 / 开关任何一项变了都重新算）
+    func setAuto(_ auto: Bool) {
+        guard Self.supported else { return }
+        applyAuto(auto)
+    }
+
+    private func applyAuto(_ auto: Bool) {
+        autoAllowed = auto
+        if #available(iOS 14.2, *) {
+            let sys = auto && useSystem
+            let buf = auto && !useSystem && bufferReady
+            if let c = layerPiP, c.canStartPictureInPictureAutomaticallyFromInline != sys { c.canStartPictureInPictureAutomaticallyFromInline = sys }
+            if let c = bufferPiP, c.canStartPictureInPictureAutomaticallyFromInline != buf { c.canStartPictureInPictureAutomaticallyFromInline = buf }
+        }
+    }
+
+    /// 2.6.1 停止 / 关闭播放页 / 出错：立即不许自动开小窗，并告诉系统“已暂停”（不再拿最后一帧当在播）
+    func disarm() {
+        applyAuto(false)
+        if !pausedState.paused {
+            pausedState.paused = true
+            bufferPiP?.invalidatePlaybackState()
+        }
     }
 
     func setPaused(_ p: Bool) {
@@ -238,10 +266,14 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
         let c = useSystem ? layerPiP : (bufferReady ? bufferPiP : nil)
         if let other = Self.current, other !== self { other.stop() }
         Self.current = self
-        if let c = c, !c.isPictureInPictureActive { c.startPictureInPicture() }
+        if let c = c, !c.isPictureInPictureActive {
+            manualRequested = true
+            c.startPictureInPicture()
+        }
     }
 
     func stop() {
+        manualRequested = false
         if layerPiP?.isPictureInPictureActive == true { layerPiP?.stopPictureInPicture() }
         if bufferPiP?.isPictureInPictureActive == true { bufferPiP?.stopPictureInPicture() }
     }
@@ -250,6 +282,12 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
 
     nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
         Task { @MainActor in
+            // 2.6.1 兜底：不是用户点开的、而当前又不满足自动画中画条件（没在播 / 播放页不在 / 开关关）→ 立即关掉
+            if !self.manualRequested && !self.autoAllowed {
+                self.vetoed = true
+                self.stop()
+                return
+            }
             // 自动画中画（回到桌面）不经过 start()：这里也保证只有一个小窗
             if let other = Self.current, other !== self { other.stop() }
             Self.current = self
@@ -258,12 +296,19 @@ final class PiPHub: NSObject, AVPictureInPictureControllerDelegate, AVPictureInP
     }
 
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ pictureInPictureController: AVPictureInPictureController) {
-        Task { @MainActor in self.onActive?(false) }
+        Task { @MainActor in
+            self.manualRequested = false
+            if self.vetoed { self.vetoed = false; return }
+            self.onActive?(false)
+        }
     }
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,
                                                 failedToStartPictureInPictureWithError error: Error) {
-        Task { @MainActor in self.onActive?(false) }
+        Task { @MainActor in
+            self.manualRequested = false
+            self.onActive?(false)
+        }
     }
 
     nonisolated func pictureInPictureController(_ pictureInPictureController: AVPictureInPictureController,

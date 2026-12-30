@@ -26,7 +26,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     @Published private(set) var position: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var rate: Double = 1
-    @Published private(set) var errorText: String?
+    @Published private(set) var errorText: String? { didSet { if oldValue != errorText { refreshAutoPiP() } } }
     @Published private(set) var videoSize: CGSize = .zero
     @Published private(set) var title = ""
     @Published private(set) var subtitle = ""
@@ -74,9 +74,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 从小窗点了“还原”（紧接着的“小窗已关闭”不算用户关小窗）
     private var restoringFromPiP = false
     /// 2.5.0 播放页正在显示（画中画中关掉播放页后为 false）
-    var screenVisible = false
+    var screenVisible = false { didSet { if oldValue != screenVisible { refreshAutoPiP() } } }
     /// 2.5.0 睡眠定时到点停下了（错误面板只显示“继续播放”）
-    @Published private(set) var sleptStop = false
+    @Published private(set) var sleptStop = false { didSet { if oldValue != sleptStop { refreshAutoPiP() } } }
     /// 2.5.0 长按倍速：按住期间的临时倍速（nil = 没按）。不改 rate（菜单里的倍速、下次起播的倍速不变）
     @Published private(set) var holdRate: Double?
     /// 实际给内核的倍速
@@ -104,6 +104,13 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 插播广告时间段（预解析得到）和已经跳过的
     private var ads: [VODAdRange] = []
     private var skippedAds = Set<Int>()
+    /// 2.6.1 无缝去广告：删掉广告片段后的播放列表（只对 cleanFor 这个地址有效）。
+    /// VLC / MPV / KSPlayer 播本机列表、系统内核经 resourceLoader 取改写后的列表；AetherEngine 仍按时间段跳过
+    private var clean: VODCleanList?
+    private var cleanFor: String?
+    /// 当前位置 / 起播位置用的是改写后的时间轴（没有广告）还是原时间轴
+    private var posClean = false
+    private let cleanLoader = VODCleanLoader()
     /// 卡顿重连：本线路最近的卡顿次数（120 秒内没再卡就清零）
     private var stalls = 0
     private var lastStallAt = Date.distantPast
@@ -130,7 +137,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var engineLastPos: Double = 0
     private var pendingStart: Double = 0
     private var reconnects = 0
-    private var userPaused = false
+    private var userPaused = false { didSet { if oldValue != userPaused { refreshAutoPiP() } } }
     private var inBackground = false
     private var resumeOnForeground = false
     /// 进后台 / 被打断（来消息、来电、别的 App 放声音）前是不是在播：回来后没被用户暂停就接着播
@@ -200,6 +207,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private func setPlaying(_ v: Bool) {
         if isPlaying != v { isPlaying = v }
         pip.setPaused(!v)
+        refreshAutoPiP()
     }
     private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
     private func setVideoSize(_ v: CGSize) {
@@ -220,7 +228,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 播放一个地址。start：从第几秒开始（续播）
     func play(_ s: String, title t: String, subtitle sub: String, start: Double,
               headers h: [String: String] = [:], verified v: Bool = false,
-              fallback fb: VODPlayable? = nil, ads a: [VODAdRange] = [], only: Core? = nil) {
+              fallback fb: VODPlayable? = nil, ads a: [VODAdRange] = [], clean cl: VODCleanList? = nil, only: Core? = nil) {
         stopLive?()
         outroFired = false
         sleptStop = false
@@ -228,7 +236,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         headers = h
         verified = v
         fallback = fb
-        ads = a
+        // 2.6.1：有删掉广告的列表时，续播位置按改写后的时间轴（进度条 / 时长 / 续播都不含广告）
+        clean = VODHLS.skipAds ? cl : nil
+        cleanFor = clean != nil ? s : nil
+        posClean = clean != nil
+        ads = clean != nil ? [] : a
         skippedAds = []
         stalls = 0
         lastStallAt = .distantPast
@@ -265,6 +277,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         VODLog.i("播放", "开始：\(t) \(sub)" + (start > 1 ? " · 从 \(Self.timeText(start)) 续播" : "") + " · 内核顺序 " + chain.map { Self.coreName($0) }.joined(separator: " → "))
         if let fb = fb {
             VODLog.i("播放", "地址：\(VODLog.short(s))（预解析选好的画质；原地址 \(VODLog.short(fb.url))）" + (a.isEmpty ? "" : " · 插播广告 \(a.count) 段"))
+        } else if clean != nil {
+            VODLog.i("播放", "地址：\(VODLog.short(s))" + (h["Referer"].map { " · Referer \($0)" } ?? ""))
         } else {
             VODLog.i("播放", "地址：\(VODLog.short(s))" + (v ? " · 已预检" : "") + (h["Referer"].map { " · Referer \($0)" } ?? ""))
         }
@@ -364,18 +378,36 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         setupRemote()
         setCore(c)
         guard let u = URL(string: s) else { fail(L("地址无效")); return }
+        // 2.6.1 无缝去广告：VLC / MPV / KSPlayer 播本机的改写列表，系统内核经 resourceLoader 取改写列表；
+        // AetherEngine 只收网络地址、喂不了改写后的列表，仍播原地址、按时间段 seek 跳过（时间轴用原列表的）
+        let cl = (cleanFor == s) ? clean : nil
+        let useClean = cl != nil && c != .aether
+        if let cl = cl, useClean != posClean {
+            pendingStart = useClean ? cl.cleanTime(pendingStart) : cl.originalTime(pendingStart)
+            posClean = useClean
+        }
+        if let cl = cl {
+            ads = useClean ? [] : cl.cuts
+            skippedAds = []
+            if useClean {
+                VODLog.i("去广告", "已从列表删除 \(cl.removed) 段广告共 \(Int(cl.removedSecs.rounded())) 秒（无缝）· \(Self.coreName(c))")
+            } else {
+                VODLog.i("去广告", "AetherEngine 不能播改写后的列表，插播广告 \(cl.cuts.count) 段按时间段跳过")
+            }
+        }
         switch c {
-        case .vlc: startVLC(u)
-        case .system: startSystem(u, raw: s)
+        case .vlc: startVLC(useClean ? cl!.file : u)
+        case .system:
+            if useClean, let cl = cl { startSystem(cl.loaderURL, raw: s, loader: true) } else { startSystem(u, raw: s) }
         case .mpv:
-            if let e = MPVEngine.shared { startMPV(e, raw: s) } else { fallbackToVLC(); return }
+            if let e = MPVEngine.shared { startMPV(e, raw: s, load: useClean ? cl!.file.absoluteString : s) } else { fallbackToVLC(); return }
         case .aether:
             if let e = AetherKernel.shared, AetherKernel.vodAvailable { startAether(e, raw: s) } else {
                 VODLog.w("播放", "AetherEngine 不可用（需要 iOS \(AetherKernel.minOSText)+，或框架加载失败），改用 VLC")
                 fallbackToVLC(); return
             }
         case .ks:
-            if let e = KSEngine.shared { startKS(e, raw: s) } else { fallbackToVLC(); return }
+            if let e = KSEngine.shared { startKS(e, raw: s, load: useClean ? cl!.file.absoluteString : s) } else { fallbackToVLC(); return }
         }
         applyAspect()
         refreshPiP()
@@ -631,9 +663,15 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         return headers.first { $0.key.lowercased() == l }?.value
     }
 
-    private func startSystem(_ u: URL, raw: String) {
+    private func startSystem(_ u: URL, raw: String, loader: Bool = false) {
         let item: AVPlayerItem
-        if headers.isEmpty {
+        if loader {
+            // 2.6.1 去广告后的列表：自定义 scheme，播放列表文字由 VODCleanLoader 返回；片段是原站绝对地址，AVPlayer 直接去取，
+            // 请求头（Referer / User-Agent）照样带到片段请求
+            let a = AVURLAsset(url: u, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers])
+            a.resourceLoader.setDelegate(cleanLoader, queue: VODCleanLoader.queue)
+            item = AVPlayerItem(asset: a)
+        } else if headers.isEmpty {
             item = AVPlayerItem(url: u)
         } else {
             // 带请求头（Referer / User-Agent）
@@ -757,11 +795,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         v.isHidden = false
     }
 
-    private func startMPV(_ e: MPVEngine, raw: String) {
+    private func startMPV(_ e: MPVEngine, raw: String, load: String) {
         attach(e.view)
         e.onEvent = { [weak self] ev in self?.mpvEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
-        e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
+        e.load(load, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
                aspect: nil, start: pendingStart, vod: true, speed: effectiveRate, headers: headers)
     }
 
@@ -781,11 +819,11 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
-    private func startKS(_ e: KSEngine, raw: String) {
+    private func startKS(_ e: KSEngine, raw: String, load: String) {
         attach(e.view)
         e.onEvent = { [weak self] ev in self?.ksEvent(ev, raw: raw) }
         e.setVideoEnabled(!inBackground)
-        e.load(raw, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
+        e.load(load, muted: !audioGateOpen, hwDecode: store?.hwDecode ?? true, maxHeight: store?.maxRes.height ?? -1,
                aspect: nil, start: pendingStart, vod: true, speed: effectiveRate, headers: headers)
     }
 
@@ -1074,8 +1112,9 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     }
 
     /// 没预解析过时起播后才拿到广告时间段：补上（地址没变才用）
+    /// （这条路径已经用原地址起播了，只能播到时 seek 跳过，做不到无缝；下一次打开同一集会用预解析缓存走无缝）
     func updateAds(_ a: [VODAdRange], for original: String) {
-        guard active, url == original, fallback == nil else { return }
+        guard active, url == original, fallback == nil, clean == nil else { return }
         ads = a
         skippedAds = []
         if !a.isEmpty { VODLog.i("去广告", "找到插播广告 \(a.count) 段，播到时自动跳过") }
@@ -1096,6 +1135,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         teardown()
         timer?.invalidate()
         errorText = msg
+        pip.disarm()   // 2.6.1 出错：不再允许回桌面自动开小窗
         setPlaying(false)
         setBuffering(false)
     }
@@ -1115,6 +1155,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         headers = [:]
         verified = false
         ads = []
+        clean = nil
+        cleanFor = nil
         fallback = nil
         stopLive?()
         teardown()
@@ -1310,6 +1352,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pipTapWanted = false
         if pipActive || pip.isActive { pip.stop() }
         pip.use(system: false, playerLayer: sysView.playerLayer, sampleLayer: pipView.displayLayer, sampleReady: false, auto: false)
+        pip.disarm()
         teardown()
         url = nil
         setPlaying(false)
@@ -1317,6 +1360,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         errorText = nil
         artwork = nil
         ads = []
+        clean = nil
+        cleanFor = nil
         fallback = nil
         tapAt = nil
         holdRate = nil
@@ -1344,6 +1389,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         pendingPiP = 0
         pipTapWanted = false
         if pipActive || pip.isActive { pip.stop() }
+        pip.disarm()
         teardown()
         timer?.invalidate()
         sleptStop = true
@@ -1499,8 +1545,18 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         let sysCore = core == .system
         let buf = core == .vlc && vlcTap
         pip.use(system: sysCore, playerLayer: sysView.playerLayer, sampleLayer: pipView.displayLayer,
-                sampleReady: buf, auto: (store?.autoPiP ?? false) && (sysCore || buf))
+                sampleReady: buf, auto: autoPiPEligible)
     }
+
+    /// 2.6.1 只有“开关开 + 播放页在屏幕上 + 真在出画面播放（非用户暂停 / 出错 / 停止 / 睡眠停止）”才允许回桌面自动开小窗
+    private var autoPiPEligible: Bool {
+        guard store?.autoPiP == true, PiPHub.supported else { return false }
+        guard screenVisible, active, isPlaying, !userPaused, errorText == nil, !sleptStop else { return false }
+        return core == .system || (core == .vlc && vlcTap)
+    }
+
+    /// 2.6.1 播放状态 / 播放页显示 / 出错任何一项变了都重新算
+    private func refreshAutoPiP() { pip.setAuto(autoPiPEligible) }
 
     /// 播放页的画中画按钮。返回要提示给用户的文字（nil = 不用提示）
     @discardableResult

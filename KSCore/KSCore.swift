@@ -101,6 +101,11 @@ public final class KSCore: NSObject {
         paused = false
         active = true
         let o = makeOptions()
+        // 2.6.1 去广告后的本机播放列表（file:// 的 m3u8，片段仍是网络地址）：FFmpeg 默认只许本机文件里再开 file / crypto，
+        // 放开 http / https 等，片段才能直连原地址
+        if url.isFileURL {
+            o.formatContextOptions["protocol_whitelist"] = "file,http,https,tcp,tls,crypto,data,httpproxy"
+        }
         if let p = player {
             p.replace(url: url, options: o)
         } else {

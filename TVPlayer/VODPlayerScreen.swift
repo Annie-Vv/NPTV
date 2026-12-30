@@ -258,8 +258,9 @@ final class VODPlayback: ObservableObject, Identifiable {
         switch r {
         case .ok(let plan):
             p.play(plan.playURL, title: title, subtitle: sub, start: start, headers: m.headers, verified: true,
-                   fallback: plan.playURL != m.url ? m : nil, ads: plan.ads)
-            race(episode: e, line: l, own: plan.segment(at: start), headers: m.headers, start: start)
+                   fallback: plan.playURL != m.url ? m : nil, ads: plan.ads, clean: plan.clean)
+            // 续播位置是去广告后的时间轴：找片段时换回原列表的时间
+            race(episode: e, line: l, own: plan.segment(at: plan.clean?.originalTime(start) ?? start), headers: m.headers, start: start)
         case .bad(let why):
             VODService.forgetResolved(ep.url, source: vod?.source(item.sourceID), flag: flag)
             if VODDead.isGone(why) { VODDead.shared.mark(ep.url, source: vod?.source(item.sourceID), flag: flag, why: Self.goneCode(why)) }
@@ -311,7 +312,7 @@ final class VODPlayback: ObservableObject, Identifiable {
             Task { [weak self] in
                 guard let w = await VODPreload.warm(url, parses: parses, source: src, flag: flag) else { return }
                 let target: URL?
-                if let plan = w.plan { target = plan.segment(at: start) }
+                if let plan = w.plan { target = plan.segment(at: plan.clean?.originalTime(start) ?? start) }
                 else if VODHLS.isHLS(w.media.url) { target = nil }
                 else { target = URL(string: w.media.url) }
                 guard let t = target, let ms = await VODHLS.shared.probe(t, headers: w.media.headers) else { return }
