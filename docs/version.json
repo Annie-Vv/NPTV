@@ -1,14 +1,14 @@
 {
-  "version": "2.6.0",
-  "build": 85,
-  "minBuild": 85,
+  "version": "2.6.1",
+  "build": 86,
+  "minBuild": 86,
   "force": true,
-  "notes": "• NPTV 2.6.0 (85): 移除音轨字幕 + 线路体检/EPG搜索/正在热播/扫码导入/截图GIF/手势主题/豆瓣详情/地址导入导出",
+  "notes": "• Merge v2.6.1: NPTV 2.6.1 (86)",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-97/NPTV-unsigned.ipa",
-  "size": 50536007,
-  "sha256": "5f9fbb418c63ae7bb4671fbc074511d859d5ade969b366eaefbffd83ea32085a",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-98/NPTV-unsigned.ipa",
+  "size": 50566416,
+  "sha256": "7893bbc4dfd630d95d5f4e0d259c33e7d11e946b47b7e7b7a762dd5db743c70b",
   "mirrors": [],
-  "seq": 1798650406,
+  "seq": 1798656840,
   "date": "2026-12-31"
 }
