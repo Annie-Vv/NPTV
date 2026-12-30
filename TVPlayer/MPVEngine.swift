@@ -294,6 +294,8 @@ final class MPVEngine {
         set("aid", "auto")
         set("sid", "no")
         set("sub-auto", "no")
+        // 2.6.1 去广告后的本机播放列表（file:// 的 m3u8，片段是网络地址）：放开 FFmpeg 的协议白名单，片段才能直连原地址
+        set("demuxer-lavf-o", url.lowercased().hasPrefix("file://") ? "protocol_whitelist=[file,http,https,tcp,tls,crypto,data,httpproxy]" : "")
         command(["loadfile", url, "replace"])
     }
 

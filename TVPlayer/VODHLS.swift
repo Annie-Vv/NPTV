@@ -31,6 +31,8 @@ struct VODHLSPlan: Sendable {
     var segs: [VODHLSSeg]
     /// 预解析用时（毫秒）
     var ms: Int
+    /// 2.6.1 删掉广告片段后的播放列表（识别到广告、且播的就是这个子列表时才有；没有时按原来的方式播）
+    var clean: VODCleanList? = nil
 
     /// 第 t 秒所在的片段地址
     func segment(at t: Double) -> URL? {
@@ -244,9 +246,10 @@ final class VODHLS: @unchecked Sendable {
         guard text.contains("#EXT-X-STREAM-INF") else {
             let pm = Self.parseSegments(text, base: base)
             let ads = Self.findAds(text, pm, src: src, list: base, label: label)
+            let cl = Self.makeClean(text, base: base, ads: ads, label: label)
             let total = Int(Date().timeIntervalSince(t0) * 1000)
             VODLog.i("预解析", "\(label) 子列表 \(ms1) ms · \(pm.segs.count) 片 · 共 \(Self.clock(pm.total))" + Self.adText(ads))
-            return .ok(VODHLSPlan(playURL: base.absoluteString, ads: ads, segs: pm.segs.map { VODHLSSeg(url: $0.url, dur: $0.dur) }, ms: total))
+            return .ok(VODHLSPlan(playURL: base.absoluteString, ads: ads, segs: pm.segs.map { VODHLSSeg(url: $0.url, dur: $0.dur) }, ms: total, clean: cl))
         }
         // 主列表：选画质
         let m = Self.parseMaster(text, base: base)
@@ -272,11 +275,33 @@ final class VODHLS: @unchecked Sendable {
             }
             let pm = Self.parseSegments(t2, base: b2)
             let ads = Self.findAds(t2, pm, src: src, list: b2, label: label)
+            // 独立音轨时播的是主列表，改写不了子列表：仍按时间段跳过
+            let cl = separateAudio ? nil : Self.makeClean(t2, base: b2, ads: ads, label: label)
             let total = Int(Date().timeIntervalSince(t0) * 1000)
             VODLog.i("预解析", "\(label) 主列表 \(ms1) ms · 选 \(desc)（共 \(m.variants.count) 档）· 子列表 \(ms2) ms · \(pm.segs.count) 片 · 共 \(Self.clock(pm.total))"
                      + (separateAudio ? " · 独立音轨，播主列表" : "") + Self.adText(ads))
-            return .ok(VODHLSPlan(playURL: separateAudio ? src : b2.absoluteString, ads: ads, segs: pm.segs.map { VODHLSSeg(url: $0.url, dur: $0.dur) }, ms: total))
+            return .ok(VODHLSPlan(playURL: separateAudio ? src : b2.absoluteString, ads: ads, segs: pm.segs.map { VODHLSSeg(url: $0.url, dur: $0.dur) }, ms: total, clean: cl))
         }
+    }
+
+    /// 2.6.1 离线下载：媒体列表识别到插播广告时，返回删掉广告片段后的列表文字（片段为绝对地址），否则 nil（照原列表下载）
+    static func cleanedForDownload(_ text: String, base: URL, src: String) -> (text: String, removed: Int, secs: Double)? {
+        guard skipAds, !text.contains("#EXT-X-STREAM-INF") else { return nil }
+        let pm = parseSegments(text, base: base)
+        let ads = findAds(text, pm, src: src, list: base, label: "离线下载")
+        guard let o = VODAdClean.rewrite(text, base: base, ads: ads) else { return nil }
+        return (o.text, o.removed, o.removedSecs)
+    }
+
+    /// 2.6.1 无缝去广告：把广告片段从列表里删掉，写到临时目录（失败就返回 nil，照旧按时间段跳过）
+    private static func makeClean(_ text: String, base: URL, ads: [VODAdRange], label: String) -> VODCleanList? {
+        guard !ads.isEmpty else { return nil }
+        guard let c = VODAdClean.make(text, base: base, ads: ads) else {
+            VODLog.w("去广告", "\(label) 改写播放列表失败，改为播到时跳过")
+            return nil
+        }
+        VODLog.i("去广告", "\(label) 已从列表删除 \(c.removed) 段广告共 \(Int(c.removedSecs.rounded())) 秒（无缝）· 剩 \(clock(c.total))")
+        return c
     }
 
     private static func adText(_ ads: [VODAdRange]) -> String {

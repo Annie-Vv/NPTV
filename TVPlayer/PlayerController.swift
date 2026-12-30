@@ -53,7 +53,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     /// 画中画里点“还原”：重新打开播放页
     var restoreUI: (() -> Void)?
     /// 播放页是否在屏幕上（关掉播放页但画中画还在时继续播）
-    var screenVisible = false
+    var screenVisible = false { didSet { if oldValue != screenVisible { refreshAutoPiP() } } }
     let pip = PiPHub()
 
     /// 换台用的频道列表（播放页设置；锁屏 / 耳机 / 控制中心的上一首、下一首也用它）
@@ -132,7 +132,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private var tap: VLCFrameTap?
 
     // 暂停 / 后台
-    private var userPaused = false          // 用户手动暂停：看门狗不换线
+    private var userPaused = false { didSet { if oldValue != userPaused { refreshAutoPiP() } } }   // 用户手动暂停：看门狗不换线
     private var pausedAt: Date?             // 什么时候暂停的（能回看的频道：继续播放时从暂停的位置时移播放）
     private var inBackground = false        // 在后台：不截预览图
     private var resumeOnForeground = false  // 关闭后台播放时，回前台继续播
@@ -141,7 +141,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
 
     // 2.5.0 音频打断（来电 / 语音消息 / Siri / 别的 App 出声）
     private var interruptObs: NSObjectProtocol?
-    private var interrupted = false         // 打断中：看门狗不计时、不换线
+    private var interrupted = false { didSet { if oldValue != interrupted { refreshAutoPiP() } } }   // 打断中：看门狗不计时、不换线
     private var wasPlayingBeforeInterrupt = false
     private var sleepObs: NSObjectProtocol?
 
@@ -226,8 +226,21 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
     private func setStatus(_ s: String) { if status != s { status = s } }
     private func setPlaying(_ v: Bool) {
         if isPlaying != v { isPlaying = v }
-        pip.setPaused(!v && userPaused)
+        // 2.6.1 没在播（停止 / 出错 / 换线中）也告诉画中画“已暂停”；小窗开着时换线的短暂停顿不翻成暂停键
+        pip.setPaused(userPaused || channel == nil || (!v && !pipActive))
+        refreshAutoPiP()
     }
+
+    // MARK: 2.6.1 回桌面自动画中画的条件（任何一项变了都重新算）
+
+    /// 只有“开关开 + 播放页在屏幕上 + 真在出画面播放（非暂停 / 出错 / 停止 / 被打断）”才允许回桌面自动开小窗
+    private var autoPiPEligible: Bool {
+        guard store?.autoPiP == true, PiPHub.supported else { return false }
+        guard screenVisible, channel != nil, isPlaying, !userPaused, !interrupted else { return false }
+        return core == .system || tapMode
+    }
+
+    private func refreshAutoPiP() { pip.setAuto(autoPiPEligible) }
     private func setFormat(_ f: StreamFormat) { if format != f { format = f } }
     private func setExternal(_ v: Bool) { if externalActive != v { externalActive = v } }
     private func setBuffering(_ v: Bool) { if isBuffering != v { isBuffering = v } }
@@ -502,7 +515,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             tapView.isHidden = true
         }
         pip.use(system: e == .system, playerLayer: sysView.playerLayer, sampleLayer: tapView.displayLayer,
-                sampleReady: tapMode, auto: (store?.autoPiP ?? false) && (e == .system || tapMode))
+                sampleReady: tapMode, auto: autoPiPEligible)
     }
 
     // MARK: 请求头（2.5.0：订阅里的 #EXTVLCOPT / |User-Agent= / http-header 等，按线路地址存在 Channel.headers）
@@ -1314,6 +1327,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         pendingPiP = 0
         pipTap = false
         if pipActive { pip.stop() }
+        // 2.6.1 停止：立即不许回桌面自动开小窗（之前这里 setCore 时 tapMode 还没清，自动画中画会一直开着，没在播也弹小窗）
+        pip.disarm()
         retireSystem()
         stopMPV()
         stopKS()
@@ -1341,6 +1356,7 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         LiveNow.end()
         clearNowPlaying()
         channel = nil
+        pip.disarm()
     }
 
     /// 内核是不是正在播

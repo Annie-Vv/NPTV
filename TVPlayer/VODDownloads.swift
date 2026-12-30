@@ -322,6 +322,11 @@ final class VODDownloads: ObservableObject {
                 u = best.url
                 text = String(decoding: try await fetch(u, headers), as: UTF8.self)
             }
+            // 2.6.1 去广告：识别到插播广告就不下载广告片段（和在线播放一样，用删掉广告后的列表）
+            if let c = VODHLS.cleanedForDownload(text, base: u, src: u0.absoluteString) {
+                text = c.text
+                VODLog.i("去广告", "离线下载：已从列表删除 \(c.removed) 段广告共 \(Int(c.secs.rounded())) 秒，不下载广告片段")
+            }
             let m = VODM3U8.media(text, base: u)
             guard !m.segments.isEmpty else { fail(id, L("播放列表里没有分片")); return }
             let dir = Self.folder(id)

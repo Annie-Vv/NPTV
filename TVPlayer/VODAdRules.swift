@@ -10,6 +10,8 @@ import Foundation
 //    DISCONTINUITY 隔开的短段（≤ 60 秒），满足其一就算广告——
 //    来自不同主机 / 目录、片段文件名格式和正片不同、正片编号在它前后是连着的（说明它是插进来的）、
 //    同一部片里出现多次一模一样的时长序列。
+// 2.6.1：同一组片段地址在列表里重复出现（同一条赞助广告插了几次）也算广告；识别结果不再播到时 seek，
+// 而是把这些片段从列表里删掉再交给播放器（VODAdClean，无缝）。
 // 安全线：单段最长 120 秒（规则）/ 90 秒（不同主机、目录）/ 60 秒（其他通用判断），合计不超过全片 20%，超过就不跳，免得误跳正片。
 
 /// 一条广告规则（和 TVBox 配置 rules 同格式）
@@ -278,6 +280,14 @@ enum VODAdRules {
             let md = dirDur.max { $0.value < $1.value }
             let ms = shapeDur.max { $0.value < $1.value }
             let modeDur = durCount.max { $0.value < $1.value }?.key
+            // 2.6.1：同一个片段地址在列表里出现不止一次（正片片段不会重复）。2026-12 取样：ikun / 魔都等资源站
+            // 把同一条 6 片 17.6 秒的棋牌赞助广告（另一台主机、另一个日期目录、KEY 改 NONE、DISCONTINUITY 包夹）
+            // 插在片头、片中、片尾好几次，每次都是同一组地址
+            var urlCount: [String: Int] = [:]
+            for g in segs { urlCount[g.url.absoluteString, default: 0] += 1 }
+            func repeatedBlock(_ b: Range<Int>) -> Bool {
+                segs[b].allSatisfy { (urlCount[$0.url.absoluteString] ?? 0) >= 2 }
+            }
             let hostRule = (mh?.value ?? 0) >= total * 0.8
             let dirRule = (md?.value ?? 0) >= total * 0.8
             let shapeRule = (ms?.value ?? 0) >= total * 0.7
@@ -288,7 +298,8 @@ enum VODAdRules {
                 guard d > 0, d < 90, d < total * 0.2 else { continue }
                 if b.allSatisfy({ marked[$0] != nil }) { continue }
                 var why: String?
-                if hostRule, let h = mh?.key, segs[b].allSatisfy({ host($0.url) != h }) { why = "不同主机" }
+                if repeatedBlock(b) { why = "同一组片段重复插入" }
+                else if hostRule, let h = mh?.key, segs[b].allSatisfy({ host($0.url) != h }) { why = "不同主机" }
                 else if dirRule, let dk = md?.key, segs[b].allSatisfy({ dir($0.url) != dk }) { why = "不同目录" }
                 else if d > 60 { continue }
                 else if d <= 45, b.count <= 12, let k = blocks.firstIndex(of: b), k > 0, k < blocks.count - 1,
