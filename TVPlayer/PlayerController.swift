@@ -1227,7 +1227,8 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
         switch core {
         case .vlc:
             if tapMode, #available(iOS 17.0, *), let pb = tap?.latest {
-                done(FrameGrabber.image(pb, maxWidth: maxWidth)); return
+                // 2.6.6：CI 解码在后台队列，主线程只收回调
+                FrameGrabber.imageAsync(pb, maxWidth: maxWidth, done); return
             }
             guard player.hasVideoOut else { done(nil); return }
             let path = FrameGrabber.tempPath("png")
@@ -1236,15 +1237,28 @@ final class PlayerController: NSObject, ObservableObject, VLCMediaPlayerDelegate
             FrameGrabber.waitFile(path, maxWidth: maxWidth, done)
         case .mpv:
             guard let m = MPVEngine.existing else { done(nil); return }
-            let path = FrameGrabber.tempPath(maxWidth > 0 ? "jpg" : "png")
+            // 2.6.6：GIF 帧一律 PNG（截图仍走老规则）；截图传 maxWidth 0、GIF 传 720，maxWidth > 0 即 GIF
+            let path = FrameGrabber.tempPath(CaptureGIFLogic.frameFileExtension(isGIF: maxWidth > 0, maxWidth: Double(maxWidth)))
             m.screenshot(to: path)
             FrameGrabber.waitFile(path, timeout: 2, maxWidth: maxWidth, done)
         case .ks:
             guard let k = KSEngine.existing else { done(nil); return }
-            k.snapshot { img in DispatchQueue.main.async { done(img.map { FrameGrabber.scaled($0, maxWidth: maxWidth) }) } }
+            k.snapshot { img in
+                // 2.6.6：缩放在后台队列，只回主线程交付成帧
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let scaled = img.map { FrameGrabber.scaled($0, maxWidth: maxWidth) }
+                    DispatchQueue.main.async { done(scaled) }
+                }
+            }
         case .aether:
             guard let a = AetherKernel.existing else { done(nil); return }
-            a.snapshot { img in DispatchQueue.main.async { done(img.map { FrameGrabber.scaled($0, maxWidth: maxWidth) }) } }
+            a.snapshot { img in
+                // 2.6.6：缩放在后台队列，只回主线程交付成帧
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let scaled = img.map { FrameGrabber.scaled($0, maxWidth: maxWidth) }
+                    DispatchQueue.main.async { done(scaled) }
+                }
+            }
         case .system:
             FrameGrabber.grabAV(sys, maxWidth: maxWidth, done)
         }

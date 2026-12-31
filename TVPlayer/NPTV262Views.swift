@@ -51,7 +51,7 @@ extension Orientation {
 
 // MARK: - 播放画面锁
 
-/// 锁定后盖在整个播放页上：吃掉所有点击 / 滑动 / 双击 / 长按 / 捏合，只留一个小锁按钮（几秒后淡出，点屏幕再出现）
+/// 锁定后盖在视频框上：吃掉所有点击 / 滑动 / 双击 / 长按 / 捏合，点屏幕重新显示解锁按钮。
 /// 2.6.3 修（2.6.2 真机锁不住，锁上还能拖进度条）：
 /// 1. 覆盖层改成 0.06 的黑（不再是 0.001 这种近乎全透明的层：UIKit 命中测试会跳过 alpha < 0.01 的视图，
 ///    触摸可能直接落到下面的进度条这类 UIKit 控件上）；0.06 只是极轻的一层，不挡画面；
@@ -62,45 +62,22 @@ extension Orientation {
 ///    上面解锁 Button 的点按还没等到抬起就被取消，永远解不开。改成普通 .onTapGesture 显示图标，
 ///    点按只在抬起时认领，按钮作为更靠前的视图正常赢到点按；按钮再加 .highPriorityGesture(TapGesture())
 ///    自保（和 PlayerLockButton 同款）；按钮不再用 if 移除，改成常驻 + 透明度淡出，免得状态切换留缝隙。
-/// 解锁按钮在覆盖层上面（ZStack 后放），是唯一能点的东西。
+/// 2.6.6：解锁按钮从这层里删掉，改成锁 / 解锁共用同一个 PlayerLockButton（见 lockButtonOverlay）——
+///    以前解锁按钮住在全屏覆盖层里、锁按钮住在视频框锚定的 VStack 里，两个按钮框不一样大（62 对 44）、
+///    竖屏边距不一样（16 对 12），横屏解锁按钮还按整屏居中，锁上后按钮会移位。现在这层只负责吃触摸 +
+///    点按重新显示按钮（showIcon 由播放页持有，两边共用）；覆盖范围由播放页用视频框尺寸框住，
+///    不再盖住竖屏视频下面的详情内容。
 struct PlayerLockOverlay: View {
-    @Binding var locked: Bool
-    var land: Bool
-    @State private var showIcon = true
+    @Binding var showIcon: Bool
     @State private var hide: Task<Void, Never>?
 
     var body: some View {
-        ZStack(alignment: .leading) {
-            Color.black.opacity(0.06)
-                .contentShape(Rectangle())
-                .onTapGesture { reveal() }
-                .accessibilityHidden(true)
-            Button { unlock() } label: {
-                VStack(spacing: 4) {
-                    Image(systemName: "lock.fill").font(.system(size: 19, weight: .semibold))
-                    Text(L("点按解锁")).font(.system(size: 10, weight: .medium))
-                }
-                .foregroundColor(.white)
-                .frame(width: 62, height: 62)
-                .glassControl(.circle, opacity: 0.5)
-            }
-            .buttonStyle(PressStyle())
+        Color.black.opacity(0.06)
             .contentShape(Rectangle())
-            .highPriorityGesture(TapGesture().onEnded { unlock() })
-            .padding(.leading, land ? max(PlayerBody.inset.left, 24) + 8 : 16)
-            .opacity(showIcon ? 1 : 0)
-            .allowsHitTesting(showIcon)
-            .animation(.easeInOut(duration: 0.4), value: showIcon)
-            .accessibilityLabel(L("解锁屏幕"))
-        }
-        .onAppear { reveal() }
-        .onDisappear { hide?.cancel() }
-    }
-
-    private func unlock() {
-        guard NPTV263Logic.allowed(.unlockButton, locked: locked) else { return }
-        Quiet.haptic()
-        withAnimation(.easeOut(duration: 0.25)) { locked = false }
+            .onTapGesture { reveal() }
+            .accessibilityHidden(true)
+            .onAppear { reveal() }
+            .onDisappear { hide?.cancel() }
     }
 
     private func reveal() {
@@ -114,27 +91,38 @@ struct PlayerLockOverlay: View {
     }
 }
 
-/// 控制栏显示时左侧中间的“锁”按钮
+/// 控制栏显示时左侧中间的锁按钮，也是锁上后的解锁按钮：同一个按钮常驻，两种状态只换图标 / 文案 / 动作，
+/// 框（62×62）和 leading 边距（由播放页传入，两种状态同一份值）永远不变，锁上 / 解开时按钮不移位。
 /// 2.6.4：按钮自己再挂一个高优先级点按 + 明确的点按区域——就算底下手势层抢触摸，锁也一定能点上；
 /// 和 Button 动作一样都是 action，幂等。真正的结构修复在播放页：按钮已经挪到最外层 ZStack，
 /// 不在手势层的子树里（见 VODPlayerScreen / PlayerScreen 的 lockButtonOverlay）。
+/// 2.6.6：以前锁按钮（44 框、竖屏边距 12）和解锁按钮（62 框、竖屏边距 16、住在全屏覆盖层里）是两个按钮，
+/// 横屏解锁按钮还按整屏居中，锁上后按钮会从原来的位置移开。现在只剩这一个按钮，锁定时换成
+/// lock.fill +“点按解锁”，点它就是解锁；leading 不再每次渲染都读 PlayerBody.inset.left，
+/// 播放页出现（和转屏）时抓一次 inset 传进来，两种状态用的就是同一份值。
 struct PlayerLockButton: View {
-    var land: Bool
+    var locked: Bool
+    var leading: CGFloat
     let action: () -> Void
     var body: some View {
         HStack {
             Button(action: action) {
-                Image(systemName: "lock.open.fill")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 44, height: 44)
-                    .glassControl(.circle, opacity: 0.45)
+                VStack(spacing: 4) {
+                    Image(systemName: locked ? "lock.fill" : "lock.open.fill")
+                        .font(.system(size: locked ? 19 : 17, weight: .semibold))
+                    if locked {
+                        Text(L("点按解锁")).font(.system(size: 10, weight: .medium))
+                    }
+                }
+                .foregroundColor(.white)
+                .frame(width: 62, height: 62)
+                .glassControl(.circle, opacity: locked ? 0.5 : 0.45)
             }
             .buttonStyle(PressStyle())
             .contentShape(Rectangle())
             .highPriorityGesture(TapGesture().onEnded { action() })
-            .accessibilityLabel(L("锁定屏幕"))
-            .padding(.leading, land ? max(PlayerBody.inset.left, 24) + 8 : 12)
+            .accessibilityLabel(L(locked ? "解锁屏幕" : "锁定屏幕"))
+            .padding(.leading, leading)
             Spacer()
         }
     }

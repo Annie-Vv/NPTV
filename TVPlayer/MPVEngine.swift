@@ -301,7 +301,77 @@ final class MPVEngine {
         set("sub-auto", "no")
         // 2.6.1 去广告后的本机播放列表（file:// 的 m3u8，片段是网络地址）：放开 FFmpeg 的协议白名单，片段才能直连原地址
         set("demuxer-lavf-o", url.lowercased().hasPrefix("file://") ? "protocol_whitelist=[file,http,https,tcp,tls,crypto,data,httpproxy]" : "")
+        // 2.6.6 超分（FSR 1.0 / Anime4K，MPV 专用）：下次起播生效，播放中不热切换
+        applyUpscaler()
         command(["loadfile", url, "replace"])
+    }
+
+    /// 2.6.6 超分（设置 → 播放内核与解码 → 超分）：
+    /// 先设内置缩放梯子（没选超分时也生效）；再按设置挂一份 glsl-shaders，FSR 和 Anime4K 互斥。
+    /// 着色器文件先拷到可写目录再给 mpv 绝对路径（Yoru / mpv_kit_video 的做法）；
+    /// FSR 的锐化值还要写进可写副本（见 writableShaderPath）。找不到文件就清空，不影响播放。
+    private func applyUpscaler() {
+        for (k, v) in NPTV264Logic.scalerLadderOptions() { set(k, v) }
+        guard let spec = NPTV264Logic.shaderFiles(for: NPTV264Logic.upscaler()) else {
+            set("glsl-shaders", "")
+            return
+        }
+        let sharpness = NPTV264Logic.upscaler() == .fsr ? NPTV264Logic.fsrSharpness() : nil
+        let paths = spec.files.compactMap {
+            MPVEngine.writableShaderPath($0, directory: spec.directory, sharpness: sharpness)
+        }
+        if paths.count == spec.files.count {
+            set("glsl-shaders", paths.joined(separator: ":"))
+        } else {
+            set("glsl-shaders", "")
+            VODLog.w("画质", "超分着色器文件缺失（找到 \(paths.count)/\(spec.files.count)），超分未生效")
+        }
+    }
+
+    /// 着色器在包里的位置 → 可写副本的绝对路径。
+    /// XcodeGen 把 TVPlayer/Resources 下的文件打进包根目录，也可能保留 FSR / Anime4K 子目录，两个位置都找。
+    /// 找到就拷到 Caches/NPTVShaders/<子目录>/ 下（副本和包内文件大小一致就直接复用）；
+    /// FSR 还要把 RCAS 段 `#define SHARPNESS 0.2` 换成用户选的锐化值（sharpness != nil 时，
+    /// 因为 vendored 的 FSR.glsl 没有 //!OPTION 声明，glsl-shader-opts 设了也不生效；
+    /// 包里的原文件不动，仍是 pinned 的版本）。找不到返回 nil，调用方清空 glsl-shaders、不影响播放。
+    nonisolated static func writableShaderPath(_ name: String, directory: String,
+                                               sharpness: Double? = nil) -> String? {
+        let bundlePath: String?
+        if let p = Bundle.main.path(forResource: name, ofType: nil, inDirectory: directory) {
+            bundlePath = p
+        } else {
+            bundlePath = Bundle.main.path(forResource: name, ofType: nil)
+        }
+        guard let src = bundlePath else { return nil }
+        let fm = FileManager.default
+        guard let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return src }
+        let dir = caches.appendingPathComponent("NPTVShaders").appendingPathComponent(directory)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dst = dir.appendingPathComponent(name)
+        if let sharp = sharpness {
+            // FSR：读包内原文件，把锐化那一行换掉，写到可写副本
+            guard let text = try? String(contentsOfFile: src, encoding: .utf8) else { return nil }
+            var lines = text.components(separatedBy: "\n")
+            var replaced = false
+            for i in lines.indices where NPTV264Logic.isFSRSharpnessLine(lines[i]) {
+                lines[i] = NPTV264Logic.fsrSharpnessLine(sharp)
+                replaced = true
+            }
+            guard replaced else { return nil }
+            let out = lines.joined(separator: "\n")
+            if (try? String(contentsOfFile: dst.path, encoding: .utf8)) != out {
+                try? out.write(to: dst, atomically: true, encoding: .utf8)
+            }
+            return dst.path
+        }
+        // Anime4K：原样拷一份；副本和包内文件大小一致就直接复用
+        let srcSize = (try? fm.attributesOfItem(atPath: src)[.size] as? NSNumber)?.intValue
+        let dstSize = (try? fm.attributesOfItem(atPath: dst.path)[.size] as? NSNumber)?.intValue
+        if srcSize == nil || srcSize != dstSize {
+            try? fm.removeItem(at: dst)
+            do { try fm.copyItem(atPath: src, toPath: dst.path) } catch { return nil }
+        }
+        return dst.path
     }
 
     /// 每次起播都重设请求头（直播不带头 = 恢复默认 UA、清空 Referer）

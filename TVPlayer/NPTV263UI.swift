@@ -2,6 +2,8 @@ import SwiftUI
 import UIKit
 
 // 2.6.3 影视首页：海报精选（大海报轮播）+ 热门电影 / 热门剧集（大海报横排）
+// 2.6.6：海报精选改为全屏海报——顶满屏幕高度，顶栏盖在它上面（见 VODViews.heroTop）；
+// 翻页改临界阻尼弹簧，信息块随新页淡入（减弱动态效果时都直接显示，无动画）。
 // 风格：深色近黑、黑白灰 + 一个克制的暖金强调色、细线、留白；动效安静（淡入、轻微上浮、视差缩小变暗），
 // 不弹跳、不发光。海报和列表不上玻璃，只有按钮用玻璃。
 // 数据：豆瓣公开热门榜（VODDouban.hot，只读、无 key、失败静默）；点海报 = 在自己的影视源里搜同名。
@@ -14,6 +16,9 @@ enum Quiet {
     static var reduceMotion: Bool { UIAccessibility.isReduceMotionEnabled }
     static var fade: Animation? { reduceMotion ? nil : .easeOut(duration: 0.45) }
     static var slide: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.8) }
+    /// 2.6.6：轮播翻页——临界阻尼弹簧（response 0.6、无回弹、不弹跳），比 0.8s 匀速滑动更顺；
+    /// 减弱动态效果时无动画。slide 保留，供回到顶部等处继续用。
+    static var heroSlide: Animation? { reduceMotion ? nil : .spring(response: 0.6, dampingFraction: 1.0) }
     /// 克制的强调色：暖金（只用在小字、指示条、选中描边）
     static let accent = Color(red: 0.83, green: 0.71, blue: 0.50)
     static func haptic() {
@@ -96,8 +101,39 @@ final class VODFeaturedModel: ObservableObject {
     }
 }
 
+// MARK: - 2.6.6 全屏海报：纯布局逻辑
+// TESTABLE-START（本段只用 Foundation，不依赖 SwiftUI；v266hero 测试用脚本提取本段编译，
+// 测全屏高度 / 顶栏覆盖淡出 / 翻页与信息块动效选择；改动本段后同步改测试）
+enum VODHeroLayout {
+    /// 旧版固定高度（2.6.3–2.6.5）：手机宽 × 1.2（上限 560），宽屏 460
+    static func legacyHeight(for width: Double) -> Double {
+        width > 600 ? 460 : min(width * 1.2, 560)
+    }
+    /// 2.6.6 全屏高度：海报顶满屏幕高度；拿不到屏幕高度时回退到旧版固定高度
+    static func heroHeight(screenHeight: Double, width: Double) -> Double {
+        screenHeight > 0 ? screenHeight : legacyHeight(for: width)
+    }
+    /// 顶栏以覆盖层盖在海报上，不再占一行的 in-flow 位置
+    static let headerOverlaysHero = true
+    /// 顶栏从海报顶部开始覆盖（不下移、不留顶边距）
+    static let headerOverlayTopInset: Double = 0
+    /// 顶栏后方罩在顶部的透明度：未滚动时最深（0.5），随顶栏一起在 0→120pt 内淡出；
+    /// 与 VODViews 里顶栏罩的 0.5 底色 × collapsing 透明度是同一笔账
+    static func headerScrimOpacity(offset: Double) -> Double {
+        0.5 * NPTV263Logic.headerOpacity(offset)
+    }
+    /// 动效选择：减弱动态效果 → 无动画；否则翻页用临界阻尼弹簧、信息块用淡入
+    /// （只有这三种：无弹跳、无霓虹、无卡通动效）
+    enum Motion: String, CaseIterable { case none, spring, crossfade }
+    static func advanceMotion(reduceMotion: Bool) -> Motion { reduceMotion ? .none : .spring }
+    static func infoMotion(reduceMotion: Bool) -> Motion { reduceMotion ? .none : .crossfade }
+}
+// TESTABLE-END
+
 // MARK: - 海报精选（大海报轮播）
 
+/// 2.6.6：全屏海报——海报顶满屏幕高度（width × 屏幕高），顶栏盖在它上面（见 VODViews.heroTop），
+/// 不再是顶栏下面一行固定高度的横条。视差（慢跟、轻微缩小变暗）保留。
 struct VODHeroCarousel: View {
     @ObservedObject var model: VODFeaturedModel
     var onPick: (String) -> Void
@@ -107,11 +143,13 @@ struct VODHeroCarousel: View {
 
     /// 页面宽度（由影视首页量好传进来）
     var width: CGFloat
+    /// 屏幕高度（由影视首页的 GeometryReader 量好传进来）：海报顶满这个高度
+    var screenHeight: CGFloat
 
     var body: some View {
         let list = model.heroes
         let w = max(width, 1)
-        let h = Self.height(for: w)
+        let h = Self.height(for: w, screenHeight: screenHeight)
         GeometryReader { g in
             let minY = g.frame(in: .named(Self.space)).minY
             let up = max(0, -minY)
@@ -132,13 +170,13 @@ struct VODHeroCarousel: View {
             guard list.count > 1 else { return }
             try? await Task.sleep(nanoseconds: 6_000_000_000)
             if Task.isCancelled { return }
-            withAnimation(Quiet.slide) { index = NPTV263Logic.nextHeroIndex(current: index, count: list.count) }
+            withAnimation(Quiet.heroSlide) { index = NPTV263Logic.nextHeroIndex(current: index, count: list.count) }
         }
     }
 
-    /// 手机：宽 × 1.2（竖海报的大屏感）；iPad / 横屏：最高 460
-    static func height(for w: CGFloat) -> CGFloat {
-        w > 600 ? 460 : min(w * 1.2, 560)
+    /// 2.6.6 全屏高度：顶满屏幕高度（见 VODHeroLayout.heroHeight）；拿不到屏幕高度时回退旧版固定高度
+    static func height(for w: CGFloat, screenHeight: CGFloat) -> CGFloat {
+        CGFloat(VODHeroLayout.heroHeight(screenHeight: Double(screenHeight), width: Double(w)))
     }
 
     private func pager(_ list: [VODFeaturedItem], w: CGFloat, h: CGFloat) -> some View {
@@ -177,9 +215,12 @@ struct VODHeroCarousel: View {
                 PosterImage(url: NPTV263Logic.doubanPoster(f.item.cover, .large), name: f.item.title, maxWidth: 1200)
                     .frame(width: w, height: h).clipped()
             }
-            LinearGradient(stops: [.init(color: .black.opacity(0.0), location: 0.35),
-                                   .init(color: .black.opacity(0.55), location: 0.7),
-                                   .init(color: .black.opacity(0.92), location: 1.0)],
+            // 2.6.6：全屏海报底部罩加深、暗区拉长——画布变高后亮海报更多，
+            // 片名 / 评分 / 类型 / 主演 / 简介 / 播放按钮都要压得住
+            LinearGradient(stops: [.init(color: .black.opacity(0.0), location: 0.30),
+                                   .init(color: .black.opacity(0.30), location: 0.55),
+                                   .init(color: .black.opacity(0.65), location: 0.75),
+                                   .init(color: .black.opacity(0.95), location: 1.0)],
                            startPoint: .top, endPoint: .bottom)
                 .allowsHitTesting(false)
             HStack(alignment: .bottom, spacing: 22) {
@@ -189,7 +230,8 @@ struct VODHeroCarousel: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.white.opacity(0.12), lineWidth: 0.5))
                 }
-                info(f)
+                // 2.6.6：信息块随新页淡入（减弱动态效果时直接显示，见 RevealOnAppear / Quiet.reduceMotion）
+                info(f).revealOnAppear()
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 22)

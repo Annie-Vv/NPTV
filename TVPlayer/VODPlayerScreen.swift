@@ -850,6 +850,12 @@ struct VODPlayerScreen: View {
     // 2.6.2 画面锁（防误触）
     @State private var locked = false
     @AppStorage("playerLockBtn") private var lockBtn = true
+    // 2.6.6：锁定时解锁按钮的显隐（覆盖层点按重显、3 秒后淡出），由 PlayerLockOverlay 和
+    // lockButtonOverlay 共用；锁 / 解锁是同一个按钮，只换图标和动作
+    @State private var lockIconShown = true
+    // 2.6.6：锁按钮 leading 用的安全区左 inset，页面出现和转屏时各抓一次（不每次渲染都读，
+    // 否则锁上 / 解开两次渲染读到的值可能不一样，按钮会移位）
+    @State private var lockInsetLeft: CGFloat = 0
 
     private var land: Bool { vSize == .compact || padFull }
 
@@ -877,15 +883,19 @@ struct VODPlayerScreen: View {
                 .allowsHitTesting(!locked)
                 if land && showEpisodes { episodePanel(geo).allowsHitTesting(!locked) }
                 if let pn = panel { sidePanel(pn, geo).allowsHitTesting(!locked) }
-                // 2.6.2 画面锁：盖住整个播放页，点击 / 滑动 / 双击 / 长按 / 捏合全部无效，只留小锁按钮
+                // 2.6.2 画面锁：只盖住视频框（2.6.6：以前没框尺寸盖住整个播放页，
+                // 竖屏解锁按钮会浮在视频下面的详情文字上；横屏视频就是整屏，框住等于整屏）
                 if locked {
-                    PlayerLockOverlay(locked: $locked, land: land)
-                        .ignoresSafeArea()
+                    PlayerLockOverlay(showIcon: $lockIconShown)
+                        .frame(width: geo.size.width, height: boxH)
                         .transition(.opacity)
                 }
                 // 2.6.4 画面锁按钮：最外层最上层（见 lockButtonOverlay 的注释：以前在 playerArea 里点不上）
+                // 2.6.6：锁上后这个按钮不消失，换成解锁图标 + 解锁动作（同一个按钮，框和边距不变，
+                // 锁定时按 lockIconShown 淡出，点屏幕由覆盖层重新显示）
                 if NPTV264Logic.lockButtonVisible(controls: controls, lockBtn: lockBtn, locked: locked,
-                                                  panelOpen: panel != nil, showEpisodes: showEpisodes) {
+                                                  panelOpen: panel != nil, showEpisodes: showEpisodes)
+                    || locked {
                     lockButtonOverlay(land: land, boxH: boxH)
                         .transition(.opacity)
                 }
@@ -915,6 +925,7 @@ struct VODPlayerScreen: View {
         }
         .modifier(LandscapeSystemGestures(on: land))
         .onAppear {
+            lockInsetLeft = PlayerBody.inset.left   // 2.6.6：锁按钮 leading 用的 inset，出现时抓一次
             player.screenVisible = true
             guard !started else { return }
             started = true
@@ -928,7 +939,10 @@ struct VODPlayerScreen: View {
         }
         .onChange(of: store.aspect) { _ in player.applyAspect() }
         .onChange(of: dragging) { d in if !d { endDrag() } }
-        .onChange(of: land) { l in if !l { showEpisodes = false } }
+        .onChange(of: land) { l in
+            lockInsetLeft = PlayerBody.inset.left   // 2.6.6：转屏后 inset 可能变，重新抓一次
+            if !l { showEpisodes = false }
+        }
         .onDisappear {
             hideTask?.cancel()
             hudHide?.cancel()
@@ -1007,14 +1021,29 @@ struct VODPlayerScreen: View {
     /// 现在按钮不在手势层的子树里，手势认领不到它的点按；位置按播放区坐标算，
     /// 竖屏贴着 16:9 框左中，横屏贴着整屏左中，不超出播放框。
     /// 只在控制层出现时显示，3.5 秒后随控制层一起消失（和以前一致）。
+    /// 2.6.6：锁 / 解锁共用这一个按钮（PlayerLockButton）：锁定时只换图标（lock.fill +“点按解锁”）
+    /// 和动作（解锁），框 62×62 和 leading 边距两种状态同一份，按钮不移位；锁定时按
+    /// lockIconShown 淡出（覆盖层点按重显），不显示时不吃触摸，点按落到覆盖层上。
     private func lockButtonOverlay(land: Bool, boxH: CGFloat) -> some View {
         VStack {
             Spacer()
-            PlayerLockButton(land: land) { locked = true }
+            PlayerLockButton(locked: locked, leading: land ? max(lockInsetLeft, 24) + 8 : 16) {
+                if locked { unlockScreen() } else { locked = true }
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: boxH)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .opacity(locked && !lockIconShown ? 0 : 1)
+        .allowsHitTesting(!locked || lockIconShown)
+        .animation(.easeInOut(duration: 0.4), value: lockIconShown)
+    }
+
+    /// 2.6.6：单锁按钮的解锁动作（和 2.6.5 删掉的覆盖层内解锁按钮同一份逻辑：只放行解锁，轻震，淡出解开）
+    private func unlockScreen() {
+        guard NPTV263Logic.allowed(.unlockButton, locked: locked) else { return }
+        Quiet.haptic()
+        withAnimation(.easeOut(duration: 0.25)) { locked = false }
     }
 
     // MARK: 画面比例（和直播 PlayerScreen 完全同一套规则）

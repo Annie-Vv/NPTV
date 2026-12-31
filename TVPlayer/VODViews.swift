@@ -457,6 +457,8 @@ struct VODHomeView: View {
     @State private var needSourceNote = false
     /// 2.6.3：影视页滚动偏移（往上滑为正）：顶部区 0→120pt 内淡出收起，海报顶满
     @State private var scrollOffset: CGFloat = 0
+    /// 2.6.6：顶栏罩底色用的配色（深色黑 / 浅色白）
+    @Environment(\.colorScheme) private var scheme
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -472,8 +474,8 @@ struct VODHomeView: View {
                             ScrollView {
                                 VStack(spacing: 0) {
                                     scrollOffsetReader
-                                    collapsing(pageHeader)
-                                    featuredBlock(width: geo.size.width, sourceTitle: nil)
+                                    heroTop(width: geo.size.width, height: geo.size.height) { pageHeader }
+                                    featuredBelow(width: geo.size.width, sourceTitle: nil)
                                     emptyState
                                         .padding(.top, featured.loaded && !featured.isEmpty ? 6 : 0)
                                         .padding(.bottom, 32)
@@ -490,15 +492,15 @@ struct VODHomeView: View {
                     }
                     .task { await featured.load() }
                 } else if let s = vod.currentSource {
-                    // 2.6.3：整个影视页一个 ScrollView：顶部区（大标题 / 按钮 / 源条 / 分类 / 筛选）
-                    // → 海报精选 → 继续观看 → 热门电影 / 剧集 → 源内容网格；往上滑顶部区先收起淡出，
-                    // 海报再视差顶满，往下滑恢复。下拉刷新保留。
+                    // 2.6.6：整个影视页一个 ScrollView：全屏海报在最上面（顶满屏幕高度），
+                    // 顶部区（大标题 / 按钮 / 源条 / 分类 / 筛选）盖在海报上、往上滑时淡出收起；
+                    // 再往下是热门电影 / 剧集 → 继续观看 → 源内容网格。下拉刷新保留。
                     GeometryReader { geo in
                         ScrollViewReader { proxy in
                             ScrollView {
                                 VStack(spacing: 0) {
                                     scrollOffsetReader
-                                    collapsing(headerZone(s))
+                                    heroTop(width: geo.size.width, height: geo.size.height) { headerZone(s) }
                                     gridContent(s, width: geo.size.width)
                                 }
                             }
@@ -756,12 +758,12 @@ struct VODHomeView: View {
         }
     }
 
-    /// 2.6.3：源内容区（海报精选 → 继续观看 → 源内容网格 → 底栏），放在同一个 ScrollView 里，
-    /// 不再自己套 ScrollView；顶部区收起后它自然向上顶满
+    /// 2.6.3：源内容区（热门电影 / 剧集 → 继续观看 → 源内容网格 → 底栏），放在同一个 ScrollView 里，
+    /// 不再自己套 ScrollView；全屏海报在它上面（heroTop），顶部区收起后它自然向上顶满
     private func gridContent(_ s: VODSource, width: CGFloat) -> some View {
         Group {
             if model.top.isEmpty {
-                featuredBlock(width: width, sourceTitle: s.name)
+                featuredBelow(width: width, sourceTitle: s.name)
                     .padding(.bottom, 4)
             }
             if model.top.isEmpty, !continueList.isEmpty { continueRow.revealOnAppear() }
@@ -785,15 +787,44 @@ struct VODHomeView: View {
         }
     }
 
-    /// 2.6.3：海报精选 + 热门电影/剧集（豆瓣数据，点一部 = 快速搜索同名；没加源时点也搜不到，会先提示加源）；
+    /// 2.6.6：全屏海报（只含轮播本身；顶栏盖在它上面，见 heroTop）。
+    /// 只在“最新”分类显示；切了分类就收起，海报区回到顶栏高度。豆瓣拿不到数据时整块不显示。
+    private func heroBlock(width: CGFloat, height: CGFloat) -> some View {
+        Group {
+            if model.top.isEmpty, featured.loaded && !featured.isEmpty, !featured.heroes.isEmpty {
+                VODHeroCarousel(model: featured, onPick: pickDouban, width: width, screenHeight: height)
+            }
+        }
+    }
+
+    /// 2.6.6：全屏海报 + 盖在上面的顶栏：海报顶满屏幕高度，顶栏浮在海报上方、
+    /// 随滚动在 0→120pt 内淡出（collapsing）。顶栏后面有一层顶部罩（深色模式黑、浅色模式白，
+    /// 顶部 0.5 渐隐到底部 0），保证标题 / 按钮 / 源条 / chips 在海报上可读；
+    /// 罩随顶栏一起淡出、不接手势，顶栏透明处点按仍能落到海报上。
+    private func heroTop<Header: View>(width: CGFloat, height: CGFloat, @ViewBuilder header: () -> Header) -> some View {
+        ZStack(alignment: .top) {
+            heroBlock(width: width, height: height)
+            collapsing(header())
+                .background(
+                    LinearGradient(stops: [.init(color: scrimColor.opacity(0.5), location: 0),
+                                           .init(color: scrimColor.opacity(0.28), location: 0.6),
+                                           .init(color: scrimColor.opacity(0), location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                    .allowsHitTesting(false)
+                )
+        }
+    }
+
+    /// 顶栏罩底色：深色模式用黑、浅色模式用白（顶值 0.5 与 VODHeroLayout.headerScrimOpacity 对应）
+    private var scrimColor: Color { scheme == .dark ? .black : .white }
+
+    /// 2.6.6：海报精选下面的部分：热门电影 / 剧集 + 源标题（海报本身已移到 heroTop 里）；
     /// 豆瓣拿不到数据时整块不显示。grid 里和“没加源”的空状态共用这一块
-    private func featuredBlock(width: CGFloat, sourceTitle: String?) -> some View {
+    private func featuredBelow(width: CGFloat, sourceTitle: String?) -> some View {
         Group {
             if featured.loaded && !featured.isEmpty, !featured.heroes.isEmpty {
-                VODHeroCarousel(model: featured, onPick: pickDouban, width: width)
-                    .padding(.bottom, 18)
                 VODHotRows(model: featured, onPick: pickDouban)
-                    .padding(.top, 6)
+                    .padding(.top, 18)
                     .padding(.bottom, 22)
                 if let t = sourceTitle {
                     HStack {

@@ -175,6 +175,12 @@ struct PlayerBody: View {
     // 2.6.2：画面锁（防误触）+ 键盘 / 手柄数字选台
     @State private var locked = false
     @AppStorage("playerLockBtn") private var lockBtn = true
+    // 2.6.6：锁定时解锁按钮的显隐（覆盖层点按重显、3 秒后淡出），由 PlayerLockOverlay 和
+    // lockButtonOverlay 共用；锁 / 解锁是同一个按钮，只换图标和动作
+    @State private var lockIconShown = true
+    // 2.6.6：锁按钮 leading 用的安全区左 inset，页面出现和转屏时各抓一次（不每次渲染都读，
+    // 否则锁上 / 解开两次渲染读到的值可能不一样，按钮会移位）
+    @State private var lockInsetLeft: CGFloat = 0
     @StateObject private var digits = DigitEntry()
 
     enum Panel { case lines, cast, numpad, more }
@@ -263,16 +269,24 @@ struct PlayerBody: View {
                 // 2.6.3 画面锁：锁定时下面整页都不接触摸（覆盖层之外的第二道保险）
                 .allowsHitTesting(!locked)
                 if let p = panel { panelView(p, land: land).transition(.opacity).allowsHitTesting(!locked) }
-                // 2.6.2 画面锁：盖住整个播放页，所有手势都无效，只留一个小锁按钮
+                // 2.6.2 画面锁：只盖住视频框（2.6.3 画面锁：锁定时下面整页都不接触摸（覆盖层之外的第二道保险）
+                // 2.6.6：竖屏视频框从 inset.top 开始，覆盖层也要下移同样的量，
+                // 否则盖不到视频底部约 47pt 的条带，按钮也会比视频中心高 47pt；
+                // 横屏视频就是整屏，不偏移。锁按钮同款偏移（见 lockButtonOverlay），两者始终对齐。
                 if locked {
-                    PlayerLockOverlay(locked: $locked, land: land)
-                        .ignoresSafeArea()
+                    PlayerLockOverlay(showIcon: $lockIconShown)
+                        .frame(width: geo.size.width, height: land ? geo.size.height : Self.videoHeight(geo.size))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .offset(y: land ? 0 : Self.inset.top)
                         .transition(.opacity)
                 }
                 // 2.6.4 画面锁按钮：最外层最上层（和影视播放页同一处毛病：以前在 playerArea 里，
                 // 底下手势层的 DragGesture 先认领点按并取消 Button 触摸，锁点不上）
+                // 2.6.6：锁上后这个按钮不消失，换成解锁图标 + 解锁动作（同一个按钮，框和边距不变，
+                // 锁定时按 lockIconShown 淡出，点屏幕由覆盖层重新显示）
                 if NPTV264Logic.lockButtonVisible(controls: showControls, lockBtn: lockBtn, locked: locked,
-                                                  panelOpen: panel != nil, showEpisodes: land && showList) {
+                                                  panelOpen: panel != nil, showEpisodes: land && showList)
+                    || locked {
                     lockButtonOverlay(land: land, boxH: land ? geo.size.height : Self.videoHeight(geo.size))
                         .transition(.opacity)
                 }
@@ -302,10 +316,12 @@ struct PlayerBody: View {
         .onReceive(NotificationCenter.default.publisher(for: UIDevice.orientationDidChangeNotification)) { _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 isLand = Orientation.isLandscape
+                lockInsetLeft = Self.inset.left   // 2.6.6：转屏后 inset 可能变，重新抓一次
             }
         }
         .preferredColorScheme(.dark)
         .onAppear {
+            lockInsetLeft = Self.inset.left   // 2.6.6：锁按钮 leading 用的 inset，出现时抓一次
             player.zapList = channels
             scheduleHide()
         }
@@ -358,15 +374,32 @@ struct PlayerBody: View {
 
     /// 2.6.4 画面锁按钮（放在播放页最外层 ZStack 的最上层，和 PlayerLockOverlay 同级）：
     /// 位置按播放区坐标：竖屏贴着 16:9 框的左中，横屏贴着整屏左中，不超出播放框。
-    /// 只在控制层出现时显示，几秒后随控制层一起消失（和以前一致）。
+    /// 2.6.6：锁 / 解锁共用这一个按钮（PlayerLockButton）：锁定时只换图标（lock.fill +“点按解锁”）
+    /// 和动作（解锁），框 62×62 和 leading 边距两种状态同一份，按钮不移位；锁定时按
+    /// lockIconShown 淡出（覆盖层点按重显），不显示时不吃触摸，点按落到覆盖层上。
     private func lockButtonOverlay(land: Bool, boxH: CGFloat) -> some View {
         VStack {
             Spacer()
-            PlayerLockButton(land: land) { locked = true }
+            PlayerLockButton(locked: locked, leading: land ? max(lockInsetLeft, 24) + 8 : 16) {
+                if locked { unlockScreen() } else { locked = true }
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: boxH)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // 2.6.6：竖屏和覆盖层同款下移 inset.top（视频框从 inset.top 开始），
+        // 锁 / 解锁按钮始终对齐，且落在视频框正中；横屏不偏移
+        .offset(y: land ? 0 : Self.inset.top)
+        .opacity(locked && !lockIconShown ? 0 : 1)
+        .allowsHitTesting(!locked || lockIconShown)
+        .animation(.easeInOut(duration: 0.4), value: lockIconShown)
+    }
+
+    /// 2.6.6：单锁按钮的解锁动作（和 2.6.5 删掉的覆盖层内解锁按钮同一份逻辑：只放行解锁，轻震，淡出解开）
+    private func unlockScreen() {
+        guard NPTV263Logic.allowed(.unlockButton, locked: locked) else { return }
+        Quiet.haptic()
+        withAnimation(.easeOut(duration: 0.25)) { locked = false }
     }
 
     // MARK: 视频区域（竖屏在上方 16:9，横屏铺满整个屏幕）

@@ -240,6 +240,8 @@ enum AboutInfo {
         Credit(name: "MPVKit (libmpv + FFmpeg)", license: "mpvkit · LGPL-3.0"),
         Credit(name: "KSPlayer", license: "kingslay · GPL-3.0"),
         Credit(name: "AetherEngine", license: "superuser404notfound · LGPL-3.0"),
+        Credit(name: "Anime4K (GLSL 着色器，A / B / C 三档)", license: "bloc97 · MIT"),
+        Credit(name: "FidelityFX Super Resolution 1.0 (GLSL 着色器)", license: "AMD · MIT"),
         Credit(name: "LiquidGlass", license: "metneo · MIT"),
     ]
 }
