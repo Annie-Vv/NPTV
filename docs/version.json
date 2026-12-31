@@ -1,14 +1,14 @@
 {
-  "version": "2.6.3",
-  "build": 88,
-  "minBuild": 88,
+  "version": "2.6.4",
+  "build": 89,
+  "minBuild": 89,
   "force": true,
-  "notes": "• Merge pull request #42",
+  "notes": "• NPTV 2.6.4 (89): 修 CI #106 两个编译错误（toolbar 藏标签栏挪进 @available(iOS 16) View；adSourceLabel 解包 String?）",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-102/NPTV-unsigned.ipa",
-  "size": 55352027,
-  "sha256": "87811d8beef4bf6ab16d798193fe960ba290684c59d3b6e23ada74495981220d",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-108/NPTV-unsigned.ipa",
+  "size": 55473277,
+  "sha256": "5adff4aad76040b9cc14eb34ca90d5192193e1566b2fc5d6b9ca8f5c1003eb4c",
   "mirrors": [],
-  "seq": 1798691206,
+  "seq": 1798701752,
   "date": "2026-12-31"
 }
