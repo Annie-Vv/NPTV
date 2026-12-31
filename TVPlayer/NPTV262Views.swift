@@ -55,9 +55,13 @@ extension Orientation {
 /// 2.6.3 修（2.6.2 真机锁不住，锁上还能拖进度条）：
 /// 1. 覆盖层改成 0.06 的黑（不再是 0.001 这种近乎全透明的层：UIKit 命中测试会跳过 alpha < 0.01 的视图，
 ///    触摸可能直接落到下面的进度条这类 UIKit 控件上）；0.06 只是极轻的一层，不挡画面；
-/// 2. 用 highPriorityGesture 的 DragGesture(minimumDistance: 0) 接住所有按下 / 拖动 / 点击；
-/// 3. 播放页那边锁定时整个画面区、控制层、侧栏都 allowsHitTesting(false)，进度条 disabled，
+/// 2. 播放页那边锁定时整个画面区、控制层、侧栏都 allowsHitTesting(false)，进度条 disabled，
 ///    手势入口、键盘手柄、返回手势、转屏也都判断 locked —— 就算覆盖层漏了，下面也没有东西会响应。
+/// 2.6.5 修解锁点不上（根因和 2.6.4 锁按钮同一个毛病）：
+///    以前这层挂的是 .highPriorityGesture(DragGesture(minimumDistance: 0))——手指一落下就认领触摸，
+///    上面解锁 Button 的点按还没等到抬起就被取消，永远解不开。改成普通 .onTapGesture 显示图标，
+///    点按只在抬起时认领，按钮作为更靠前的视图正常赢到点按；按钮再加 .highPriorityGesture(TapGesture())
+///    自保（和 PlayerLockButton 同款）；按钮不再用 if 移除，改成常驻 + 透明度淡出，免得状态切换留缝隙。
 /// 解锁按钮在覆盖层上面（ZStack 后放），是唯一能点的东西。
 struct PlayerLockOverlay: View {
     @Binding var locked: Bool
@@ -69,24 +73,25 @@ struct PlayerLockOverlay: View {
         ZStack(alignment: .leading) {
             Color.black.opacity(0.06)
                 .contentShape(Rectangle())
-                .highPriorityGesture(DragGesture(minimumDistance: 0).onEnded { _ in reveal() })
-                .simultaneousGesture(MagnificationGesture())
+                .onTapGesture { reveal() }
                 .accessibilityHidden(true)
-            if showIcon {
-                Button { unlock() } label: {
-                    VStack(spacing: 4) {
-                        Image(systemName: "lock.fill").font(.system(size: 19, weight: .semibold))
-                        Text(L("点按解锁")).font(.system(size: 10, weight: .medium))
-                    }
-                    .foregroundColor(.white)
-                    .frame(width: 62, height: 62)
-                    .glassControl(.circle, opacity: 0.5)
+            Button { unlock() } label: {
+                VStack(spacing: 4) {
+                    Image(systemName: "lock.fill").font(.system(size: 19, weight: .semibold))
+                    Text(L("点按解锁")).font(.system(size: 10, weight: .medium))
                 }
-                .buttonStyle(PressStyle())
-                .padding(.leading, land ? max(PlayerBody.inset.left, 24) + 8 : 16)
-                .transition(.opacity)
-                .accessibilityLabel(L("解锁屏幕"))
+                .foregroundColor(.white)
+                .frame(width: 62, height: 62)
+                .glassControl(.circle, opacity: 0.5)
             }
+            .buttonStyle(PressStyle())
+            .contentShape(Rectangle())
+            .highPriorityGesture(TapGesture().onEnded { unlock() })
+            .padding(.leading, land ? max(PlayerBody.inset.left, 24) + 8 : 16)
+            .opacity(showIcon ? 1 : 0)
+            .allowsHitTesting(showIcon)
+            .animation(.easeInOut(duration: 0.4), value: showIcon)
+            .accessibilityLabel(L("解锁屏幕"))
         }
         .onAppear { reveal() }
         .onDisappear { hide?.cancel() }

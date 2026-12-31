@@ -93,8 +93,6 @@ struct SettingsView: View {
                     Toggle(isOn: $vod262.autoSwitchSource) {
                         SettingRow(L("播放失败自动换源"), "arrow.triangle.2.circlepath", .blue)
                     }
-                    // 2.6.4：HLS 切片去广告的最近一次剥离结果（段数/秒数/来源站），点进去看说明
-                    AdStripRow()
                 } header: { Text(L("影视")) } footer: {
                     Text(L("自动换源：当前源所有线路都播不了时，到其他能搜索的源里找同名同一集接着播并提示；片名要完全一致，集数对不上就不换。"))
                 }
@@ -373,9 +371,6 @@ struct PlaybackSettingsView: View {
             } header: { Text(L("解码")) } footer: {
                 Text(L("H.264 / H.265（HEVC）用手机的视频解码芯片解码，省电、不发热，4K 也流畅。系统内核始终硬解；关闭后 VLC 改用软件解码，只在个别线路花屏时再试。"))
             }
-
-            // 2.6.4：画质增强（MPV 内核专用，卡片式，带开启/关闭角标）
-            PictureQualitySection()
 
             GlassSection {
                 CapRow(L("流媒体协议"), "HLS · HTTP(S) · RTMP · RTSP · UDP/RTP · MMS · SRT", true)

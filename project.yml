@@ -45,16 +45,6 @@ targets:
             if [ ! -s "$pv" ]; then base64 -d -i "$SRCROOT/AppIcons/$n.png.b64" -o "$pv"; fi
             [ -s "$out" ] && [ -s "$pv" ] || { echo "error: $n 图标解码失败"; exit 1; }
           done
-      # 2.6.4：Anime4K 轻量化超分着色器（MIT，bloc97/Anime4K，S 档 5 个文件）：编译前确认都在且非空，
-      # 缺一个就报错停住——着色器不进包的话超分开关开了也没效果，宁可编译失败也不静默失效
-      - name: Check Anime4K shaders
-        basedOnDependencyAnalysis: false
-        script: |
-          set -e
-          for f in Anime4K_Clamp_Highlights.glsl Anime4K_Restore_CNN_S.glsl Anime4K_Upscale_CNN_x2_S.glsl Anime4K_AutoDownscalePre_x2.glsl Anime4K_AutoDownscalePre_x4.glsl; do
-            p="$SRCROOT/TVPlayer/Resources/Anime4K/$f"
-            [ -s "$p" ] || { echo "error: Anime4K 着色器缺失或为空：$p"; exit 1; }
-          done
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.anniev.tvplayer

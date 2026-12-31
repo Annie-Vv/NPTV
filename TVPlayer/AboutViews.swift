@@ -229,7 +229,7 @@ struct TermsView: View {
 enum AboutInfo {
     static let whatsNewVersion = "2.6.5"
     static let whatsNew: [String] = [
-        "导航栏样式全部移除：回到原来的标准标签栏（影视 / 直播 / 搜索 / 配置 / 设置），设置 → 外观里的“导航栏样式”入口也一并去掉",
+        "修复已知问题",
     ]
     struct Credit: Hashable {
         let name: String
@@ -240,7 +240,6 @@ enum AboutInfo {
         Credit(name: "MPVKit (libmpv + FFmpeg)", license: "mpvkit · LGPL-3.0"),
         Credit(name: "KSPlayer", license: "kingslay · GPL-3.0"),
         Credit(name: "AetherEngine", license: "superuser404notfound · LGPL-3.0"),
-        Credit(name: "Anime4K (GLSL 着色器，轻量 S 档)", license: "bloc97 · MIT"),
         Credit(name: "LiquidGlass", license: "metneo · MIT"),
     ]
 }
