@@ -1157,6 +1157,35 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         }
     }
 
+    /// 快路径先播了原地址、后台预解析回来才拿到改写后的列表：补上 clean（地址没变才用）。
+    /// 守卫和 updateAds 一致（fallback 那条线已经是子列表地址，clean 不适用）。
+    /// - 还没出进度，或当前位置正落在广告段里：立刻换到改写后的列表重新起播（无缝，不等播到时 seek）。
+    ///   换列表前把 pendingStart 设成当前原始时间轴位置（已出进度用 position，还没出进度沿用 pendingStart）；
+    ///   注意不要动 posClean：start() 里 useClean != posClean 时才按 cleanTime 换算 pendingStart，
+    ///   动了它换算就不走了。AetherEngine 吃不了改写后的列表（start() 里 useClean 恒为 false），
+    ///   换它等于白白重缓冲一次，所以它不走重启分支，走下面那条按时间段 seek 跳过的路。
+    /// - 已过全部广告段（或当前是 AetherEngine）：不重启，只留着 clean 供以后重试 / 换内核用；同时把 ads = cl.cuts，
+    ///   已播过的段记进 skippedAds（每段只跳一次，往回拖进广告不再跳，和 tick() 的规则一致），
+    ///   用户往回拖进广告段时 seek 跳过还能工作。
+    func applyClean(_ cl: VODCleanList, for original: String) {
+        guard active, url == original, fallback == nil, clean == nil else { return }
+        clean = cl
+        cleanFor = original
+        if core != .aether, VODAdClean.shouldSwapToClean(played: played, position: position, cuts: cl.cuts) {
+            if played { pendingStart = position }
+            VODLog.i("去广告", "预解析回来：换到改写后的列表重新起播（无缝），已删 \(cl.removed) 段广告共 \(Int(cl.removedSecs.rounded())) 秒")
+            reconnects = 0
+            errorText = nil
+            tried = [core]
+            chain = [core]
+            start(core, url!)
+        } else {
+            ads = cl.cuts
+            for (i, c) in cl.cuts.enumerated() where position >= c.end { skippedAds.insert(i) }
+            VODLog.i("去广告", "预解析回来：已过全部广告段，不重启，改写后的列表留给以后重试 / 换内核用")
+        }
+    }
+
     private func finished() {
         guard active, !endedFired else { return }
         endedFired = true

@@ -205,6 +205,21 @@ enum VODAdClean {
         return x
     }
 
+    // MARK: 迟到的 clean 列表（2.6.6）
+
+    /// 快路径先播了原地址、后台预解析回来才拿到改写后的列表时，要不要立刻换到改写列表重新起播。
+    /// - 还没出过进度（!played）：还在缓冲，什么都没播出来，换列表用户看不见；
+    /// - 已出进度且当前位置正落在某个广告段里：换到改写列表等于直接切到正片（cleanTime 会把位置换算到
+    ///   广告结束处），比播到时 seek 跳过顺滑，不会顿；
+    /// - 其他情况（已在正片里、已过全部广告段、cuts 为空）：不换，只留着 clean 供以后重试 / 换内核用。
+    /// 边界约定：位置落在 [start, end) 算“在广告段里”（起点含、终点不含），和 cleanTime 把“落在广告里”
+    /// 的位置换算到广告结束处的规则一致。
+    static func shouldSwapToClean(played: Bool, position: Double, cuts: [VODAdRange]) -> Bool {
+        guard !cuts.isEmpty else { return false }
+        guard played else { return true }
+        return cuts.contains { position >= $0.start && position < $0.end }
+    }
+
     // MARK: 生成（写临时文件）
 
     private static let dirName = "nptv-clean-hls"

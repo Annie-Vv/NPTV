@@ -208,7 +208,7 @@ final class VODPlayback: ObservableObject, Identifiable {
                     switch hr {
                     case .ok(let plan):
                         p.adSource = flag
-                        p.updateAds(plan.ads, for: m.url)
+                        if let cl = plan.clean { p.applyClean(cl, for: m.url) } else { p.updateAds(plan.ads, for: m.url) }
                         self.race(episode: e, line: curLine, own: plan.segment(at: start), headers: m.headers, start: start)
                     case .bad(let why):
                         VODService.forgetResolved(ep.url, source: src, flag: flag)

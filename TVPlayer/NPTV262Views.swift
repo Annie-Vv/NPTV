@@ -100,6 +100,9 @@ struct PlayerLockOverlay: View {
 /// 横屏解锁按钮还按整屏居中，锁上后按钮会从原来的位置移开。现在只剩这一个按钮，锁定时换成
 /// lock.fill +“点按解锁”，点它就是解锁；leading 不再每次渲染都读 PlayerBody.inset.left，
 /// 播放页出现（和转屏）时抓一次 inset 传进来，两种状态用的就是同一份值。
+/// 2.6.6（玻璃圆底去掉）：用户要求锁按钮不要半透明毛玻璃圆底、只要锁图标本身，圆底已删；
+/// 白色图标直接压在视频画面上，亮场会看不清，所以图标上加了很淡的阴影保底，只是为了看得清，
+/// 不加任何背景形状、不改图标大小和颜色；点按热区仍是 62×62 不变。
 struct PlayerLockButton: View {
     var locked: Bool
     var leading: CGFloat
@@ -115,8 +118,8 @@ struct PlayerLockButton: View {
                     }
                 }
                 .foregroundColor(.white)
+                .shadow(color: .black.opacity(0.6), radius: 2, x: 0, y: 1)
                 .frame(width: 62, height: 62)
-                .glassControl(.circle, opacity: locked ? 0.5 : 0.45)
             }
             .buttonStyle(PressStyle())
             .contentShape(Rectangle())
