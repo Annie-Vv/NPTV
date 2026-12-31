@@ -871,8 +871,10 @@ struct VODPlayerScreen: View {
                         VODPlayingInfo(session: session)
                     }
                 }
-                if land && showEpisodes { episodePanel(geo) }
-                if let pn = panel { sidePanel(pn, geo) }
+                // 2.6.3 画面锁：锁定时下面整页都不接触摸（覆盖层之外的第二道保险）
+                .allowsHitTesting(!locked)
+                if land && showEpisodes { episodePanel(geo).allowsHitTesting(!locked) }
+                if let pn = panel { sidePanel(pn, geo).allowsHitTesting(!locked) }
                 // 2.6.2 画面锁：盖住整个播放页，点击 / 滑动 / 双击 / 长按 / 捏合全部无效，只留小锁按钮
                 if locked {
                     PlayerLockOverlay(locked: $locked, land: land)
@@ -886,6 +888,7 @@ struct VODPlayerScreen: View {
         .playerInput { handleKey($0) }
         .onChange(of: locked) { l in
             if l {
+                Quiet.haptic()   // 2.6.3 上锁轻震一下
                 hideTask?.cancel()
                 endHold()
                 withAnimation(.easeOut(duration: 0.2)) { controls = false; showEpisodes = false; panel = nil }
@@ -1155,7 +1158,7 @@ struct VODPlayerScreen: View {
                     }
                 })
                 .tint(PlayerTheme.current.color)
-                .disabled(player.duration <= 0)
+                .disabled(locked || player.duration <= 0)   // 2.6.3 锁定时进度条拖不动
                 Text(player.duration > 0 ? VODPlayer.timeText(player.duration) : "--:--")
                     .font(.caption.monospacedDigit()).foregroundColor(.white.opacity(0.8))
             }
@@ -1355,6 +1358,7 @@ struct VODPlayerScreen: View {
     }
 
     private func toggleControls() {
+        guard !locked else { return }   // 2.6.3 锁定时控制层不出来
         withAnimation(.easeOut(duration: 0.2)) { controls.toggle() }
         if controls { bump() }
     }
@@ -1432,6 +1436,7 @@ struct VODPlayerScreen: View {
     // MARK: 2.6.0 双击 / 截图
 
     private func vodDoubleTap(_ size: CGSize) {
+        guard !locked else { return }   // 2.6.3 锁定时双击无效
         switch VODDoubleTap(rawValue: gVodDouble) ?? .pause {
         case .off: return
         case .pause: player.togglePause()
@@ -1454,7 +1459,7 @@ struct VODPlayerScreen: View {
     }
 
     private func beginHold() {
-        guard holdRateSetting > 0 else { return }
+        guard !locked, holdRateSetting > 0 else { return }   // 2.6.3 锁定时长按倍速无效
         guard !holding, dragKind == nil, !scrubbing, panel == nil else { return }
         guard player.beginHoldRate(holdRateSetting) != nil else { return }
         holding = true
@@ -1492,6 +1497,7 @@ struct VODPlayerScreen: View {
         DragGesture(minimumDistance: 12)
             .updating($dragging) { _, st, _ in st = true }
             .onChanged { v in
+                if locked { return }   // 2.6.3 锁定时滑动无效
                 if holding { return }   // 长按倍速中：滑动不调亮度 / 音量 / 进度
                 if dragKind == nil {
                     // 离屏幕左右边缘 20pt 以内起手不算（留给系统边缘手势）

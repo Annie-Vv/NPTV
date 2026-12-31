@@ -52,6 +52,13 @@ extension Orientation {
 // MARK: - 播放画面锁
 
 /// 锁定后盖在整个播放页上：吃掉所有点击 / 滑动 / 双击 / 长按 / 捏合，只留一个小锁按钮（几秒后淡出，点屏幕再出现）
+/// 2.6.3 修（2.6.2 真机锁不住，锁上还能拖进度条）：
+/// 1. 覆盖层改成 0.06 的黑（不再是 0.001 这种近乎全透明的层：UIKit 命中测试会跳过 alpha < 0.01 的视图，
+///    触摸可能直接落到下面的进度条这类 UIKit 控件上）；0.06 只是极轻的一层，不挡画面；
+/// 2. 用 highPriorityGesture 的 DragGesture(minimumDistance: 0) 接住所有按下 / 拖动 / 点击；
+/// 3. 播放页那边锁定时整个画面区、控制层、侧栏都 allowsHitTesting(false)，进度条 disabled，
+///    手势入口、键盘手柄、返回手势、转屏也都判断 locked —— 就算覆盖层漏了，下面也没有东西会响应。
+/// 解锁按钮在覆盖层上面（ZStack 后放），是唯一能点的东西。
 struct PlayerLockOverlay: View {
     @Binding var locked: Bool
     var land: Bool
@@ -60,24 +67,19 @@ struct PlayerLockOverlay: View {
 
     var body: some View {
         ZStack(alignment: .leading) {
-            // 几乎透明但能接住所有触摸；同时挂上各种手势，保证下面的手势一个都收不到
-            Color.black.opacity(0.001)
+            Color.black.opacity(0.06)
                 .contentShape(Rectangle())
-                .onTapGesture(count: 2) { reveal() }
-                .onTapGesture { reveal() }
-                .gesture(DragGesture(minimumDistance: 0).onEnded { _ in reveal() })
+                .highPriorityGesture(DragGesture(minimumDistance: 0).onEnded { _ in reveal() })
                 .simultaneousGesture(MagnificationGesture())
-                .simultaneousGesture(LongPressGesture(minimumDuration: 0.3))
+                .accessibilityHidden(true)
             if showIcon {
-                Button {
-                    locked = false
-                } label: {
+                Button { unlock() } label: {
                     VStack(spacing: 4) {
-                        Image(systemName: "lock.fill").font(.system(size: 20, weight: .semibold))
+                        Image(systemName: "lock.fill").font(.system(size: 19, weight: .semibold))
                         Text(L("点按解锁")).font(.system(size: 10, weight: .medium))
                     }
                     .foregroundColor(.white)
-                    .frame(width: 64, height: 64)
+                    .frame(width: 62, height: 62)
                     .glassControl(.circle, opacity: 0.5)
                 }
                 .buttonStyle(PressStyle())
@@ -88,6 +90,12 @@ struct PlayerLockOverlay: View {
         }
         .onAppear { reveal() }
         .onDisappear { hide?.cancel() }
+    }
+
+    private func unlock() {
+        guard NPTV263Logic.allowed(.unlockButton, locked: locked) else { return }
+        Quiet.haptic()
+        withAnimation(.easeOut(duration: 0.25)) { locked = false }
     }
 
     private func reveal() {
@@ -481,8 +489,11 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
         }
     }
 
-    /// 设置页里的预览图：从 Info.plist 的 CFBundleIcons（actool 生成）里找图标文件名
+    /// 设置页里的预览图：先读 Assets.xcassets 里的预览 imageset（AppIconDarkPreview 等，
+    /// 编译器不会改名，一定找得到）；找不到再走 Info.plist 的 CFBundleIconFiles 老路。
+    /// 老路在 2.6.2 上是灰框：actool 会把图标文件改名加后缀，UIImage(named:) 按原名找不到。
     var preview: UIImage? {
+        if let name = NPTV263Logic.previewAssetName(for: rawValue), let i = UIImage(named: name) { return i }
         let keys = Orientation.isPad ? ["CFBundleIcons~ipad", "CFBundleIcons"] : ["CFBundleIcons"]
         for k in keys {
             guard let icons = Bundle.main.infoDictionary?[k] as? [String: Any] else { continue }
@@ -510,7 +521,22 @@ enum AppIconChoice: String, CaseIterable, Identifiable {
 
 // MARK: - 2.6.2 设置页
 
+/// 2.6.3：2.6.2 的“暂停续看、壁纸与图标”大杂烩页拆成四个子页，分别挂到设置里对应的分组下
+/// （播放控制 → 播放；节目单 → 直播；壁纸、App 图标 → 外观）。开关的存储 key 都不变。
+enum NPTV262SettingsPart: String, CaseIterable {
+    case player, epg, wallpaper, icon
+    var title: String {
+        switch self {
+        case .player: return L("播放控制")
+        case .epg: return L("节目单")
+        case .wallpaper: return L("壁纸")
+        case .icon: return L("App 图标")
+        }
+    }
+}
+
 struct NPTV262SettingsView: View {
+    var part: NPTV262SettingsPart = .player
     @EnvironmentObject var store: Store
     @EnvironmentObject var vod: VODStore
     @ObservedObject private var wp = Wallpaper.shared
@@ -523,6 +549,22 @@ struct NPTV262SettingsView: View {
 
     var body: some View {
         Form {
+            if part == .player { playerSection }
+            if part == .epg { epgSection }
+            if part == .wallpaper { wallpaperSection }
+            if part == .icon { iconSection }
+        }
+        .modifier(ClearList())
+        .background(AppBackground())
+        .navigationTitle(part.title)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { icon = AppIconChoice.current }
+        .sheet(isPresented: $picking) {
+            WallpaperPicker { img in if let i = img { wp.set(i) } }.ignoresSafeArea()
+        }
+    }
+
+    private var playerSection: some View {
             GlassSection {
                 Toggle(isOn: $timeshiftLocal) { SettingRow(L("直播暂停续看（时移）"), "pause.circle.fill", .orange) }
                 Toggle(isOn: $store.loudNorm) { SettingRow(L("音量均衡"), "speaker.wave.3.fill", .green) }
@@ -531,7 +573,9 @@ struct NPTV262SettingsView: View {
             } header: { Text(L("播放")) } footer: {
                 Text(L("暂停续看：按暂停后才开始在本机临时缓存（最多约 30 分钟 / 600 MB），继续播放时从暂停处接着看，可往回拖；回到直播、换台或关闭播放页就删掉。不按暂停不缓存、不耗电。VLC / MPV / KSPlayer 内核支持 HLS（m3u8）直播线路；VLC 播其他直播流用它自带的时移；系统内核用系统自带的暂停；AetherEngine 暂停后继续会回到直播。\n音量均衡：换台时自动把各台响度拉平（只调响度）。VLC、MPV、KSPlayer 内核有效，下一次起播生效；系统内核和 AetherEngine 不支持。\n键盘：↑↓ 换台、空格暂停、数字键选台、Esc 返回；影视里 ←→ 快退快进 10 秒、空格暂停。手柄：方向键同键盘、A 暂停、B 返回、肩键上一集 / 下一集。"))
             }
+    }
 
+    private var epgSection: some View {
             GlassSection {
                 Toggle(isOn: $store.epgGenreColors) { SettingRow(L("节目单按类型上色"), "paintpalette.fill", .pink) }
                 if !store.epgOffsets.isEmpty {
@@ -553,16 +597,23 @@ struct NPTV262SettingsView: View {
             } header: { Text(L("节目单")) } footer: {
                 Text(L("体育、电影、新闻、少儿、综艺、剧集、纪录按节目名关键词识别，在节目单里用颜色标出。单个频道的节目单和实际播出对不上时，在播放页“节目”或频道节目单顶部微调分钟；这里列出调过的频道，左滑恢复。"))
             }
+    }
 
-            GlassSection {
-                Toggle(isOn: $vod.autoSwitchSource) { SettingRow(L("播放失败自动换源"), "arrow.triangle.2.circlepath", .blue) }
-            } header: { Text(L("影视")) } footer: {
-                Text(L("当前线路和这个源的其他线路都播不了时，自动到其他能搜索的源里找同名同一集接着播，并提示“已自动切换到 XX 源”。片名要完全一致（会统一季号写法），集数按集名或集号对应，对不上就不换。"))
-            }
-
+    private var wallpaperSection: some View {
             GlassSection {
                 Button { picking = true } label: { SettingRow(wp.image == nil ? L("从相册选择壁纸") : L("更换壁纸"), "photo.fill", .teal) }
-                if wp.image != nil {
+                if let wimg = wp.image {
+                    // 2.6.3 实时预览：模糊和遮罩滑多少，这里就显示多少
+                    ZStack(alignment: .bottomLeading) {
+                        Image(uiImage: wimg).resizable().scaledToFill()
+                            .frame(height: 120).clipped()
+                            .blur(radius: wp.blur)
+                        Color.black.opacity(wp.dim * 0.6)
+                        Text(L("壁纸实时预览")).font(.caption.weight(.semibold)).foregroundColor(.white)
+                            .padding(10)
+                    }
+                    .frame(height: 120)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     VStack(alignment: .leading) {
                         Text(LF("模糊 %@", "\(Int(wp.blur))")).font(.subheadline)
                         Slider(value: $wp.blur, in: 0...30)
@@ -576,25 +627,33 @@ struct NPTV262SettingsView: View {
             } header: { Text(L("壁纸")) } footer: {
                 Text(L("壁纸只做 App 背景；深色模式加黑色遮罩、浅色模式加白色遮罩，保证文字清楚。播放页仍是黑底。"))
             }
+    }
 
+    private var iconSection: some View {
             GlassSection {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 70), spacing: 12)], spacing: 12) {
                     ForEach(AppIconChoice.allCases) { c in
                         Button {
                             AppIconChoice.apply(c) { err in
                                 iconError = err
-                                icon = AppIconChoice.current
+                                withAnimation(Quiet.fade) { icon = AppIconChoice.current }
                             }
                         } label: {
-                            VStack(spacing: 6) {
+                            VStack(spacing: 8) {
                                 Group {
-                                    if let img = c.preview { Image(uiImage: img).resizable() } else { Color.gray.opacity(0.3) }
+                                    if let img = c.preview { Image(uiImage: img).resizable().scaledToFill() }
+                                    else { Color.primary.opacity(0.08).overlay(Image(systemName: "app").foregroundColor(.secondary)) }
                                 }
                                 .frame(width: 60, height: 60)
                                 .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                    .strokeBorder(icon == c ? PlayerTheme.current.color : Color.primary.opacity(0.12), lineWidth: icon == c ? 2.5 : 0.6))
-                                Text(c.title).font(.caption).foregroundColor(.primary)
+                                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5))
+                                // 选中：外面一圈细的暖金描边（不放大、不发光）
+                                .padding(3)
+                                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .strokeBorder(icon == c ? Quiet.accent : Color.clear, lineWidth: 1.5))
+                                Text(c.title).font(.caption)
+                                    .foregroundColor(icon == c ? .primary : .secondary)
                             }
                         }
                         .buttonStyle(.borderless)
@@ -604,14 +663,5 @@ struct NPTV262SettingsView: View {
             } header: { Text(L("App 图标")) } footer: {
                 if let e = iconError { Text(e).foregroundColor(.orange) } else { Text(L("换图标时系统会弹出一个提示，这是 iOS 的规定。")) }
             }
-        }
-        .modifier(ClearList())
-        .background(AppBackground())
-        .navigationTitle(L("暂停续看、壁纸与图标"))
-        .navigationBarTitleDisplayMode(.inline)
-        .onAppear { icon = AppIconChoice.current }
-        .sheet(isPresented: $picking) {
-            WallpaperPicker { img in if let i = img { wp.set(i) } }.ignoresSafeArea()
-        }
     }
 }

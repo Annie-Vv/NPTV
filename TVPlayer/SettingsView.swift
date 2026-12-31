@@ -23,23 +23,22 @@ struct SettingsView: View {
                         .listRowBackground(Color.clear)
                 }
 
+                // 2.6.3：设置重新归类——常用在上，诊断 / 关于在最下；功能一个没删，开关的存储 key 不变
+
                 GlassSection {
                     NavigationLink { PlaybackSettingsView().environmentObject(store) } label: {
                         SettingRow(L("播放内核与解码"), "cpu", .red, value: store.kernel.title)
                     }
-                    NavigationLink { GestureSettingsView().environmentObject(store) } label: {
-                        SettingRow(L("手势与主题色"), "hand.draw.fill", .orange)
-                    }
-                    // 2.6.2：暂停续看、音量均衡、锁屏 / 键盘手柄、节目单颜色、自动换源、壁纸、App 图标
-                    NavigationLink { NPTV262SettingsView().environmentObject(store).environmentObject(vod262) } label: {
-                        SettingRow(L("暂停续看、壁纸与图标"), "sparkles", .purple)
-                    }
-                    NavigationLink { LiveHealthSettingsView().environmentObject(store) } label: {
-                        SettingRow(L("线路自动体检"), "stethoscope", .mint, value: LiveHealth.shared.enabled ? L("开") : L("关"))
-                    }
                     NavigationLink { PictureSettingsView().environmentObject(store) } label: {
                         SettingRow(L("画面比例与分辨率"), "aspectratio.fill", .blue,
                                    value: store.aspect.title + " · " + (store.maxRes == .auto ? L("最高") : store.maxRes.title))
+                    }
+                    // 暂停续看、音量均衡、锁屏按钮、键盘与手柄
+                    NavigationLink { NPTV262SettingsView(part: .player).environmentObject(store).environmentObject(vod262) } label: {
+                        SettingRow(L("播放控制"), "slider.horizontal.below.rectangle", .orange)
+                    }
+                    NavigationLink { GestureSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("手势与主题色"), "hand.draw.fill", .orange)
                     }
                     Toggle(isOn: $store.backgroundPlay) {
                         SettingRow(L("后台播放"), "speaker.wave.2.fill", .green)
@@ -48,9 +47,55 @@ struct SettingsView: View {
                         SettingRow(L("回到桌面自动画中画"), "pip.fill", .teal)
                     }
                 } header: { Text(L("播放")) } footer: {
-                    Text(L("后台播放：回到桌面或锁屏继续播声音，锁屏和控制中心可暂停、换台。自动画中画：播放中回到桌面时自动变成小窗，需要一直把画面交给小窗准备，会稍微多耗一点电（4K 台不支持）。"))
+                    Text(L("播放控制：暂停续看、音量均衡、锁屏按钮、键盘与手柄。后台播放：回到桌面或锁屏继续播声音。自动画中画：播放中回到桌面时自动变成小窗，会稍微多耗一点电（4K 台不支持）。"))
                 }
 
+                GlassSection {
+                    NavigationLink { GroupSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("我的分组"), "folder.fill", .yellow, value: store.myGroups.isEmpty ? L("未创建") : "\(store.myGroups.count)")
+                    }
+                    NavigationLink { ParentalSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("分组隐藏与家长锁"), "lock.shield.fill", .purple)
+                    }
+                    NavigationLink { NPTV262SettingsView(part: .epg).environmentObject(store).environmentObject(vod262) } label: {
+                        SettingRow(L("节目单"), "list.bullet.rectangle", .pink, value: store.epgOffsets.isEmpty ? nil : "\(store.epgOffsets.count)")
+                    }
+                    NavigationLink { ReminderListView().environmentObject(store) } label: {
+                        SettingRow(L("节目预约"), "bell.badge.fill", .red)
+                    }
+                    NavigationLink { LiveHealthSettingsView().environmentObject(store) } label: {
+                        SettingRow(L("线路自动体检"), "stethoscope", .mint, value: LiveHealth.shared.enabled ? L("开") : L("关"))
+                    }
+                } header: { Text(L("直播")) } footer: {
+                    Text(L("在直播页长按频道选“加入分组”，或在这里新建。节目单：类型上色和单个频道的时间微调。"))
+                }
+
+                GlassSection {
+                    Toggle(isOn: $hotNow) {
+                        SettingRow(L("直播页“正在热播”"), "flame.fill", .orange)
+                    }
+                    Toggle(isOn: $store.previews) {
+                        SettingRow(L("频道预览图"), "photo.on.rectangle.angled", .cyan)
+                    }
+                    if store.previews {
+                        Toggle(isOn: $store.previewsWifiOnly) {
+                            SettingRow(L("仅在 Wi-Fi 下更新预览图"), "wifi", .blue)
+                        }
+                    }
+                } header: { Text(L("直播列表")) } footer: {
+                    Text(L("预览图：屏幕上看得到的台每 5 分钟截一次图，其他台 30 分钟一次，每张约 2–4 MB 流量。"))
+                }
+
+                GlassSection {
+                    NavigationLink { VODSourcesView() } label: {
+                        SettingRow(L("影视源与解析"), "film.stack", .red, value: "\(vod262.sources.count)")
+                    }
+                    Toggle(isOn: $vod262.autoSwitchSource) {
+                        SettingRow(L("播放失败自动换源"), "arrow.triangle.2.circlepath", .blue)
+                    }
+                } header: { Text(L("影视")) } footer: {
+                    Text(L("自动换源：当前源所有线路都播不了时，到其他能搜索的源里找同名同一集接着播并提示；片名要完全一致，集数对不上就不换。"))
+                }
 
                 GlassSection {
                     Picker(selection: $store.appearance) {
@@ -58,46 +103,28 @@ struct SettingsView: View {
                     } label: {
                         SettingRow(L("外观"), "circle.lefthalf.filled", .indigo)
                     }
+                    NavigationLink { NPTV262SettingsView(part: .wallpaper).environmentObject(store).environmentObject(vod262) } label: {
+                        SettingRow(L("壁纸"), "photo.fill", .teal, value: Wallpaper.shared.image == nil ? L("默认") : L("自定义"))
+                    }
+                    NavigationLink { NPTV262SettingsView(part: .icon).environmentObject(store).environmentObject(vod262) } label: {
+                        SettingRow(L("App 图标"), "app.badge", .gray, value: AppIconChoice.current.title)
+                    }
                     NavigationLink { LanguageSettingsView().environmentObject(store) } label: {
                         SettingRow(L("语言"), "globe", .blue, value: (AppLanguage(rawValue: store.language) ?? .system).nativeName)
-                    }
-                    Toggle(isOn: $hotNow) {
-                        SettingRow(L("首页“正在热播”"), "flame.fill", .orange)
                     }
                     Toggle(isOn: $store.liveActivity) {
                         SettingRow(L("灵动岛与锁屏实时显示"), "capsule.inset.filled", .pink)
                     }
-                } header: { Text(L("外观与语言")) } footer: {
+                } header: { Text(L("外观")) } footer: {
                     Text(L("实时活动需要 iOS 16.2 以上，并在系统设置里允许 NPTV 的“实时活动”。播放页始终是深色。"))
                 }
 
                 GlassSection {
-                    NavigationLink { GroupSettingsView().environmentObject(store) } label: {
-                        SettingRow(L("我的分组"), "folder.fill", .yellow, value: store.myGroups.isEmpty ? L("未创建") : "\(store.myGroups.count)")
-                    }
-                    Toggle(isOn: $store.previews) {
-                        SettingRow(L("频道预览图"), "photo.on.rectangle.angled", .cyan)
-                    }
-                    Toggle(isOn: $store.previewsWifiOnly) {
-                        SettingRow(L("仅在 Wi-Fi 下更新预览图"), "wifi", .blue)
-                    }
-                    .disabled(!store.previews)
-                    NavigationLink { ParentalSettingsView().environmentObject(store) } label: {
-                        SettingRow(L("分组隐藏与家长锁"), "lock.shield.fill", .purple)
-                    }
-                    NavigationLink { ReminderListView().environmentObject(store) } label: {
-                        SettingRow(L("节目预约"), "bell.badge.fill", .red)
-                    }
-                } header: { Text(L("内容与列表")) } footer: {
-                    Text(L("在首页长按频道选“加入分组”，或在这里新建。预览图：屏幕上看得到的台每 5 分钟截一次图，其他台 30 分钟一次，每张约 2–4 MB 流量。"))
-                }
-
-                GlassSection {
-                    NavigationLink { StorageSettingsView() } label: {
-                        SettingRow(L("存储与缓存"), "internaldrive.fill", .gray)
-                    }
                     NavigationLink { BackupRestoreView().environmentObject(store) } label: {
                         SettingRow(L("备份与恢复"), "tray.and.arrow.down.fill", .green)
+                    }
+                    NavigationLink { StorageSettingsView() } label: {
+                        SettingRow(L("存储与缓存"), "internaldrive.fill", .gray)
                     }
                     Button { confirmClearRecents = true } label: {
                         SettingRow(L("清除最近观看"), "clock.arrow.circlepath", .orange,
@@ -108,7 +135,7 @@ struct SettingsView: View {
                         SettingRow(L("重置线路记忆"), "arrow.triangle.branch", .orange)
                     }
                     .disabled(store.preferredLine.isEmpty)
-                } header: { Text(L("存储与数据")) } footer: {
+                } header: { Text(L("数据")) } footer: {
                     Text(L("订阅、收藏和设置不会被清理。线路记忆是每个频道上次能播的那条线路，重置后下次从第一条开始试。"))
                 }
 
@@ -119,14 +146,18 @@ struct SettingsView: View {
                     NavigationLink { LiveLogView().environmentObject(store) } label: {
                         SettingRow(L("直播运行日志"), "doc.text.magnifyingglass", .gray)
                     }
+                    NavigationLink { VODLogView() } label: {
+                        SettingRow(L("影视运行日志"), "doc.text.magnifyingglass", .gray)
+                    }
                 } header: { Text(L("扩展与诊断")) } footer: {
-                    Text(L("直播运行日志记录换线、内核回退和起播耗时，反馈问题时可以直接分享。"))
+                    Text(L("运行日志记录换线、内核回退和起播耗时，反馈问题时可以直接分享。"))
                 }
 
                 GlassSection {
                     NavigationLink { AboutView(version: version).environmentObject(store) } label: {
                         SettingRow(L("关于 NPTV"), "info.circle.fill", .blue, value: "v\(version)")
                     }
+                    UpdateSettingsRows()
                     Link(destination: URL(string: "https://t.me/MeiChuan2")!) {
                         SettingRow(L("Telegram 群聊"), "paperplane.fill", .blue, value: "t.me/MeiChuan2")
                     }
@@ -136,7 +167,6 @@ struct SettingsView: View {
                     NavigationLink { TermsView() } label: {
                         SettingRow(L("用户协议"), "doc.text.fill", .indigo)
                     }
-                    UpdateSettingsRows()
                 } header: { Text(L("关于与支持")) } footer: {
                     Text(L("NPTV 不提供任何频道或影视内容，所有内容都来自你自己添加的订阅和影视源。"))
                 }

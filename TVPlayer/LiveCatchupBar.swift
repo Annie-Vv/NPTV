@@ -31,6 +31,7 @@ struct LiveCatchupBar: View {
     @ObservedObject var player: PlayerController
     @ObservedObject var clock: CatchupClock
     var compact = false
+    var locked = false   // 2.6.3 锁定时进度条和按钮全部失效
     var onInteract: () -> Void = {}
     @State private var dragValue: Double?
 
@@ -90,6 +91,7 @@ struct LiveCatchupBar: View {
             .foregroundColor(.white)
             .padding(.horizontal, compact ? 10 : 16).padding(.vertical, compact ? 6 : 10)
             .glassBG(.roundedRect(cornerRadius: 18))
+            .disabled(locked)
         }
     }
 
