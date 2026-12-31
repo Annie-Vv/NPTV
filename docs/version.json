@@ -3,12 +3,12 @@
   "build": 88,
   "minBuild": 88,
   "force": true,
-  "notes": "• Merge pull request #41 from Annie-Vv/v2.6.3",
+  "notes": "• Merge pull request #42",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-101/NPTV-unsigned.ipa",
-  "size": 55332760,
-  "sha256": "0c52890974c1de782668483b4e176f0da5bde60a9eaedd00998fe51764e3b684",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-102/NPTV-unsigned.ipa",
+  "size": 55352027,
+  "sha256": "87811d8beef4bf6ab16d798193fe960ba290684c59d3b6e23ada74495981220d",
   "mirrors": [],
-  "seq": 1798689127,
+  "seq": 1798691206,
   "date": "2026-12-31"
 }
