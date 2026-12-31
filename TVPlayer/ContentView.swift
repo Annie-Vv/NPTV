@@ -23,10 +23,6 @@ struct RootView: View {
     @StateObject private var vodPlayer = VODPlayer()
     /// 2.6.3：影视是首页（第一个标签、默认选中），直播第二个。标签编号沿用旧值（直播 0、影视 4），深链等跳转不变
     @State private var tab = NPTV263Logic.defaultTab.rawValue
-    /// 2.6.4：导航栏样式（设置 → 外观，可切换，立即生效，重启也保持）
-    @AppStorage(NPTV264Logic.navBarStyleKey) private var navStyle = NPTV264Logic.NavBarStyle.capsule.rawValue
-    /// 2.6.4：自动隐藏样式下底栏当前藏没藏（影视/直播页滚动时发通知改）
-    @State private var navHidden = false
     @State private var playing: Channel?
     @State private var zapList: [Channel] = []
     /// 播放页返回手势的进度（0 = 播放页盖住，1 = 滑走）
@@ -175,31 +171,6 @@ struct RootView: View {
     }
 
     @ViewBuilder private var tabs: some View {
-        let style = NPTV264Logic.NavBarStyle(rawValue: navStyle) ?? .capsule
-        if style == .standard {
-            standardTabs
-        } else if #available(iOS 16.0, *) {
-            // 2.6.4：悬浮样式需要 iOS 16+ 才能藏起系统标签栏；iOS 15 回退到标准标签栏
-            floatingTabs(style: style)
-        } else {
-            standardTabs
-        }
-    }
-
-    /// 2.6.4：悬浮导航栏（悬浮胶囊 / 自动隐藏 / 迷你悬浮球）：系统标签栏藏起来，
-    /// 底部叠自己的悬浮条；内容底部留出 100pt，免得悬浮条盖住内容。
-    /// 藏标签栏用的 .toolbar(.hidden, for: .tabBar) 是 iOS 16+ 的 API，必须放在
-    /// @available(iOS 16.0, *) 的单独 View 里（直接写在 #available 分支里编译器仍报错）；
-    /// 调用方 tabs 已在 iOS 16+ 分支才进这里，iOS 15 走 standardTabs 不变。
-    @ViewBuilder private func floatingTabs(style: NPTV264Logic.NavBarStyle) -> some View {
-        if #available(iOS 16.0, *) {
-            FloatingTabsView(tab: $tab, navHidden: $navHidden, style: style) { tabPages }
-        } else {
-            standardTabs
-        }
-    }
-
-    @ViewBuilder private var standardTabs: some View {
         tabPages
     }
 
@@ -316,45 +287,6 @@ struct RootView: View {
             let u = c.urls.indices.contains(i) ? c.urls[i] : c.urls.first
             return u.map { (c.name, $0) }
         })
-    }
-}
-
-/// 2.6.4：悬浮导航栏的壳（iOS 16+ 才有 .toolbar(.hidden, for: .tabBar)，
-/// 必须整个 View 标 @available，否则目标 iOS 15 的项目编译报错；
-/// iOS 15 不进这里，RootView.tabs 在 iOS 15 上直接走 standardTabs）。
-@available(iOS 16.0, *)
-struct FloatingTabsView<Pages: View>: View {
-    @Binding var tab: Int
-    @Binding var navHidden: Bool
-    var style: NPTV264Logic.NavBarStyle
-    @ViewBuilder var pages: () -> Pages
-
-    var body: some View {
-        ZStack(alignment: .bottom) {
-            pages()
-                .toolbar(.hidden, for: .tabBar)
-                .safeAreaInset(edge: .bottom) { Color.clear.frame(height: style == .miniBall ? 84 : 100) }
-            if style == .miniBall {
-                HStack {
-                    Spacer()
-                    MiniBallNav(tab: $tab) { withAnimation { tab = 3 } }
-                }
-                .padding(.trailing, 18)
-                .padding(.bottom, 10)
-            } else {
-                CapsuleTabBar(tab: $tab, hidden: style == .autoHide && navHidden,
-                              onSearch: { withAnimation { tab = 3 } },
-                              onReselect: { t in
-                                  NotificationCenter.default.post(name: .nptvScrollToTop, object: t)
-                              })
-                    .padding(.bottom, 10)
-            }
-        }
-        .onChange(of: tab) { _ in navHidden = false }
-        .onReceive(NotificationCenter.default.publisher(for: .nptvNavBarAutoHide)) { n in
-            guard style == .autoHide, let h = n.object as? Bool else { return }
-            withAnimation(Quiet.slide) { navHidden = h }
-        }
     }
 }
 
@@ -543,21 +475,14 @@ struct ChannelGrid: View {
     /// 2.6.0：网格上方的内容（首页「正在热播」）
     var header: AnyView? = nil
     @State private var sheet: ChannelSheet?
-    /// 2.6.4：导航栏自动隐藏用的上一次滚动值 + 当前隐藏状态（只在状态变了才发通知）
-    @State private var lastOffset: CGFloat = 0
-    @State private var navHidden = false
 
     var body: some View {
-        // 2.6.4：回顶部——胶囊底栏点当前直播项时发 .nptvScrollToTop(object=0)，这里接住滚回顶；
-        // 滚动偏移顺便推导航栏自动隐藏（自动隐藏样式时 RootView 接）
+        // 回顶部：点当前直播标签时发 .nptvScrollToTop(object=0)，这里接住滚回顶
         ScrollViewReader { proxy in
             ScrollView {
-                GeometryReader { g in
-                    Color.clear.preference(key: NPTV264NavScrollKey.self,
-                                           value: -g.frame(in: .named("channelGridScroll")).minY)
-                }
-                .frame(height: 0)
-                .id("liveTop")
+                Color.clear
+                    .frame(height: 0)
+                    .id("liveTop")
                 if let h = header { h.padding(.horizontal, 14).padding(.top, 4) }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 14) {
                     ForEach(list) { c in
@@ -584,19 +509,6 @@ struct ChannelGrid: View {
                 .padding(.bottom, 24)
             }
             .coordinateSpace(name: "channelGridScroll")
-            .onPreferenceChange(NPTV264NavScrollKey.self) { v in
-                // 往下滚过 140pt 藏底栏，往上滚回来或回到顶部现；只在状态变了才发通知
-                let down = v > lastOffset + 8
-                let up = v < lastOffset - 8
-                lastOffset = v
-                if v > 140, down, !navHidden {
-                    navHidden = true
-                    NotificationCenter.default.post(name: .nptvNavBarAutoHide, object: true)
-                } else if (v < 40 || up), navHidden {
-                    navHidden = false
-                    NotificationCenter.default.post(name: .nptvNavBarAutoHide, object: false)
-                }
-            }
             .onReceive(NotificationCenter.default.publisher(for: .nptvScrollToTop)) { n in
                 if (n.object as? Int) == 0 {
                     withAnimation(Quiet.slide) { proxy.scrollTo("liveTop", anchor: .top) }

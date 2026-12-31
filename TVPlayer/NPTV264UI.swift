@@ -1,7 +1,6 @@
 import SwiftUI
 
-// 2.6.4 UI：导航栏 4 种样式（悬浮胶囊 / 标准标签栏 / 自动隐藏 / 迷你悬浮球）、
-// 画质增强卡片（MPV）、去广告设置行。
+// 2.6.4 UI：画质增强卡片（MPV）、去广告设置行。
 // 影视首页顶部保持 2.6.3 原样（“影视”大标题 + 4 个圆形按钮 + 源条 + 分类 chips + 筛选条，
 // 滚动收起照旧），不做“发现 / 直播 / 我的”三字切换。
 // 风格沿用 2.6.3 的成熟克制：深色近黑、黑白灰 + 克制暖金强调（Quiet.accent）、细线、留白；
@@ -10,130 +9,6 @@ import SwiftUI
 extension Notification.Name {
     /// 回顶部：object = Int（当前标签值）；影视页和直播页各自接
     static let nptvScrollToTop = Notification.Name("nptvScrollToTop")
-    /// 自动隐藏导航栏：object = Bool（true = 藏起来）
-    static let nptvNavBarAutoHide = Notification.Name("nptvNavBarAutoHide")
-}
-
-/// 直播频道网格的滚动偏移（自动隐藏导航栏用）
-struct NPTV264NavScrollKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
-// MARK: - 导航栏样式
-
-/// 悬浮胶囊底栏（图 7）：影视 / 直播 / 配置 / 设置四个图标+文字，
-/// 选中项是克制暖金描边 + 淡金底（不用图里的粉红）；右边独立圆形搜索钮。
-/// 点当前项 = 回顶部（图 1 底部“轻点回顶”的思路）。
-struct CapsuleTabBar: View {
-    @Binding var tab: Int
-    var hidden: Bool = false
-    var onSearch: () -> Void
-    var onReselect: (Int) -> Void
-
-    private let items: [(Int, String, String)] = [
-        (4, "影视", "film.fill"),
-        (0, "直播", "play.tv.fill"),
-        (1, "配置", "list.bullet.rectangle.portrait.fill"),
-        (2, "设置", "gearshape.fill"),
-    ]
-
-    var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 2) {
-                ForEach(items, id: \.0) { it in
-                    Button {
-                        if tab == it.0 { onReselect(it.0) }
-                        else { withAnimation(Quiet.slide) { tab = it.0 } }
-                    } label: {
-                        VStack(spacing: 3) {
-                            Image(systemName: it.2)
-                                .font(.system(size: 19, weight: .semibold))
-                            Text(it.1)
-                                .font(.system(size: 10, weight: .medium))
-                        }
-                        .foregroundColor(tab == it.0 ? Quiet.accent : .white.opacity(0.6))
-                        .frame(width: 60, height: 50)
-                        .background(Capsule().fill(tab == it.0 ? Quiet.accent.opacity(0.16) : Color.clear))
-                        .overlay(Capsule().stroke(tab == it.0 ? Quiet.accent.opacity(0.45) : Color.clear, lineWidth: 0.5))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(it.1)
-                }
-            }
-            .padding(6)
-            .glassBG(.capsule)
-            Button(action: onSearch) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 19, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 52, height: 52)
-                    .glassControl(.circle, opacity: 0.5)
-            }
-            .buttonStyle(PressStyle())
-            .accessibilityLabel("搜索")
-        }
-        .opacity(hidden ? 0 : 1)
-        .offset(y: hidden ? 110 : 0)
-        .animation(Quiet.slide, value: hidden)
-    }
-}
-
-/// 迷你悬浮球：只留一个小圆钮，点开弹出四个入口 + 搜索。
-struct MiniBallNav: View {
-    @Binding var tab: Int
-    var onSearch: () -> Void
-    @State private var open = false
-
-    private let items: [(Int, String, String)] = [
-        (4, "影视", "film.fill"),
-        (0, "直播", "play.tv.fill"),
-        (1, "配置", "list.bullet.rectangle.portrait.fill"),
-        (2, "设置", "gearshape.fill"),
-    ]
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 10) {
-            if open {
-                VStack(alignment: .trailing, spacing: 8) {
-                    ForEach(items, id: \.0) { it in
-                        Button {
-                            withAnimation(Quiet.slide) { tab = it.0; open = false }
-                        } label: {
-                            HStack(spacing: 8) {
-                                Text(it.1).font(.subheadline.weight(.medium)).foregroundColor(.white)
-                                Image(systemName: it.2).font(.system(size: 15, weight: .semibold)).foregroundColor(tab == it.0 ? Quiet.accent : .white)
-                            }
-                            .padding(.horizontal, 14).padding(.vertical, 10)
-                            .glassBG(.capsule)
-                        }
-                        .buttonStyle(PressStyle())
-                    }
-                    Button {
-                        onSearch(); open = false
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("搜索").font(.subheadline.weight(.medium)).foregroundColor(.white)
-                            Image(systemName: "magnifyingglass").font(.system(size: 15, weight: .semibold)).foregroundColor(.white)
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, 10)
-                        .glassBG(.capsule)
-                    }
-                    .buttonStyle(PressStyle())
-                }
-                .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-            Button { withAnimation(Quiet.slide) { open.toggle() } } label: {
-                Image(systemName: open ? "xmark" : "film.stack.fill")
-                    .font(.system(size: 20, weight: .semibold))
-                    .foregroundColor(.white)
-                    .frame(width: 56, height: 56)
-                    .glassControl(.circle, opacity: 0.55)
-            }
-            .buttonStyle(PressStyle())
-            .accessibilityLabel(open ? "收起菜单" : "打开菜单")
-        }
-    }
 }
 
 // MARK: - 画质增强（MPV 内核，图 2–6）

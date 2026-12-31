@@ -2,7 +2,6 @@ import Foundation
 
 // 2.6.4 纯逻辑（只用 Foundation，Linux 上有单元测试）：
 // - 画面锁按钮的可达性状态机（2.6.3 真机：锁按钮点按被播放区手势层吞掉，锁不上）
-// - 导航栏 4 种样式（设置 → 外观，UserDefaults 持久化）
 // - MPV 画质选项映射（HDR 色调映射 / 人声增强 / 大缓冲；选项名按 mpv 官方手册核对过）
 // - 海报精选详情排版格式化（豆瓣详情字段 → 显示行）
 // - 去广告最近一次剥离结果（设置页“去广告”行展示，用户自己验证有没有效果）
@@ -24,47 +23,6 @@ enum NPTV264Logic {
     /// 锁住后，播放区的手势/按钮哪些放行：只有解锁按钮（复用 2.6.3 的规则）
     static func lockedActionAllowed(_ a: NPTV263Logic.PlayerAction, locked: Bool) -> Bool {
         NPTV263Logic.allowed(a, locked: locked)
-    }
-
-    // MARK: 导航栏样式
-
-    enum NavBarStyle: String, CaseIterable, Identifiable {
-        case capsule, standard, autoHide, miniBall
-        var id: String { rawValue }
-        var title: String {
-            switch self {
-            case .capsule: return "悬浮胶囊"
-            case .standard: return "标准标签栏"
-            case .autoHide: return "悬浮胶囊 · 自动隐藏"
-            case .miniBall: return "迷你悬浮球"
-            }
-        }
-        var detail: String {
-            switch self {
-            case .capsule: return "底部悬浮胶囊 + 独立搜索圆钮"
-            case .standard: return "系统标签栏，图标 + 文字"
-            case .autoHide: return "往下滚动时底栏滑走，往上滑回来；点当前项回顶部"
-            case .miniBall: return "只留一个小圆钮，点开弹出四个入口"
-            }
-        }
-    }
-
-    static let navBarStyleKey = "navBarStyle"
-
-    /// 读样式（默认悬浮胶囊；iOS 15 下悬浮样式不可用，调用方回退到标准）
-    static func navBarStyle(_ defaults: UserDefaults = .standard) -> NavBarStyle {
-        guard let raw = defaults.string(forKey: navBarStyleKey),
-              let s = NavBarStyle(rawValue: raw) else { return .capsule }
-        return s
-    }
-
-    static func setNavBarStyle(_ s: NavBarStyle, _ defaults: UserDefaults = .standard) {
-        defaults.set(s.rawValue, forKey: navBarStyleKey)
-    }
-
-    /// 自动隐藏：滚动方向决定底栏显隐（down = 往下滚 → 藏；up = 往上滚 → 现）
-    static func autoHideVisible(current: Bool, scrollingDown: Bool) -> Bool {
-        scrollingDown ? false : true
     }
 
     // MARK: MPV 画质（选项名按 mpv 官方手册 stable 核对；vo=gpu-next）

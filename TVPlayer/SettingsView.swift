@@ -6,8 +6,6 @@ struct SettingsView: View {
     @State private var confirmClearRecents = false
     @State private var confirmResetLines = false
     @AppStorage("hotNow") private var hotNow = true
-    /// 2.6.4：导航栏样式（设置 → 外观），和 RootView 共用同一个 UserDefaults 键
-    @AppStorage(NPTV264Logic.navBarStyleKey) private var navBarStyle = NPTV264Logic.NavBarStyle.capsule.rawValue
 
     private var version: String {
         let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
@@ -115,16 +113,6 @@ struct SettingsView: View {
                     }
                     NavigationLink { LanguageSettingsView().environmentObject(store) } label: {
                         SettingRow(L("语言"), "globe", .blue, value: (AppLanguage(rawValue: store.language) ?? .system).nativeName)
-                    }
-                    // 2.6.4：导航栏 4 种样式（悬浮胶囊 / 标准标签栏 / 悬浮胶囊·自动隐藏 / 迷你悬浮球），
-                    // 切换立即生效，存在 UserDefaults；悬浮样式要 iOS 16+，iOS 15 上自动用标准标签栏
-                    Picker(selection: $navBarStyle) {
-                        ForEach(NPTV264Logic.NavBarStyle.allCases) { s in
-                            Text(s.title).tag(s.rawValue)
-                        }
-                    } label: {
-                        SettingRow(L("导航栏样式"), "rectangle.bottomthird.inset.filled", .orange,
-                                   value: (NPTV264Logic.NavBarStyle(rawValue: navBarStyle) ?? .capsule).title)
                     }
                     Toggle(isOn: $store.liveActivity) {
                         SettingRow(L("灵动岛与锁屏实时显示"), "capsule.inset.filled", .pink)

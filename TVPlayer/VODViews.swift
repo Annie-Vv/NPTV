@@ -457,9 +457,6 @@ struct VODHomeView: View {
     @State private var needSourceNote = false
     /// 2.6.3：影视页滚动偏移（往上滑为正）：顶部区 0→120pt 内淡出收起，海报顶满
     @State private var scrollOffset: CGFloat = 0
-    /// 2.6.4：导航栏自动隐藏用的上一次滚动值 + 当前隐藏状态（只在状态变了才发通知）
-    @State private var lastScrollOffset: CGFloat = 0
-    @State private var navHidden = false
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -587,21 +584,9 @@ struct VODHomeView: View {
             .allowsHitTesting(NPTV263Logic.headerCollapse(offset) < 1)
     }
 
-    /// 2.6.4：滚动偏移进来后，除了记下来给顶栏收起用，还按方向推导航栏自动隐藏
-    /// （悬浮胶囊·自动隐藏样式时 RootView 接通知；其他样式忽略）。
-    /// 往下滚过 140pt 藏，往上滚回来或回到顶部现；只在状态变了才发通知。
+    /// 滚动偏移进来后记下来给顶栏收起用。
     private func onScroll(_ v: CGFloat) {
         scrollOffset = v
-        let down = v > lastScrollOffset + 8
-        let up = v < lastScrollOffset - 8
-        lastScrollOffset = v
-        if v > 140, down, !navHidden {
-            navHidden = true
-            NotificationCenter.default.post(name: .nptvNavBarAutoHide, object: true)
-        } else if (v < 40 || up), navHidden {
-            navHidden = false
-            NotificationCenter.default.post(name: .nptvNavBarAutoHide, object: false)
-        }
     }
 
     private var pageHeader: some View {
