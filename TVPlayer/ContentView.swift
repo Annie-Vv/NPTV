@@ -188,31 +188,14 @@ struct RootView: View {
 
     /// 2.6.4：悬浮导航栏（悬浮胶囊 / 自动隐藏 / 迷你悬浮球）：系统标签栏藏起来，
     /// 底部叠自己的悬浮条；内容底部留出 100pt，免得悬浮条盖住内容。
+    /// 藏标签栏用的 .toolbar(.hidden, for: .tabBar) 是 iOS 16+ 的 API，必须放在
+    /// @available(iOS 16.0, *) 的单独 View 里（直接写在 #available 分支里编译器仍报错）；
+    /// 调用方 tabs 已在 iOS 16+ 分支才进这里，iOS 15 走 standardTabs 不变。
     @ViewBuilder private func floatingTabs(style: NPTV264Logic.NavBarStyle) -> some View {
-        ZStack(alignment: .bottom) {
-            tabPages
-                .toolbar(.hidden, for: .tabBar)
-                .safeAreaInset(edge: .bottom) { Color.clear.frame(height: style == .miniBall ? 84 : 100) }
-            if style == .miniBall {
-                HStack {
-                    Spacer()
-                    MiniBallNav(tab: $tab) { withAnimation { tab = 3 } }
-                }
-                .padding(.trailing, 18)
-                .padding(.bottom, 10)
-            } else {
-                CapsuleTabBar(tab: $tab, hidden: style == .autoHide && navHidden,
-                              onSearch: { withAnimation { tab = 3 } },
-                              onReselect: { t in
-                                  NotificationCenter.default.post(name: .nptvScrollToTop, object: t)
-                              })
-                    .padding(.bottom, 10)
-            }
-        }
-        .onChange(of: tab) { _ in navHidden = false }
-        .onReceive(NotificationCenter.default.publisher(for: .nptvNavBarAutoHide)) { n in
-            guard style == .autoHide, let h = n.object as? Bool else { return }
-            withAnimation(Quiet.slide) { navHidden = h }
+        if #available(iOS 16.0, *) {
+            FloatingTabsView(tab: $tab, navHidden: $navHidden, style: style) { tabPages }
+        } else {
+            standardTabs
         }
     }
 
@@ -333,6 +316,45 @@ struct RootView: View {
             let u = c.urls.indices.contains(i) ? c.urls[i] : c.urls.first
             return u.map { (c.name, $0) }
         })
+    }
+}
+
+/// 2.6.4：悬浮导航栏的壳（iOS 16+ 才有 .toolbar(.hidden, for: .tabBar)，
+/// 必须整个 View 标 @available，否则目标 iOS 15 的项目编译报错；
+/// iOS 15 不进这里，RootView.tabs 在 iOS 15 上直接走 standardTabs）。
+@available(iOS 16.0, *)
+struct FloatingTabsView<Pages: View>: View {
+    @Binding var tab: Int
+    @Binding var navHidden: Bool
+    var style: NPTV264Logic.NavBarStyle
+    @ViewBuilder var pages: () -> Pages
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            pages()
+                .toolbar(.hidden, for: .tabBar)
+                .safeAreaInset(edge: .bottom) { Color.clear.frame(height: style == .miniBall ? 84 : 100) }
+            if style == .miniBall {
+                HStack {
+                    Spacer()
+                    MiniBallNav(tab: $tab) { withAnimation { tab = 3 } }
+                }
+                .padding(.trailing, 18)
+                .padding(.bottom, 10)
+            } else {
+                CapsuleTabBar(tab: $tab, hidden: style == .autoHide && navHidden,
+                              onSearch: { withAnimation { tab = 3 } },
+                              onReselect: { t in
+                                  NotificationCenter.default.post(name: .nptvScrollToTop, object: t)
+                              })
+                    .padding(.bottom, 10)
+            }
+        }
+        .onChange(of: tab) { _ in navHidden = false }
+        .onReceive(NotificationCenter.default.publisher(for: .nptvNavBarAutoHide)) { n in
+            guard style == .autoHide, let h = n.object as? Bool else { return }
+            withAnimation(Quiet.slide) { navHidden = h }
+        }
     }
 }
 
