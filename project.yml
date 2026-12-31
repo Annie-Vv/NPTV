@@ -9,8 +9,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "2.6.2"
-    CURRENT_PROJECT_VERSION: "87"
+    MARKETING_VERSION: "2.6.3"
+    CURRENT_PROJECT_VERSION: "88"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
@@ -40,6 +40,10 @@ targets:
           for n in AppIconDark AppIconLight AppIconMono; do
             out="$SRCROOT/TVPlayer/Assets.xcassets/$n.appiconset/icon.png"
             if [ ! -s "$out" ]; then base64 -d -i "$SRCROOT/AppIcons/$n.png.b64" -o "$out"; fi
+            # 2.6.3：同一张图再放进普通 imageset（AppIconDarkPreview 等），设置页预览按这个名字读
+            pv="$SRCROOT/TVPlayer/Assets.xcassets/${n}Preview.imageset/icon.png"
+            if [ ! -s "$pv" ]; then base64 -d -i "$SRCROOT/AppIcons/$n.png.b64" -o "$pv"; fi
+            [ -s "$out" ] && [ -s "$pv" ] || { echo "error: $n 图标解码失败"; exit 1; }
           done
     settings:
       base:

@@ -37,22 +37,25 @@ actor PosterCache {
         return String(h, radix: 16) + ".img"
     }
 
-    func image(_ url: String) async -> UIImage? {
+    /// maxW：解码后的最大像素宽度。普通海报 360；2.6.3 影视首页大海报轮播用更大的（整屏宽，不糊）。
+    /// 磁盘缓存按地址存原图，内存缓存按“地址 + 尺寸”分开存。
+    func image(_ url: String, maxW: CGFloat = 360) async -> UIImage? {
         guard !url.isEmpty else { return nil }
-        if let i = mem.object(forKey: url as NSString) { return i }
-        if failed.contains(url) { return nil }
-        if let t = inflight[url] { return await t.value }
-        let t = Task<UIImage?, Never> { await Self.load(url) }
-        inflight[url] = t
+        let key = maxW == 360 ? url : url + "#\(Int(maxW))"
+        if let i = mem.object(forKey: key as NSString) { return i }
+        if failed.contains(key) { return nil }
+        if let t = inflight[key] { return await t.value }
+        let t = Task<UIImage?, Never> { await Self.load(url, maxW: maxW) }
+        inflight[key] = t
         let img = await t.value
-        inflight[url] = nil
-        if let i = img { mem.setObject(i, forKey: url as NSString) } else { failed.insert(url) }
+        inflight[key] = nil
+        if let i = img { mem.setObject(i, forKey: key as NSString) } else { failed.insert(key) }
         return img
     }
 
-    private static func load(_ url: String) async -> UIImage? {
+    private static func load(_ url: String, maxW: CGFloat) async -> UIImage? {
         let f = folder.appendingPathComponent(fileName(url))
-        if let d = try? Data(contentsOf: f), let i = decode(d) { return i }
+        if let d = try? Data(contentsOf: f), let i = decode(d, maxW: maxW) { return i }
         let enc = url.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? url
         guard let u = URL(string: url) ?? URL(string: enc) else { return nil }
         var req = URLRequest(url: u, timeoutInterval: 12)
@@ -63,15 +66,14 @@ actor PosterCache {
         }
         guard let (d, r) = try? await VODService.session.data(for: req),
               (r as? HTTPURLResponse).map({ (200..<300).contains($0.statusCode) }) ?? false,
-              let i = decode(d) else { return nil }
+              let i = decode(d, maxW: maxW) else { return nil }
         try? d.write(to: f)
         return i
     }
 
     /// 缩小到海报大小再解码，省内存、滑动不卡（WebP / JPEG / PNG 都支持）
-    private static func decode(_ d: Data) -> UIImage? {
+    private static func decode(_ d: Data, maxW: CGFloat = 360) -> UIImage? {
         guard let i = UIImage(data: d) else { return nil }
-        let maxW: CGFloat = 360
         if i.size.width > maxW {
             let s = CGSize(width: maxW, height: i.size.height * maxW / i.size.width)
             return i.preparingThumbnail(of: s) ?? i
@@ -83,6 +85,8 @@ actor PosterCache {
 struct PosterImage: View {
     let url: String
     var name = ""
+    /// 2.6.3：解码宽度（像素）。大海报轮播传更大的值
+    var maxWidth: CGFloat = 360
     @State private var img: UIImage?
     @State private var gen = 0
 
@@ -99,7 +103,7 @@ struct PosterImage: View {
             }
         }
         .task(id: "\(gen)|\(url)") {
-            let i = await PosterCache.shared.image(url)
+            let i = await PosterCache.shared.image(url, maxW: maxWidth)
             withAnimation(.easeInOut(duration: 0.25)) { img = i }
         }
         .onReceive(NotificationCenter.default.publisher(for: PosterCache.clearedNote)) { _ in img = nil; gen += 1 }
@@ -436,6 +440,8 @@ struct VODHomeView: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var player: VODPlayer
     @StateObject private var model = VODBrowseModel()
+    /// 2.6.3：海报精选 / 热门电影 / 热门剧集（豆瓣）
+    @StateObject private var featured = VODFeaturedModel()
     @State private var showManage = false
     @State private var showImport = false
     @State private var showAdd = false
@@ -659,12 +665,26 @@ struct VODHomeView: View {
     }
 
     private func grid(_ s: VODSource) -> some View {
+        GeometryReader { geo in
         ScrollView {
-            if model.top.isEmpty, !continueList.isEmpty { continueRow }
-            // 2.5.0：豆瓣热门（点一部 = 快速搜索同名）
-            if model.top.isEmpty {
-                VODDoubanSection { t in searchQuery = VODSearchQuery(text: t, scope: .quick) }
-                    .padding(.bottom, 10)
+            // 2.6.3：最上面海报精选大海报轮播，往下是继续观看、热门电影、热门剧集（豆瓣，点一部 = 快速搜索同名）；
+            // 豆瓣拿不到数据时整块不显示
+            let showFeatured = model.top.isEmpty && featured.loaded && !featured.isEmpty
+            if showFeatured, !featured.heroes.isEmpty {
+                VODHeroCarousel(model: featured, onPick: pickDouban, width: geo.size.width)
+                    .padding(.bottom, 18)
+            }
+            if model.top.isEmpty, !continueList.isEmpty { continueRow.revealOnAppear() }
+            if showFeatured {
+                VODHotRows(model: featured, onPick: pickDouban)
+                    .padding(.top, 6)
+                    .padding(.bottom, 22)
+                HStack {
+                    Text(s.name).font(.title3.weight(.semibold)).lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 4)
             }
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(model.shownItems) { it in
@@ -684,7 +704,14 @@ struct VODHomeView: View {
             footer(s)
                 .padding(.bottom, 24)
         }
+        .coordinateSpace(name: VODHeroCarousel.space)
         .refreshable { await model.refresh(s) }
+        }
+        .task { await featured.load() }
+    }
+
+    private func pickDouban(_ title: String) {
+        searchQuery = VODSearchQuery(text: title, scope: .quick)
     }
 
     private var continueList: [VODRecord] {

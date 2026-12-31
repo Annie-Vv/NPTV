@@ -21,7 +21,8 @@ struct RootView: View {
     /// 影视（点播）：源 / 收藏 / 历史，和点播播放器
     @StateObject private var vod = VODStore()
     @StateObject private var vodPlayer = VODPlayer()
-    @State private var tab = 0
+    /// 2.6.3：影视是首页（第一个标签、默认选中），直播第二个。标签编号沿用旧值（直播 0、影视 4），深链等跳转不变
+    @State private var tab = NPTV263Logic.defaultTab.rawValue
     @State private var playing: Channel?
     @State private var zapList: [Channel] = []
     /// 播放页返回手势的进度（0 = 播放页盖住，1 = 滑走）
@@ -172,8 +173,8 @@ struct RootView: View {
     @ViewBuilder private var tabs: some View {
         if #available(iOS 18.0, *) {
             TabView(selection: $tab) {
-                Tab(L("首页"), systemImage: "play.tv.fill", value: 0) { HomeView(open: open, goConfig: goConfig, catchup: openCatchup) }
                 Tab(L("影视"), systemImage: "film.fill", value: 4) { VODHomeView() }
+                Tab(L("直播"), systemImage: "play.tv.fill", value: 0) { HomeView(open: open, goConfig: goConfig, catchup: openCatchup) }
                 Tab(L("配置"), systemImage: "list.bullet.rectangle.portrait.fill", value: 1) { ConfigView() }
                 Tab(L("设置"), systemImage: "gearshape.fill", value: 2) { SettingsView() }
                 Tab(value: 3, role: .search) { SearchView(open: open, catchup: openCatchup) }
@@ -182,8 +183,8 @@ struct RootView: View {
             .nptvSidebarAdaptable()
         } else {
             TabView(selection: $tab) {
-                HomeView(open: open, goConfig: goConfig, catchup: openCatchup).tabItem { Label(L("首页"), systemImage: "play.tv.fill") }.tag(0)
                 VODHomeView().tabItem { Label(L("影视"), systemImage: "film.fill") }.tag(4)
+                HomeView(open: open, goConfig: goConfig, catchup: openCatchup).tabItem { Label(L("直播"), systemImage: "play.tv.fill") }.tag(0)
                 SearchView(open: open, catchup: openCatchup).tabItem { Label(L("搜索"), systemImage: "magnifyingglass") }.tag(3)
                 ConfigView().tabItem { Label(L("配置"), systemImage: "list.bullet.rectangle.portrait.fill") }.tag(1)
                 SettingsView().tabItem { Label(L("设置"), systemImage: "gearshape.fill") }.tag(2)
@@ -318,7 +319,7 @@ struct HomeView: View {
         ZStack {
             AppBackground()
             VStack(spacing: 0) {
-                PageHeader(title: "NPTV") { if store.loading { ProgressView() } }
+                PageHeader(title: L("直播")) { if store.loading { ProgressView() } }
                 tabBar
                 if let e = store.error, !store.subscriptions.isEmpty { banner(e) }
                 if store.subscriptions.isEmpty {

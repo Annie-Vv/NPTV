@@ -260,7 +260,9 @@ struct PlayerBody: View {
                             .padding(.bottom, Self.inset.bottom)
                     }
                 }
-                if let p = panel { panelView(p, land: land).transition(.opacity) }
+                // 2.6.3 画面锁：锁定时下面整页都不接触摸（覆盖层之外的第二道保险）
+                .allowsHitTesting(!locked)
+                if let p = panel { panelView(p, land: land).transition(.opacity).allowsHitTesting(!locked) }
                 // 2.6.2 画面锁：盖住整个播放页，所有手势都无效，只留一个小锁按钮
                 if locked {
                     PlayerLockOverlay(locked: $locked, land: land)
@@ -276,6 +278,7 @@ struct PlayerBody: View {
         .onChange(of: locked) { l in
             back.panelOpen = l || panel != nil   // 锁定时不响应返回手势
             if l {
+                Quiet.haptic()   // 2.6.3 上锁轻震一下
                 hideTask?.cancel()
                 withAnimation(.easeOut(duration: 0.2)) { showControls = false; showList = false; panel = nil }
                 Orientation.freeze()             // 锁定时不转屏
@@ -357,12 +360,13 @@ struct PlayerBody: View {
                 Color.clear
                     .contentShape(Rectangle())
                     .modifier(TapGestures(doubleOn: (LiveDoubleTap(rawValue: gLiveDouble) ?? .off) != .off, single: {
+                        if locked { return }   // 2.6.3 锁定时所有手势无效（覆盖层是第一道，入口判断是第二道）
                         if Date().timeIntervalSince(longAt) < 0.8 { return }   // 长按松手不算单击
                         if showList { withAnimation { showList = false } }
                         else { withAnimation { showControls.toggle() }; if showControls { scheduleHide() } }
                     }, double: { liveDoubleTap() }))
                     .gesture(swipe(size: g.size, land: land))
-                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.5, maximumDistance: 10).onEnded { _ in liveLongPress() })
+                    .simultaneousGesture(LongPressGesture(minimumDuration: 0.5, maximumDistance: 10).onEnded { _ in if !locked { liveLongPress() } })
 
                 if player.isBuffering {
                     VStack(spacing: 10) {
@@ -413,6 +417,7 @@ struct PlayerBody: View {
         DragGesture(minimumDistance: 12)
             .updating($dragging) { _, st, _ in st = true }
             .onChanged { v in
+                if locked { return }   // 2.6.3 锁定时滑动无效
                 if back.active == true { return }
                 if dragZone == nil {
                     guard abs(v.translation.height) > abs(v.translation.width) else { return }
@@ -550,7 +555,7 @@ struct PlayerBody: View {
             .background(LinearGradient(colors: [.black.opacity(0.7), .clear], startPoint: .top, endPoint: .bottom))
             Spacer()
             if player.catchup != nil {
-                LiveCatchupBar(player: player, clock: player.catchupClock, onInteract: { scheduleHide() })
+                LiveCatchupBar(player: player, clock: player.catchupClock, locked: locked, onInteract: { scheduleHide() })
                     .frame(maxWidth: 640)
                     .padding(.horizontal, 40)
                     .padding(.bottom, 6)
@@ -606,7 +611,7 @@ struct PlayerBody: View {
             .background(LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
             Spacer()
             if player.catchup != nil {
-                LiveCatchupBar(player: player, clock: player.catchupClock, compact: true, onInteract: { scheduleHide() })
+                LiveCatchupBar(player: player, clock: player.catchupClock, compact: true, locked: locked, onInteract: { scheduleHide() })
                     .padding(.horizontal, 10)
             }
             GlassGroup(spacing: 12) {
