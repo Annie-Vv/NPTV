@@ -439,8 +439,15 @@ public final class MetalFXExporter {
                 exportError = .writerFailed("无法创建 Metal 命令缓冲")
                 break videoLoop
             }
-            scaler.encode(commandBuffer: commandBuffer, sourceTexture: inputTexture,
-                          destinationTexture: outputTexture)
+            // MetalFX 空间放大是“属性式”API，不是三参数 encode：
+            // 先把输入/输出纹理挂到 scaler 的属性上，再调只有一个参数的
+            // encode(commandBuffer:)。三参数写法不存在，编译会报
+            // "extra arguments at positions #2, #3 in call"（2.6.6 首轮 CI）。
+            scaler.colorTexture = inputTexture
+            scaler.inputContentWidth = inputTexture.width
+            scaler.inputContentHeight = inputTexture.height
+            scaler.outputTexture = outputTexture
+            scaler.encode(commandBuffer: commandBuffer)
             commandBuffer.commit()
             commandBuffer.waitUntilCompleted()
             if let commandError = commandBuffer.error {
@@ -689,10 +696,63 @@ public struct MetalFXExportSheet: View {
     }
 }
 
+/// iOS 16+ 的选片行：PhotosPickerItem 只在 iOS 16 存在，选片状态必须放在
+/// 这个带 @available 的子视图里，不能放在入口视图的属性上——否则在 iOS 15
+/// 目标上编译不过：'PhotosPickerItem' is only available in iOS 16.0 or newer
+///（2.6.6 首轮 CI 的第二个错误）。
+@available(iOS 16.0, *)
+private struct MetalFXExportPickerRow: View {
+    @Binding var pendingURL: URL?
+    @Binding var showSheet: Bool
+    var available: Bool
+
+    @State private var pickerItem: PhotosPickerItem?
+
+    var body: some View {
+        PhotosPicker(selection: $pickerItem, matching: .videos) {
+            HStack(spacing: 13) {
+                Image(systemName: "arrow.up.right.square.fill")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(.white)
+                    .frame(width: 32, height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color.gray)
+                    )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("离线导出放大版")
+                        .foregroundColor(.primary)
+                        .lineLimit(1)
+                    Text("MetalFX 转码导出，非实时播放")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 3)
+        }
+        .disabled(!available)
+        .onChange(of: pickerItem) { item in
+            guard let item else { return }
+            Task {
+                if let url = try? await item.loadTransferable(type: URL.self) {
+                    pendingURL = url
+                    showSheet = true
+                }
+            }
+        }
+        .sheet(isPresented: $showSheet) {
+            if let pendingURL {
+                MetalFXExportSheet(sourceURL: pendingURL)
+            }
+        }
+    }
+}
+
 /// 设置页入口：一行，可直接放进设置 Form 的 Section 里。
 /// 点它先从相册选一段视频，再打开导出 sheet；设备不支持时整行置灰并写明原因。
 public struct MetalFXExportEntryView: View {
-    @State private var pickerItem: PhotosPickerItem?
     @State private var pendingURL: URL?
     @State private var showSheet = false
     @State private var available: Bool?
@@ -703,45 +763,7 @@ public struct MetalFXExportEntryView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if #available(iOS 16.0, *) {
-                PhotosPicker(selection: $pickerItem, matching: .videos) {
-                    HStack(spacing: 13) {
-                        Image(systemName: "arrow.up.right.square.fill")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(.white)
-                            .frame(width: 32, height: 32)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                    .fill(Color.gray)
-                            )
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("离线导出放大版")
-                                .foregroundColor(.primary)
-                                .lineLimit(1)
-                            Text("MetalFX 转码导出，非实时播放")
-                                .font(.caption)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.vertical, 3)
-                }
-                .disabled(!(available ?? false))
-                .onChange(of: pickerItem) { item in
-                    guard let item else { return }
-                    Task {
-                        if let url = try? await item.loadTransferable(type: URL.self) {
-                            pendingURL = url
-                            showSheet = true
-                        }
-                    }
-                }
-                .onAppear { checkAvailability() }
-                .sheet(isPresented: $showSheet) {
-                    if let pendingURL {
-                        MetalFXExportSheet(sourceURL: pendingURL)
-                    }
-                }
+                MetalFXExportPickerRow(pendingURL: $pendingURL, showSheet: $showSheet, available: available ?? false)
             } else {
                 HStack(spacing: 13) {
                     Image(systemName: "arrow.up.right.square.fill")
@@ -772,6 +794,7 @@ public struct MetalFXExportEntryView: View {
                     .foregroundColor(.secondary)
             }
         }
+        .onAppear { checkAvailability() }
     }
 
     private func checkAvailability() {
