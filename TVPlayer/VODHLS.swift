@@ -301,6 +301,8 @@ final class VODHLS: @unchecked Sendable {
             return nil
         }
         VODLog.i("去广告", "\(label) 已从列表删除 \(c.removed) 段广告共 \(Int(c.removedSecs.rounded())) 秒（无缝）· 剩 \(clock(c.total))")
+        // 2.6.4：记下这次剥离（设置页“去广告”行展示数字，用户自己验证有没有效果）
+        VODAdStripLast.record(removed: c.removed, secs: c.removedSecs, source: label)
         return c
     }
 

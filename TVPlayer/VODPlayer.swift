@@ -104,6 +104,12 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 插播广告时间段（预解析得到）和已经跳过的
     private var ads: [VODAdRange] = []
     private var skippedAds = Set<Int>()
+    /// 2.6.4：这次在播的线路名（hhm3u8 之类，播放页起播时填），去广告记录和日志里写“来源站”用；
+    /// 没填时用播放地址的 host 兜底
+    var adSource = ""
+    private var adSourceLabel: String {
+        adSource.isEmpty ? (URL(string: url)?.host ?? "") : adSource
+    }
     /// 2.6.1 无缝去广告：删掉广告片段后的播放列表（只对 cleanFor 这个地址有效）。
     /// VLC / MPV / KSPlayer 播本机列表、系统内核经 resourceLoader 取改写后的列表；AetherEngine 仍按时间段跳过
     private var clean: VODCleanList?
@@ -256,6 +262,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         // 续播位置正好在插播广告里：从广告结束处开始
         if VODHLS.skipAds, let i = ads.firstIndex(where: { pendingStart >= $0.start && pendingStart < $0.end }) {
             skippedAds.insert(i)
+            VODAdStripLast.record(removed: 1, secs: ads[i].dur, source: adSourceLabel)
             VODLog.i("去广告", "起播位置在插播广告里，从 \(Self.timeText(ads[i].end)) 开始")
             pendingStart = ads[i].end
             position = pendingStart
@@ -997,6 +1004,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
                let i = ads.indices.first(where: { !skippedAds.contains($0) && pos >= ads[$0].start - 0.3 && pos < ads[$0].end - 0.5 }) {
                 skippedAds.insert(i)
                 let a = ads[i]
+                VODAdStripLast.record(removed: 1, secs: a.dur, source: adSourceLabel)
                 VODLog.i("去广告", "跳过 \(Int(a.dur.rounded())) 秒插播广告（\(Self.timeText(a.start))–\(Self.timeText(a.end))）· \(Self.coreName(core))")
                 seek(to: a.end + 0.05)
                 onAdSkipped?(max(1, Int((a.end - pos).rounded())))
@@ -1119,7 +1127,18 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard active, url == original, fallback == nil, clean == nil else { return }
         ads = a
         skippedAds = []
-        if !a.isEmpty { VODLog.i("去广告", "找到插播广告 \(a.count) 段，播到时自动跳过") }
+        if !a.isEmpty {
+            VODLog.i("去广告", "找到插播广告 \(a.count) 段，播到时自动跳过")
+            // 2.6.4：解析回来的晚了、当前已经播进广告里（常见是片头赞助段）：不等轮询，立刻跳到广告结束
+            if played, position > 0, let i = a.indices.first(where: { position >= a[$0].start && position < a[$0].end }) {
+                skippedAds.insert(i)
+                VODAdStripLast.record(removed: 1, secs: a[i].dur, source: adSourceLabel)
+                VODLog.i("去广告", "已在插播广告里，立刻跳过 \(Int(a[i].dur.rounded())) 秒（\(Self.timeText(a[i].start))–\(Self.timeText(a[i].end))）")
+                let from = position
+                seek(to: a[i].end + 0.05)
+                onAdSkipped?(max(1, Int((a[i].end - from).rounded())))
+            }
+        }
     }
 
     private func finished() {

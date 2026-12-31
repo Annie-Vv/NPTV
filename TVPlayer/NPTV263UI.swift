@@ -55,6 +55,9 @@ final class VODFeaturedModel: ObservableObject {
     @Published private(set) var movies: [VODDoubanItem] = []
     @Published private(set) var shows: [VODDoubanItem] = []
     @Published private(set) var loaded = false
+    /// 2.6.4：轮播 8 张海报各自的豆瓣详情（评分/类型/主演/简介），按海报 id 存；
+    /// 走 VODDoubanDetail 现有 7 天缓存，不重复请求；拿不到时对应海报只显示片名和评分
+    @Published private(set) var details: [String: DoubanInfo] = [:]
     private var loading = false
 
     var isEmpty: Bool { movies.isEmpty && shows.isEmpty }
@@ -77,6 +80,18 @@ final class VODFeaturedModel: ObservableObject {
             movies = mm
             shows = tt
             loaded = true
+        }
+        // 2.6.4：轮播海报的详情在后台补（不挡海报显示，到一条显示一条）
+        Task { await loadDetails() }
+    }
+
+    /// 轮播 8 张海报各查一次豆瓣详情（VODDoubanDetail 自带 7 天缓存 + 请求去重）
+    func loadDetails() async {
+        for f in heroes {
+            guard details[f.item.id] == nil else { continue }
+            if let info = await VODDoubanDetail.shared.info(title: f.item.title, year: "") {
+                details[f.item.id] = info
+            }
         }
     }
 }
@@ -186,30 +201,67 @@ struct VODHeroCarousel: View {
         .accessibilityAddTraits(.isButton)
     }
 
+    /// 2.6.4：图 1 全屏大海报的信息排版——大片名（36 粗体）、绿豆标 + 大号评分数字、
+    /// 类型/年份行、主演一行、简介两行省略；详情拿不到时只显示片名和评分，不留空位。
+    /// 点海报 / 点播放按钮 = 在自己的影视源里搜同名（保留）。
     private func info(_ f: VODFeaturedItem) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(L("海报精选"))
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(2)
-                .foregroundColor(Quiet.accent)
+        let detail = model.details[f.item.id]
+        return VStack(alignment: .leading, spacing: 9) {
             Text(f.item.title)
-                .font(.system(size: 30, weight: .semibold))
+                .font(.system(size: 36, weight: .bold))
                 .foregroundColor(.white)
                 .lineLimit(2)
                 .minimumScaleFactor(0.7)
             HStack(spacing: 8) {
-                Text(f.kind == .movie ? L("电影") : L("剧集"))
-                if let r = NPTV263Logic.rateText(f.item.rate) {
-                    Rectangle().fill(Color.white.opacity(0.3)).frame(width: 0.5, height: 10)
-                    Text(LF("豆瓣 %@", r))
+                if let r = NPTV264Logic.rateText(f.item.rate) {
+                    Text(L("豆"))
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .frame(width: 22, height: 22)
+                        .background(RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(Color(red: 0.0, green: 0.62, blue: 0.25)))
+                    Text(r)
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundColor(.white)
                 }
+                Text(f.kind == .movie ? L("电影") : L("剧集"))
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(.white.opacity(0.85))
+                    .padding(.leading, 2)
                 if !f.item.episodes.isEmpty {
-                    Rectangle().fill(Color.white.opacity(0.3)).frame(width: 0.5, height: 10)
-                    Text(f.item.episodes).lineLimit(1)
+                    Text(f.item.episodes)
+                        .font(.subheadline)
+                        .foregroundColor(.white.opacity(0.6))
+                        .lineLimit(1)
                 }
             }
-            .font(.footnote)
-            .foregroundColor(.white.opacity(0.72))
+            // 类型 / 年份行（图 1）：豆瓣详情的 genres + year；拿不到该行隐藏，不留空位
+            if let d = detail,
+               let meta = NPTV264Logic.metaLine(kind: f.kind == .movie ? L("电影") : L("剧集"),
+                                                genres: d.genres, year: d.year) {
+                HStack(spacing: 6) {
+                    Image(systemName: "tag.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(meta)
+                }
+                .font(.subheadline)
+                .foregroundColor(.white.opacity(0.75))
+                .lineLimit(1)
+            }
+            // 主演一行：前 5 个
+            if let d = detail, let cast = NPTV264Logic.castLine(actors: d.actors) {
+                Text(L("主演：") + cast)
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.75))
+                    .lineLimit(1)
+            }
+            // 简介：两行省略
+            if let s = detail?.summary, !s.isEmpty {
+                Text(s)
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.65))
+                    .lineLimit(2)
+            }
             Button { onPick(f.item.title) } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "play.fill").font(.system(size: 12, weight: .semibold))

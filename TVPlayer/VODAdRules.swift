@@ -291,18 +291,44 @@ enum VODAdRules {
             let hostRule = (mh?.value ?? 0) >= total * 0.8
             let dirRule = (md?.value ?? 0) >= total * 0.8
             let shapeRule = (ms?.value ?? 0) >= total * 0.7
+            // 2.6.4：紧跟第一段之后的正片是不是“从头开始编号”（片头赞助段的判断用）：
+            // 后一段前两个片段同前缀且编号连续（比如 0001、0002），说明赞助段后面就是正片开头。
+            func nextBlockNumbered(_ b: Range<Int>) -> Bool {
+                guard b.count >= 2 else { return false }
+                let a = splitNumber(stem(segs[b.lowerBound].url))
+                let c = splitNumber(stem(segs[b.lowerBound + 1].url))
+                guard let na = a.num, let nc = c.num, a.prefix == c.prefix, nc - na == 1 else { return false }
+                return true
+            }
             var cands: [Range<Int>] = []
             for b in blocks where b != longest {
                 let d = span(b)
                 // 不同主机 / 目录：和 1.8.x 一样最长 90 秒；其他特征更弱，最长 60 秒
                 guard d > 0, d < 90, d < total * 0.2 else { continue }
                 if b.allSatisfy({ marked[$0] != nil }) { continue }
+                let k = blocks.firstIndex(of: b) ?? -1
                 var why: String?
                 if repeatedBlock(b) { why = "同一组片段重复插入" }
                 else if hostRule, let h = mh?.key, segs[b].allSatisfy({ host($0.url) != h }) { why = "不同主机" }
                 else if dirRule, let dk = md?.key, segs[b].allSatisfy({ dir($0.url) != dk }) { why = "不同目录" }
                 else if d > 60 { continue }
-                else if d <= 45, b.count <= 12, let k = blocks.firstIndex(of: b), k > 0, k < blocks.count - 1,
+                // 2.6.4：片头赞助段（通用判断，不只针对一家源）——列表开头第一段、≤30 秒、
+                // 后面紧跟一段 120 秒以上的正片且正片从头连续编号（比如 0001、0002），
+                // 而赞助段里没有任何一片是“紧挨着正片开头的前一片”（同前缀且编号小 1）。
+                // 也就是说：赞助段的编号接不上正片开头，证明它不是正片自己的开头。
+                // 不同主机/目录的已经在上面被“不同主机/不同目录”认走了，这里补的是同主机同目录、
+                // 只靠编号断档才能认出来的情况。烧在正片画面里的赞助字（比如压在片头画面上的
+                // “某某.com 赞助发布”）不是独立片段，走不到这里，删片段去不掉（设置页里写明了）。
+                else if k == 0, d <= 30, b.count <= 12, blocks.count > 1, span(blocks[1]) >= 120,
+                        nextBlockNumbered(blocks[1]) {
+                    let m0 = splitNumber(stem(segs[blocks[1].lowerBound].url))
+                    let continues = m0.num != nil && segs[b].contains {
+                        let q = splitNumber(stem($0.url))
+                        return q.prefix == m0.prefix && q.num != nil && q.num! < m0.num!
+                    }
+                    if !continues { why = "片头赞助段" }
+                }
+                else if d <= 45, b.count <= 12, k > 0, k < blocks.count - 1,
                         span(blocks[k - 1]) >= 120, span(blocks[k + 1]) >= 120 {
                     // 夹在两段长正片中间的短段（非凡 / 量子等资源站插播广告的结构；各家文件名都是随机哈希、
                     // 时长也常换，按结构认最稳）。片头（第一段）和片尾（最后一段）不算，避免跳掉片头片尾
