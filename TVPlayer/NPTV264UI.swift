@@ -1,14 +1,13 @@
 import SwiftUI
 
-// 2.6.4 UI：发现页顶栏（MarcoMovie 图 1 的排版，换成 NPTV 自己的名字）、
-// 导航栏 4 种样式（悬浮胶囊 / 标准标签栏 / 自动隐藏 / 迷你悬浮球）、
+// 2.6.4 UI：导航栏 4 种样式（悬浮胶囊 / 标准标签栏 / 自动隐藏 / 迷你悬浮球）、
 // 画质增强卡片（MPV）、去广告设置行。
+// 影视首页顶部保持 2.6.3 原样（“影视”大标题 + 4 个圆形按钮 + 源条 + 分类 chips + 筛选条，
+// 滚动收起照旧），不做“发现 / 直播 / 我的”三字切换。
 // 风格沿用 2.6.3 的成熟克制：深色近黑、黑白灰 + 克制暖金强调（Quiet.accent）、细线、留白；
 // 不要霓虹、不要弹跳卡通。Liquid Glass 只用在导航栏/按钮/播放器控件，列表行不上玻璃。
 
 extension Notification.Name {
-    /// 切标签：object = Int（标签值，沿用 2.6.3 的编号：直播 0、影视 4）
-    static let nptvSwitchTab = Notification.Name("nptvSwitchTab")
     /// 回顶部：object = Int（当前标签值）；影视页和直播页各自接
     static let nptvScrollToTop = Notification.Name("nptvScrollToTop")
     /// 自动隐藏导航栏：object = Bool（true = 藏起来）
@@ -19,59 +18,6 @@ extension Notification.Name {
 struct NPTV264NavScrollKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
-}
-
-// MARK: - 发现页顶栏（图 1）
-
-/// 影视首页顶部：左边“发现 / 直播 / 我的”三个大字并排（发现是白色粗体选中态，
-/// 直播/我是灰色），选中项下面一条短白横线；右边是 NPTV 的 Logo + 名字。
-/// 顶部不再放 4 个圆形按钮、源条、分类 chips、筛选条——那些入口挪到底部悬浮胶囊旁的
-/// 搜索/设置圆钮和“配置”入口里（搜索圆钮在胶囊旁；源/分类/筛选在海报下面的浏览区）。
-/// 往下滚动时这排大字随 2.6.3 的收起动效淡出/收起，海报顶满全屏（调用方用 collapsing() 包起来）。
-struct DiscoverHeader: View {
-    var onLive: () -> Void
-    var onMy: () -> Void
-
-    var body: some View {
-        HStack(alignment: .center, spacing: 0) {
-            HStack(spacing: 22) {
-                // 发现是当前页：点它 = 回顶部（和底部胶囊点当前项一样）
-                discoverTab("发现", selected: true) {
-                    NotificationCenter.default.post(name: .nptvScrollToTop, object: 4)
-                }
-                discoverTab("直播", selected: false, action: onLive)
-                discoverTab("我的", selected: false, action: onMy)
-            }
-            Spacer()
-            HStack(spacing: 7) {
-                Image(systemName: "film.stack.fill")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(Quiet.accent)
-                Text("NPTV")
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundColor(.primary)
-            }
-            .padding(.trailing, 2)
-        }
-        .padding(.horizontal, 18)
-        .padding(.top, 8)
-        .padding(.bottom, 6)
-    }
-
-    private func discoverTab(_ t: String, selected: Bool, action: @escaping () -> Void = {}) -> some View {
-        Button(action: action) {
-            VStack(spacing: 5) {
-                Text(t)
-                    .font(.system(size: 26, weight: selected ? .bold : .semibold))
-                    .foregroundColor(selected ? .white : .white.opacity(0.45))
-                Capsule()
-                    .fill(selected ? Color.white : Color.clear)
-                    .frame(width: 22, height: 3)
-            }
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel(t)
-    }
 }
 
 // MARK: - 导航栏样式
