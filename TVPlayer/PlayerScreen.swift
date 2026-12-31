@@ -269,6 +269,13 @@ struct PlayerBody: View {
                         .ignoresSafeArea()
                         .transition(.opacity)
                 }
+                // 2.6.4 画面锁按钮：最外层最上层（和影视播放页同一处毛病：以前在 playerArea 里，
+                // 底下手势层的 DragGesture 先认领点按并取消 Button 触摸，锁点不上）
+                if NPTV264Logic.lockButtonVisible(controls: showControls, lockBtn: lockBtn, locked: locked,
+                                                  panelOpen: panel != nil, showEpisodes: land && showList) {
+                    lockButtonOverlay(land: land, boxH: land ? geo.size.height : Self.videoHeight(geo.size))
+                        .transition(.opacity)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
@@ -349,6 +356,19 @@ struct PlayerBody: View {
         }
     }
 
+    /// 2.6.4 画面锁按钮（放在播放页最外层 ZStack 的最上层，和 PlayerLockOverlay 同级）：
+    /// 位置按播放区坐标：竖屏贴着 16:9 框的左中，横屏贴着整屏左中，不超出播放框。
+    /// 只在控制层出现时显示，几秒后随控制层一起消失（和以前一致）。
+    private func lockButtonOverlay(land: Bool, boxH: CGFloat) -> some View {
+        VStack {
+            Spacer()
+            PlayerLockButton(land: land) { locked = true }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: boxH)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
     // MARK: 视频区域（竖屏在上方 16:9，横屏铺满整个屏幕）
 
     private func playerArea(land: Bool) -> some View {
@@ -378,9 +398,6 @@ struct PlayerBody: View {
                 }
 
                 if showControls { (land ? AnyView(landControls) : AnyView(portraitControls)).transition(.opacity) }
-                if showControls && lockBtn && !locked && panel == nil && !(land && showList) {
-                    PlayerLockButton(land: land) { locked = true }.transition(.opacity)
-                }
                 if !showControls, let cu = player.catchup {
                     // 控制栏收起时也看得出在回看 / 时移
                     VStack {

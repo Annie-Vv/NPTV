@@ -271,16 +271,19 @@ final class MPVEngine {
         position = start
         set("start", start > 1 ? String(format: "%.1f", start) : "none")
         set("speed", String(format: "%.2f", speed))
-        // 点播：预读 20 秒、最多 50 MiB（够流畅，又不过度占内存、流量和电量）
-        set("demuxer-readahead-secs", vod ? "20" : "5")
-        set("demuxer-max-bytes", vod ? "50MiB" : "32MiB")
+        // 点播：预读 20 秒、最多 50 MiB（够流畅，又不过度占内存、流量和电量）；
+        // 2.6.4：开了“256MB 大缓冲”（6GB+ 设备才显示）时点播用 256MiB/30 秒，直播保持小缓冲、起播快
+        let bigBuf = vod && UserDefaults.standard.bool(forKey: NPTV264Logic.bigBufferKey) && NPTV264Logic.bigBufferAvailable()
+        set("demuxer-readahead-secs", vod ? (bigBuf ? "30" : "20") : "5")
+        set("demuxer-max-bytes", vod ? (bigBuf ? "256MiB" : "50MiB") : "32MiB")
         set("demuxer-max-back-bytes", vod ? "16MiB" : "4MiB")
         // 点播：FFmpeg 自动重连（和 TVBox 系 IJK / FFmpeg 播放器一样），断流最多等 5 秒再重连；直播保持 2 秒
         set("stream-lavf-o", "reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=" + (vod ? "5" : "2"))
         setMuted(m)
         set("volume", "100")
-        // 2.6.2 音量均衡：只调响度（FFmpeg dynaudnorm），不选音轨；关闭时清空音频滤镜
-        set("af", normalizeAudio ? "lavfi=[dynaudnorm=f=250:g=15:m=8]" : "")
+        // 2.6.2 音量均衡 + 2.6.4 人声增强：都走 FFmpeg dynaudnorm，不能叠加两次；
+        // 人声增强开了就用人声档，关了才看音量均衡开关
+        set("af", NPTV264Logic.audioFilter(voice: NPTV264Logic.voicePreset(), normalizeAudio: normalizeAudio))
         set("hwdec", hwDecode ? "videotoolbox" : "no")
         // 分辨率上限：mpv 只能按码率选 HLS 档位，这里按常见码率近似
         let br: String
@@ -300,7 +303,41 @@ final class MPVEngine {
         set("sub-auto", "no")
         // 2.6.1 去广告后的本机播放列表（file:// 的 m3u8，片段是网络地址）：放开 FFmpeg 的协议白名单，片段才能直连原地址
         set("demuxer-lavf-o", url.lowercased().hasPrefix("file://") ? "protocol_whitelist=[file,http,https,tcp,tls,crypto,data,httpproxy]" : "")
+        // 2.6.4 画质增强（HDR 色调映射 / HDR10 EDR / Anime4K 超分）：下次起播生效，播放中不热切换
+        applyPictureSettings()
         command(["loadfile", url, "replace"])
+    }
+
+    /// 2.6.4 画质增强（设置 → 播放内核与解码 → 画质增强）：读 UserDefaults，按 mpv 官方手册的选项名设置。
+    /// vo 是 gpu-next，所以 bt.2446a / spline / st2094 都能用；glsl-shaders 加载失败时 mpv 会报错但继续播。
+    private func applyPictureSettings() {
+        let tm = NPTV264Logic.toneMapping()
+        set("tone-mapping", tm.mpv.tone)
+        set("hdr-compute-peak", tm.mpv.peak)
+        // HDR10 原生 EDR（实验）：目标屏标成 PQ + BT.2020，HDR 内容直通不经过色调映射；
+        // 关掉恢复默认。iPhone 是否真的输出 EDR 取决于 libmpv/ANGLE 层，真机验证前只能算实验。
+        for (k, v) in NPTV264Logic.hdrEDROptions(enabled: UserDefaults.standard.bool(forKey: NPTV264Logic.hdrEDRKey)) {
+            set(k, v)
+        }
+        // Anime4K 轻量化超分（MIT，bloc97/Anime4K，S 档 5 个着色器）：文件在包里，找不到就不设、不影响播放
+        if UserDefaults.standard.bool(forKey: NPTV264Logic.anime4KKey) {
+            let paths = NPTV264Logic.anime4KShaders.compactMap { MPVEngine.shaderPath($0) }
+            if paths.count == NPTV264Logic.anime4KShaders.count {
+                set("glsl-shaders", paths.joined(separator: ":"))
+            } else {
+                set("glsl-shaders", "")
+                VODLog.w("画质", "Anime4K 着色器文件缺失（找到 \(paths.count)/\(NPTV264Logic.anime4KShaders.count)），超分未生效")
+            }
+        } else {
+            set("glsl-shaders", "")
+        }
+    }
+
+    /// Anime4K 着色器在包里的位置：XcodeGen 把 TVPlayer/Resources 下的文件打进包根目录，
+    /// 也可能保留 Anime4K 子目录，两个位置都找
+    nonisolated static func shaderPath(_ name: String) -> String? {
+        if let p = Bundle.main.path(forResource: name, ofType: nil, inDirectory: "Anime4K") { return p }
+        return Bundle.main.path(forResource: name, ofType: nil)
     }
 
     /// 每次起播都重设请求头（直播不带头 = 恢复默认 UA、清空 Referer）

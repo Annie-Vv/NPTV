@@ -457,6 +457,11 @@ struct VODHomeView: View {
     @State private var needSourceNote = false
     /// 2.6.3：影视页滚动偏移（往上滑为正）：顶部区 0→120pt 内淡出收起，海报顶满
     @State private var scrollOffset: CGFloat = 0
+    /// 2.6.4：导航栏自动隐藏用的上一次滚动值 + 当前隐藏状态（只在状态变了才发通知）
+    @State private var lastScrollOffset: CGFloat = 0
+    @State private var navHidden = false
+    /// 2.6.4：顶栏“我的”点开收藏/历史/片单页
+    @State private var showMy = false
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -468,35 +473,49 @@ struct VODHomeView: View {
                     // 2.6.3：没加源时也能看豆瓣海报精选（点一部 → 提示先加源）；
                     // 豆瓣拿不到数据时精选区隐藏，只剩“添加影视源”
                     GeometryReader { geo in
-                        ScrollView {
-                            VStack(spacing: 0) {
-                                scrollOffsetReader
-                                collapsing(pageHeader)
-                                featuredBlock(width: geo.size.width, sourceTitle: nil)
-                                emptyState
-                                    .padding(.top, featured.loaded && !featured.isEmpty ? 6 : 0)
-                                    .padding(.bottom, 32)
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                VStack(spacing: 0) {
+                                    scrollOffsetReader
+                                    collapsing(discoverHeader)
+                                    featuredBlock(width: geo.size.width, sourceTitle: nil)
+                                    emptyState
+                                        .padding(.top, featured.loaded && !featured.isEmpty ? 6 : 0)
+                                        .padding(.bottom, 32)
+                                }
+                            }
+                            .coordinateSpace(name: VODHeroCarousel.space)
+                            .onPreferenceChange(VODScrollOffsetKey.self) { onScroll($0) }
+                            .onReceive(NotificationCenter.default.publisher(for: .nptvScrollToTop)) { n in
+                                if (n.object as? Int) == 4 {
+                                    withAnimation(Quiet.slide) { proxy.scrollTo("vodTop", anchor: .top) }
+                                }
                             }
                         }
-                        .coordinateSpace(name: VODHeroCarousel.space)
-                        .onPreferenceChange(VODScrollOffsetKey.self) { scrollOffset = $0 }
                     }
                     .task { await featured.load() }
                 } else if let s = vod.currentSource {
-                    // 2.6.3：整个影视页一个 ScrollView：顶部区（大标题 / 按钮 / 源条 / 分类 / 筛选）
-                    // → 海报精选 → 继续观看 → 热门电影 / 剧集 → 源内容网格；往上滑顶部区先收起淡出，
-                    // 海报再视差顶满，往下滑恢复。下拉刷新保留。
+                    // 2.6.4：整个影视页一个 ScrollView：顶栏（发现/直播/我的 + NPTV 名字）
+                    // → 海报精选 → 继续观看 → 热门电影/剧集 → 浏览区（源/分类/筛选）→ 源内容网格；
+                    // 往上滑顶栏先收起淡出，海报再视差顶满，往下滑恢复。下拉刷新保留。
                     GeometryReader { geo in
-                        ScrollView {
-                            VStack(spacing: 0) {
-                                scrollOffsetReader
-                                collapsing(headerZone(s))
-                                gridContent(s, width: geo.size.width)
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                VStack(spacing: 0) {
+                                    scrollOffsetReader
+                                    collapsing(discoverHeader)
+                                    gridContent(s, width: geo.size.width)
+                                }
+                            }
+                            .coordinateSpace(name: VODHeroCarousel.space)
+                            .refreshable { await model.refresh(s) }
+                            .onPreferenceChange(VODScrollOffsetKey.self) { onScroll($0) }
+                            .onReceive(NotificationCenter.default.publisher(for: .nptvScrollToTop)) { n in
+                                if (n.object as? Int) == 4 {
+                                    withAnimation(Quiet.slide) { proxy.scrollTo("vodTop", anchor: .top) }
+                                }
                             }
                         }
-                        .coordinateSpace(name: VODHeroCarousel.space)
-                        .refreshable { await model.refresh(s) }
-                        .onPreferenceChange(VODScrollOffsetKey.self) { scrollOffset = $0 }
                     }
                     .task { await featured.load() }
                 }
@@ -542,9 +561,14 @@ struct VODHomeView: View {
         }
     }
 
-    private func headerIcon(_ name: String) -> some View {
-        Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(.primary)
-            .frame(width: 36, height: 36).glassControl(.circle, opacity: 0.45)
+    /// 2.6.4：浏览区（源选择条 + 分类 chips + 筛选条）——以前在顶栏，现在挪到海报精选下面、
+    /// 内容网格上面，跟着内容走；顶栏只剩发现/直播/我的 + NPTV 名字。
+    private func browseControls(_ s: VODSource) -> some View {
+        VStack(spacing: 0) {
+            sourceBar(s)
+            categoryBar(s)
+        }
+        .padding(.bottom, 6)
     }
 
     /// 2.6.3：量滚动偏移（内容顶部的 minY，往上滑为正），供顶部区收起用；
@@ -555,6 +579,7 @@ struct VODHomeView: View {
                                    value: -g.frame(in: .named(VODHeroCarousel.space)).minY)
         }
         .frame(height: 0)
+        .id("vodTop")
     }
 
     /// 顶部区随滚动收起：往上滑 0→120pt 内整体淡出、轻微上移缩小；往下滑恢复。
@@ -569,24 +594,44 @@ struct VODHomeView: View {
             .allowsHitTesting(NPTV263Logic.headerCollapse(offset) < 1)
     }
 
-    private var pageHeader: some View {
-        PageHeader(title: L("影视")) {
-            HStack(spacing: 10) {
-                if model.loading && model.items.isEmpty { ProgressView() }
-                NavigationLink { VODSearchView() } label: { headerIcon("magnifyingglass") }
-                NavigationLink { VODLibraryView() } label: { headerIcon("clock.arrow.circlepath") }
-                NavigationLink { VODSourcesView() } label: { headerIcon("slider.horizontal.3") }
-                NavigationLink { VODLogView() } label: { headerIcon("doc.text.magnifyingglass") }
-            }
+    /// 2.6.4：滚动偏移进来后，除了记下来给顶栏收起用，还按方向推导航栏自动隐藏
+    /// （悬浮胶囊·自动隐藏样式时 RootView 接通知；其他样式忽略）。
+    /// 往下滚过 140pt 藏，往上滚回来或回到顶部现；只在状态变了才发通知。
+    private func onScroll(_ v: CGFloat) {
+        scrollOffset = v
+        let down = v > lastScrollOffset + 8
+        let up = v < lastScrollOffset - 8
+        lastScrollOffset = v
+        if v > 140, down, !navHidden {
+            navHidden = true
+            NotificationCenter.default.post(name: .nptvNavBarAutoHide, object: true)
+        } else if (v < 40 || up), navHidden {
+            navHidden = false
+            NotificationCenter.default.post(name: .nptvNavBarAutoHide, object: false)
         }
     }
 
-    /// 有源时的顶部区：大标题 + 源选择条 + 分类 chips + 筛选条，一起收起（功能都在，只是视觉收起）
-    private func headerZone(_ s: VODSource) -> some View {
-        VStack(spacing: 0) {
-            pageHeader
-            sourceBar(s)
-            categoryBar(s)
+    /// 2.6.4：影视页顶栏（图 1 的排版）：发现 / 直播 / 我的大字 + 右边 NPTV 名字。
+    /// 发现是当前页；直播切到直播标签；我的打开收藏/历史/片单页。
+    /// 顶栏不再放 4 个圆形按钮、源条、分类 chips、筛选条（2.6.3 的样子用户说不对）：
+    /// 搜索走底部胶囊旁的搜索圆钮，历史/收藏走“我的”，源/分类/筛选在海报下面的浏览区。
+    private var discoverHeader: some View {
+        DiscoverHeader(
+            onLive: { NotificationCenter.default.post(name: .nptvSwitchTab, object: 0) },
+            onMy: { showMy = true }
+        )
+        .sheet(isPresented: $showMy) {
+            NavigationView {
+                VODLibraryView()
+                    .environmentObject(vod)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .navigationBarLeading) {
+                            Button(L("关闭")) { showMy = false }
+                        }
+                    }
+            }
+            .navigationViewStyle(StackNavigationViewStyle())
         }
     }
 
@@ -745,6 +790,7 @@ struct VODHomeView: View {
                     .padding(.bottom, 4)
             }
             if model.top.isEmpty, !continueList.isEmpty { continueRow.revealOnAppear() }
+            browseControls(s)
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(model.shownItems) { it in
                     NavigationLink { VODDetailView(item: it) } label: { PosterCard(item: it) }

@@ -110,6 +110,9 @@ struct PlayerLockOverlay: View {
 }
 
 /// 控制栏显示时左侧中间的“锁”按钮
+/// 2.6.4：按钮自己再挂一个高优先级点按 + 明确的点按区域——就算底下手势层抢触摸，锁也一定能点上；
+/// 和 Button 动作一样都是 action，幂等。真正的结构修复在播放页：按钮已经挪到最外层 ZStack，
+/// 不在手势层的子树里（见 VODPlayerScreen / PlayerScreen 的 lockButtonOverlay）。
 struct PlayerLockButton: View {
     var land: Bool
     let action: () -> Void
@@ -123,6 +126,8 @@ struct PlayerLockButton: View {
                     .glassControl(.circle, opacity: 0.45)
             }
             .buttonStyle(PressStyle())
+            .contentShape(Rectangle())
+            .highPriorityGesture(TapGesture().onEnded { action() })
             .accessibilityLabel(L("锁定屏幕"))
             .padding(.leading, land ? max(PlayerBody.inset.left, 24) + 8 : 12)
             Spacer()

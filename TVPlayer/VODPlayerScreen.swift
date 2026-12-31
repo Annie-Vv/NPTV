@@ -207,6 +207,7 @@ final class VODPlayback: ObservableObject, Identifiable {
                     guard !Task.isCancelled, !self.closed, self.episode == e, self.line == curLine else { return }
                     switch hr {
                     case .ok(let plan):
+                        p.adSource = flag
                         p.updateAds(plan.ads, for: m.url)
                         self.race(episode: e, line: curLine, own: plan.segment(at: start), headers: m.headers, start: start)
                     case .bad(let why):
@@ -266,6 +267,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         guard let p = player else { return }
         switch r {
         case .ok(let plan):
+            p.adSource = flag
             p.play(plan.playURL, title: title, subtitle: sub, start: start, headers: m.headers, verified: true,
                    fallback: plan.playURL != m.url ? m : nil, ads: plan.ads, clean: plan.clean)
             // 续播位置是去广告后的时间轴：找片段时换回原列表的时间
@@ -881,6 +883,12 @@ struct VODPlayerScreen: View {
                         .ignoresSafeArea()
                         .transition(.opacity)
                 }
+                // 2.6.4 画面锁按钮：最外层最上层（见 lockButtonOverlay 的注释：以前在 playerArea 里点不上）
+                if NPTV264Logic.lockButtonVisible(controls: controls, lockBtn: lockBtn, locked: locked,
+                                                  panelOpen: panel != nil, showEpisodes: showEpisodes) {
+                    lockButtonOverlay(land: land, boxH: boxH)
+                        .transition(.opacity)
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -986,13 +994,27 @@ struct VODPlayerScreen: View {
                     .transition(.opacity)
                 }
                 if controls { overlay.transition(.opacity) }
-                if controls && lockBtn && !locked && panel == nil && !showEpisodes {
-                    PlayerLockButton(land: land) { locked = true }.transition(.opacity)
-                }
                 if let h = hud { hudView(h.icon, h.value, h.text) }
                 if let r = player.holdRate { holdHUD(r) }
                 VStack { CaptureRecordingBadge(session: capture).padding(.top, land ? 54 : 46); Spacer() }
             }
+    }
+
+    /// 2.6.4 画面锁按钮（放在播放页最外层 ZStack 的最上层，和 PlayerLockOverlay 同级）：
+    /// 2.6.3 真机锁不上：按钮以前放在 playerArea 的 ZStack 里，底下那层 Color.black.opacity(0.001)
+    /// 挂着 minimumDistance: 0 的 DragGesture，点按一落下它就先认出来并取消了 Button 的触摸，
+    /// 锁永远点不上（用户录屏：点了锁，控制层只是淡出又出来，锁还是开着）。
+    /// 现在按钮不在手势层的子树里，手势认领不到它的点按；位置按播放区坐标算，
+    /// 竖屏贴着 16:9 框左中，横屏贴着整屏左中，不超出播放框。
+    /// 只在控制层出现时显示，3.5 秒后随控制层一起消失（和以前一致）。
+    private func lockButtonOverlay(land: Bool, boxH: CGFloat) -> some View {
+        VStack {
+            Spacer()
+            PlayerLockButton(land: land) { locked = true }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: boxH)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
     }
 
     // MARK: 画面比例（和直播 PlayerScreen 完全同一套规则）
