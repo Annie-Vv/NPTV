@@ -69,11 +69,12 @@ enum NPTV263Logic {
     static let defaultTab = TabID.vod
     static let tabOrder: [TabID] = [.vod, .live, .config, .settings, .search]
 
-    /// 深链 nptv://<host> 应该切到哪个标签（nil = 不切）
+    /// 深链 nptv://<host> 应该切到哪个标签（nil = 不切；import 用弹窗不切）
     static func tab(forLink host: String) -> TabID? {
         switch host.lowercased() {
         case "play", "group": return .live
         case "vod": return .vod
+        case "import": return .config
         default: return nil
         }
     }

@@ -448,6 +448,7 @@ struct VODHomeView: View {
     @State private var showSourcePicker = false
     /// 2.5.0：豆瓣热门 / 外部（Siri、链接）打开的搜索
     @State private var searchQuery: VODSearchQuery?
+    @State private var needSourceNote = false
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -466,10 +467,18 @@ struct VODHomeView: View {
                         }
                     }
                     if vod.enabledSources.isEmpty {
-                        Spacer()
-                        emptyState
-                        Spacer()
-                        Spacer()
+                        // 2.6.3：没加源时也能看豆瓣海报精选（点一部 → 提示先加源）；
+                        // 豆瓣拿不到数据时精选区隐藏，只剩“添加影视源”
+                        GeometryReader { geo in
+                            ScrollView {
+                                featuredBlock(width: geo.size.width, sourceTitle: nil)
+                                emptyState
+                                    .padding(.top, featured.loaded && !featured.isEmpty ? 6 : 0)
+                                    .padding(.bottom, 32)
+                            }
+                            .coordinateSpace(name: VODHeroCarousel.space)
+                        }
+                        .task { await featured.load() }
                     } else if let s = vod.currentSource {
                         sourceBar(s)
                         categoryBar(s)
@@ -478,6 +487,12 @@ struct VODHomeView: View {
                 }
             }
             .navigationBarHidden(true)
+            .alert(L("先添加影视源"), isPresented: $needSourceNote) {
+                Button(L("添加影视源")) { showAdd = true }
+                Button(L("取消"), role: .cancel) {}
+            } message: {
+                Text(L("点了豆瓣热门，但还没加影视源。加一个苹果CMS / TVBox 配置里的 CMS 站点，就能直接搜同名片子看。"))
+            }
             .sheet(isPresented: $showImport) { VODImportView().environmentObject(vod).environmentObject(store) }
             .sheet(isPresented: $showAdd) { VODSourceEditView(source: nil).environmentObject(vod).environmentObject(store) }
             .sheet(item: $searchQuery) { q in
@@ -521,10 +536,10 @@ struct VODHomeView: View {
         VStack(spacing: 14) {
             Image(systemName: "film.stack")
                 .font(.system(size: 42, weight: .semibold))
-                .foregroundStyle(LinearGradient(colors: [Color(red: 1, green: 0.25, blue: 0.35), Color(red: 0.55, green: 0.35, blue: 1)],
-                                                startPoint: .topLeading, endPoint: .bottomTrailing))
+                .foregroundColor(.secondary)
                 .frame(width: 96, height: 96)
-                .glassBG(.circle)
+                .background(Circle().fill(Color.primary.opacity(0.06)))
+                .overlay(Circle().stroke(Color.primary.opacity(0.1), lineWidth: 0.5))
             Text(vod.sources.isEmpty ? L("还没有影视源") : L("影视源都已停用")).font(.title3.weight(.bold))
             Text(L("添加苹果CMS（v10）JSON / XML 采集接口，或导入 TVBox 配置里的 CMS 站点。"))
                 .font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
@@ -540,12 +555,11 @@ struct VODHomeView: View {
     private func pill(_ t: String, _ icon: String, filled: Bool) -> some View {
         Label(t, systemImage: icon)
             .font(.subheadline.weight(.semibold))
-            .foregroundColor(filled ? .white : .primary)
+            .foregroundColor(filled ? Color(uiColor: .systemBackground) : .primary)
             .padding(.horizontal, 16).padding(.vertical, 11)
             .background(Group {
                 if filled {
-                    Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.27, blue: 0.38), Color(red: 0.85, green: 0.15, blue: 0.45)],
-                                                  startPoint: .leading, endPoint: .trailing))
+                    Capsule().fill(Color.primary.opacity(0.85))
                 } else {
                     Color.clear.glassBG(.capsule)
                 }
@@ -667,25 +681,11 @@ struct VODHomeView: View {
     private func grid(_ s: VODSource) -> some View {
         GeometryReader { geo in
         ScrollView {
-            // 2.6.3：最上面海报精选大海报轮播，往下是继续观看、热门电影、热门剧集（豆瓣，点一部 = 快速搜索同名）；
-            // 豆瓣拿不到数据时整块不显示
-            let showFeatured = model.top.isEmpty && featured.loaded && !featured.isEmpty
-            if showFeatured, !featured.heroes.isEmpty {
-                VODHeroCarousel(model: featured, onPick: pickDouban, width: geo.size.width)
-                    .padding(.bottom, 18)
+            if model.top.isEmpty {
+                featuredBlock(width: geo.size.width, sourceTitle: s.name)
+                    .padding(.bottom, 4)
             }
             if model.top.isEmpty, !continueList.isEmpty { continueRow.revealOnAppear() }
-            if showFeatured {
-                VODHotRows(model: featured, onPick: pickDouban)
-                    .padding(.top, 6)
-                    .padding(.bottom, 22)
-                HStack {
-                    Text(s.name).font(.title3.weight(.semibold)).lineLimit(1)
-                    Spacer()
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 4)
-            }
             LazyVGrid(columns: columns, spacing: 16) {
                 ForEach(model.shownItems) { it in
                     NavigationLink { VODDetailView(item: it) } label: { PosterCard(item: it) }
@@ -710,7 +710,30 @@ struct VODHomeView: View {
         .task { await featured.load() }
     }
 
+    /// 2.6.3：海报精选 + 热门电影/剧集（豆瓣数据，点一部 = 快速搜索同名；没加源时点也搜不到，会先提示加源）；
+    /// 豆瓣拿不到数据时整块不显示。grid 里和“没加源”的空状态共用这一块
+    private func featuredBlock(width: CGFloat, sourceTitle: String?) -> some View {
+        Group {
+            if featured.loaded && !featured.isEmpty, !featured.heroes.isEmpty {
+                VODHeroCarousel(model: featured, onPick: pickDouban, width: width)
+                    .padding(.bottom, 18)
+                VODHotRows(model: featured, onPick: pickDouban)
+                    .padding(.top, 6)
+                    .padding(.bottom, 22)
+                if let t = sourceTitle {
+                    HStack {
+                        Text(t).font(.title3.weight(.semibold)).lineLimit(1)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 4)
+                }
+            }
+        }
+    }
+
     private func pickDouban(_ title: String) {
+        if vod.enabledSources.isEmpty { needSourceNote = true; return }
         searchQuery = VODSearchQuery(text: title, scope: .quick)
     }
 

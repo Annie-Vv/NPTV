@@ -223,12 +223,12 @@ struct RootView: View {
         switch url.host?.lowercased() ?? "" {
         case "play":
             guard let n = DeepLink.param(url, "name"), !n.isEmpty else { return }
-            withAnimation { tab = 0 }
+            if let t = NPTV263Logic.tab(forLink: "play") { withAnimation { tab = t.rawValue } }
             if store.channels.isEmpty { pendingPlay = n } else { playByName(n) }
         case "group":
             guard let g = DeepLink.param(url, "name"), !g.isEmpty else { return }
             if playing != nil { playing = nil }
-            withAnimation { tab = 0 }
+            if let t = NPTV263Logic.tab(forLink: "group") { withAnimation { tab = t.rawValue } }
             store.requestedGroup = g
         case "import":
             guard let u = DeepLink.param(url, "url")?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -237,7 +237,7 @@ struct RootView: View {
         case "vod":
             let wd = DeepLink.param(url, "wd") ?? DeepLink.param(url, "q") ?? ""
             if playing != nil { playing = nil }
-            withAnimation { tab = 4 }
+            if let t = NPTV263Logic.tab(forLink: "vod") { withAnimation { tab = t.rawValue } }
             guard !wd.isEmpty else { return }
             // 等影视页出现后再发
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
