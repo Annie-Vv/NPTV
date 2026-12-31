@@ -79,6 +79,19 @@ enum NPTV263Logic {
         }
     }
 
+    // MARK: 影视首页顶部区随滚动收起
+
+    /// 顶部区收起进度：往上滑 0→120pt 映射到 0→1；下拉回弹（负值）不收起，滑过 120pt 保持收起
+    static func headerCollapse(_ offset: Double) -> Double {
+        min(max(offset / 120, 0), 1)
+    }
+    /// 收起时顶部区透明度 1→0
+    static func headerOpacity(_ offset: Double) -> Double { 1 - headerCollapse(offset) }
+    /// 收起时顶部区轻微上移，最多 -20pt
+    static func headerOffsetY(_ offset: Double) -> Double { -20 * headerCollapse(offset) }
+    /// 收起时顶部区轻微缩小，最多 0.98
+    static func headerScale(_ offset: Double) -> Double { 1 - 0.02 * headerCollapse(offset) }
+
     // MARK: 画面锁
 
     enum PlayerAction: CaseIterable {
