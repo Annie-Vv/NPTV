@@ -135,10 +135,6 @@ struct RootView: View {
                     handleLink(u)
                 }
             }
-            // 2.6.4：影视页顶栏“发现/直播/我的”里的“直播”切到直播标签（VODHomeView 里发的通知）
-            .onReceive(NotificationCenter.default.publisher(for: .nptvSwitchTab)) { n in
-                if let t = n.object as? Int { withAnimation { tab = t } }
-            }
             // 订阅定时自动刷新：前台每 30 分钟看一次是否到时间
             .task {
                 while !Task.isCancelled {
