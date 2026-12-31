@@ -108,7 +108,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 没填时用播放地址的 host 兜底
     var adSource = ""
     private var adSourceLabel: String {
-        adSource.isEmpty ? (URL(string: url)?.host ?? "") : adSource
+        adSource.isEmpty ? (url.flatMap { URL(string: $0)?.host } ?? "") : adSource
     }
     /// 2.6.1 无缝去广告：删掉广告片段后的播放列表（只对 cleanFor 这个地址有效）。
     /// VLC / MPV / KSPlayer 播本机列表、系统内核经 resourceLoader 取改写后的列表；AetherEngine 仍按时间段跳过
