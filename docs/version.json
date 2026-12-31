@@ -1,14 +1,14 @@
 {
-  "version": "2.6.1",
-  "build": 86,
-  "minBuild": 86,
+  "version": "2.6.2",
+  "build": 87,
+  "minBuild": 87,
   "force": true,
-  "notes": "• Merge v2.6.1: NPTV 2.6.1 (86)",
+  "notes": "• Merge v2.6.2: NPTV 2.6.2 (87)",
   "url": "https://github.com/Annie-Vv/NPTV/releases/latest",
-  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-98/NPTV-unsigned.ipa",
-  "size": 50566416,
-  "sha256": "7893bbc4dfd630d95d5f4e0d259c33e7d11e946b47b7e7b7a762dd5db743c70b",
+  "ipa": "https://github.com/Annie-Vv/NPTV/releases/download/build-99/NPTV-unsigned.ipa",
+  "size": 54252639,
+  "sha256": "67bc7ab209667d0a42299e6d6db0c29668dda4f41b12eb31da87305c595b2b36",
   "mirrors": [],
-  "seq": 1798656840,
+  "seq": 1798678017,
   "date": "2026-12-31"
 }
