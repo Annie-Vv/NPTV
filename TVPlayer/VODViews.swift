@@ -435,6 +435,12 @@ enum VODErrorText {
 
 // MARK: 影视首页
 
+/// 2.6.3：影视页滚动偏移（内容顶部 minY 的相反数，往上滑为正），驱动顶部区收起
+private struct VODScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct VODHomeView: View {
     @EnvironmentObject var vod: VODStore
     @EnvironmentObject var store: Store
@@ -449,6 +455,8 @@ struct VODHomeView: View {
     /// 2.5.0：豆瓣热门 / 外部（Siri、链接）打开的搜索
     @State private var searchQuery: VODSearchQuery?
     @State private var needSourceNote = false
+    /// 2.6.3：影视页滚动偏移（往上滑为正）：顶部区 0→120pt 内淡出收起，海报顶满
+    @State private var scrollOffset: CGFloat = 0
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -456,34 +464,41 @@ struct VODHomeView: View {
         NavigationView {
             ZStack {
                 AppBackground()
-                VStack(spacing: 0) {
-                    PageHeader(title: L("影视")) {
-                        HStack(spacing: 10) {
-                            if model.loading && model.items.isEmpty { ProgressView() }
-                            NavigationLink { VODSearchView() } label: { headerIcon("magnifyingglass") }
-                            NavigationLink { VODLibraryView() } label: { headerIcon("clock.arrow.circlepath") }
-                            NavigationLink { VODSourcesView() } label: { headerIcon("slider.horizontal.3") }
-                            NavigationLink { VODLogView() } label: { headerIcon("doc.text.magnifyingglass") }
-                        }
-                    }
-                    if vod.enabledSources.isEmpty {
-                        // 2.6.3：没加源时也能看豆瓣海报精选（点一部 → 提示先加源）；
-                        // 豆瓣拿不到数据时精选区隐藏，只剩“添加影视源”
-                        GeometryReader { geo in
-                            ScrollView {
+                if vod.enabledSources.isEmpty {
+                    // 2.6.3：没加源时也能看豆瓣海报精选（点一部 → 提示先加源）；
+                    // 豆瓣拿不到数据时精选区隐藏，只剩“添加影视源”
+                    GeometryReader { geo in
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                scrollOffsetReader
+                                collapsing(pageHeader)
                                 featuredBlock(width: geo.size.width, sourceTitle: nil)
                                 emptyState
                                     .padding(.top, featured.loaded && !featured.isEmpty ? 6 : 0)
                                     .padding(.bottom, 32)
                             }
-                            .coordinateSpace(name: VODHeroCarousel.space)
                         }
-                        .task { await featured.load() }
-                    } else if let s = vod.currentSource {
-                        sourceBar(s)
-                        categoryBar(s)
-                        grid(s)
+                        .coordinateSpace(name: VODHeroCarousel.space)
+                        .onPreferenceChange(VODScrollOffsetKey.self) { scrollOffset = $0 }
                     }
+                    .task { await featured.load() }
+                } else if let s = vod.currentSource {
+                    // 2.6.3：整个影视页一个 ScrollView：顶部区（大标题 / 按钮 / 源条 / 分类 / 筛选）
+                    // → 海报精选 → 继续观看 → 热门电影 / 剧集 → 源内容网格；往上滑顶部区先收起淡出，
+                    // 海报再视差顶满，往下滑恢复。下拉刷新保留。
+                    GeometryReader { geo in
+                        ScrollView {
+                            VStack(spacing: 0) {
+                                scrollOffsetReader
+                                collapsing(headerZone(s))
+                                gridContent(s, width: geo.size.width)
+                            }
+                        }
+                        .coordinateSpace(name: VODHeroCarousel.space)
+                        .refreshable { await model.refresh(s) }
+                        .onPreferenceChange(VODScrollOffsetKey.self) { scrollOffset = $0 }
+                    }
+                    .task { await featured.load() }
                 }
             }
             .navigationBarHidden(true)
@@ -530,6 +545,49 @@ struct VODHomeView: View {
     private func headerIcon(_ name: String) -> some View {
         Image(systemName: name).font(.system(size: 16, weight: .semibold)).foregroundColor(.primary)
             .frame(width: 36, height: 36).glassControl(.circle, opacity: 0.45)
+    }
+
+    /// 2.6.3：量滚动偏移（内容顶部的 minY，往上滑为正），供顶部区收起用；
+    /// 放在 ScrollView 内容最前面、零高度，不占地方、不参与布局
+    private var scrollOffsetReader: some View {
+        GeometryReader { g in
+            Color.clear.preference(key: VODScrollOffsetKey.self,
+                                   value: -g.frame(in: .named(VODHeroCarousel.space)).minY)
+        }
+        .frame(height: 0)
+    }
+
+    /// 顶部区随滚动收起：往上滑 0→120pt 内整体淡出、轻微上移缩小；往下滑恢复。
+    /// 滚动直接驱动数值，不加动画（加动画会滞后）；减弱动态效果时不收起；
+    /// 完全收起后不接手势，免得透明的按钮挡住海报。
+    private func collapsing<Content: View>(_ content: Content) -> some View {
+        let offset = Quiet.reduceMotion ? 0 : Double(scrollOffset)
+        return content
+            .opacity(NPTV263Logic.headerOpacity(offset))
+            .offset(y: CGFloat(NPTV263Logic.headerOffsetY(offset)))
+            .scaleEffect(CGFloat(NPTV263Logic.headerScale(offset)), anchor: .top)
+            .allowsHitTesting(NPTV263Logic.headerCollapse(offset) < 1)
+    }
+
+    private var pageHeader: some View {
+        PageHeader(title: L("影视")) {
+            HStack(spacing: 10) {
+                if model.loading && model.items.isEmpty { ProgressView() }
+                NavigationLink { VODSearchView() } label: { headerIcon("magnifyingglass") }
+                NavigationLink { VODLibraryView() } label: { headerIcon("clock.arrow.circlepath") }
+                NavigationLink { VODSourcesView() } label: { headerIcon("slider.horizontal.3") }
+                NavigationLink { VODLogView() } label: { headerIcon("doc.text.magnifyingglass") }
+            }
+        }
+    }
+
+    /// 有源时的顶部区：大标题 + 源选择条 + 分类 chips + 筛选条，一起收起（功能都在，只是视觉收起）
+    private func headerZone(_ s: VODSource) -> some View {
+        VStack(spacing: 0) {
+            pageHeader
+            sourceBar(s)
+            categoryBar(s)
+        }
     }
 
     private var emptyState: some View {
@@ -678,11 +736,12 @@ struct VODHomeView: View {
         }
     }
 
-    private func grid(_ s: VODSource) -> some View {
-        GeometryReader { geo in
-        ScrollView {
+    /// 2.6.3：源内容区（海报精选 → 继续观看 → 源内容网格 → 底栏），放在同一个 ScrollView 里，
+    /// 不再自己套 ScrollView；顶部区收起后它自然向上顶满
+    private func gridContent(_ s: VODSource, width: CGFloat) -> some View {
+        Group {
             if model.top.isEmpty {
-                featuredBlock(width: geo.size.width, sourceTitle: s.name)
+                featuredBlock(width: width, sourceTitle: s.name)
                     .padding(.bottom, 4)
             }
             if model.top.isEmpty, !continueList.isEmpty { continueRow.revealOnAppear() }
@@ -704,10 +763,6 @@ struct VODHomeView: View {
             footer(s)
                 .padding(.bottom, 24)
         }
-        .coordinateSpace(name: VODHeroCarousel.space)
-        .refreshable { await model.refresh(s) }
-        }
-        .task { await featured.load() }
     }
 
     /// 2.6.3：海报精选 + 热门电影/剧集（豆瓣数据，点一部 = 快速搜索同名；没加源时点也搜不到，会先提示加源）；
