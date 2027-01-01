@@ -131,6 +131,16 @@ final class VODPlayback: ObservableObject, Identifiable {
         p.onPiPRestore = { [weak self] in self?.pipRestore() }
         p.onPiPClosed = { [weak self] in self?.pipClosed() }
         p.outroSeconds = VODSkip.enabled ? skip.outro : 0
+        // 2.6.11：分片测速供播放失败原因链用（首片读到没有/几毫秒）
+        p.segmentProbe = { [weak self] in self?.segmentProbeText() ?? "未测速" }
+    }
+
+    /// 2.6.11：原因链里的分片状态——本线路首片读到没有（race() 的测速结果）
+    private func segmentProbeText() -> String {
+        guard lines.count > 1 else { return "未测速（单线路）" }
+        if raceOwn.done { return raceOwn.ms.map { "首片 \($0)ms" } ?? "首片失败" }
+        if !raceReady.isEmpty { return "首片未读到（别线已读到）" }
+        return "首片未读到"
     }
 
     /// 选集 / 换线路（用户操作）：清空失败记录后起播
@@ -164,6 +174,15 @@ final class VODPlayback: ObservableObject, Identifiable {
         let curLine = line
         rememberLine()
         VODLog.i("选集", "\(item.name) · \(lineName) · \(ep.name)" + (start > 1 ? " · 上次看到 \(VODPlayer.timeText(start))" : ""))
+        // 2.6.11：选集时若已有一次起播在途，记清上一次是被取消还是被取代
+        // （18:08:22 那次重复起播：上一条线 MPV 等了 17 秒没出画面就被这次选集取代）
+        if resolving || p.active {
+            if let prev = p.inFlightSummary() {
+                VODLog.i("选集", "取代上一次起播：\(prev)，已取消")
+            } else if resolving {
+                VODLog.i("选集", "取代上一次起播：正在解析地址，已取消")
+            }
+        }
         task?.cancel()
         raceTask?.cancel()
         raceGen += 1
@@ -295,7 +314,8 @@ final class VODPlayback: ObservableObject, Identifiable {
         case .ok(let plan):
             p.adSource = flag
             p.play(plan.playURL, title: title, subtitle: sub, start: start, headers: m.headers, verified: true,
-                   fallback: plan.playURL != m.url ? m : nil, ads: plan.ads, clean: plan.clean)
+                   fallback: plan.playURL != m.url ? m : nil, ads: plan.ads, clean: plan.clean,
+                   preparse: "预解析 \(plan.segs.count) 片 · \(plan.ms)ms")
             // 续播位置是去广告后的时间轴：找片段时换回原列表的时间
             race(episode: e, line: l, own: plan.segment(at: plan.clean?.originalTime(start) ?? start), headers: m.headers, start: start)
         case .bad(let why):

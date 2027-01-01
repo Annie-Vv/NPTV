@@ -164,7 +164,9 @@ enum VODService {
             } else if e.code == .timedOut {
                 logTimeoutOnce(url, "超时（等满 \(Int(elapsed * 1000)) ms 无响应）· \(VODLog.short(url))")
             } else {
-                VODLog.e("网络", "\(e.localizedDescription)（\(e.code.rawValue)）· \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
+                // 2.6.11：-1000 改全——原始网络错误行也打重写后的文案（2.6.10 只改了抛出，
+                // 这行还打系统原话“错误的URL”）；其他错误码保持系统原话。
+                VODLog.e("网络", "\(VODLog.networkErrorText(code: e.code.rawValue, localized: e.localizedDescription)) · \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
                 if e.code == .badURL {
                     // 2.6.10：-1000 不是 URL 本身坏——ahjiuman 一案已用真实拼装代码复现：
                     // normalize/url/flipped 全链路拼出的 URL 字节干净、Linux 上同 URL 能拿到 200，

@@ -137,22 +137,23 @@ enum VODDoH {
         // fast 不判定 NXDOMAIN（要等全部端点回答才定得了，违背 fast 的初衷）——返回 noSuchDomain=false。
         if fast {
             let custom = VODConfigExtras.dohServers()
-            let found: [String] = await withTaskGroup(of: [String].self) { g in
-                for c in custom.prefix(4) { g.addTask { await queryWire(base: c.url, host: h) } }
-                for (_, base) in providers {
-                    g.addTask { await query(base: base, host: h) }
+            let found: (name: String, ips: [String])? = await withTaskGroup(of: (String, [String]).self) { g in
+                for c in custom.prefix(4) { g.addTask { (c.name, await queryWire(base: c.url, host: h)) } }
+                for (name, base) in providers {
+                    g.addTask { (name, await query(base: base, host: h)) }
                 }
-                for await ips in g {
-                    if !ips.isEmpty { g.cancelAll(); return ips }
+                for await (name, ips) in g {
+                    if !ips.isEmpty { g.cancelAll(); return (name, ips) }
                 }
-                return []
+                return nil
             }
-            if !found.isEmpty {
-                let ordered = orderPool(found, host: h)
+            if let (name, ips) = found {
+                let ordered = orderPool(ips, host: h)
                 lock.lock(); cache[h] = (ordered, Date()); lock.unlock()
+                VODLog.i("网络", "DoH 快速解析 \(h)：\(name) 胜出（\(ips.count) IP）")
                 return (ordered, false)
             }
-            return (found, false)
+            return ([], false)
         }
         // 非 fast：内置三家 + 订阅自带 DoH 服务器同一组并行查 A + AAAA，答案先进池；
         // 池非空后只等 0.4 秒补答案（grace 定时任务），不等死端点拖满单次 2.5 秒；
@@ -166,23 +167,34 @@ enum VODDoH {
         let custom = VODConfigExtras.dohServers()
         // DoH 查询任务数（grace 定时任务不计）：全答完就收口，不等 grace 定时器。
         let totalTasks = custom.prefix(4).count + providers.count
+        // 2.6.11：每家结果都记名（提供商归属），汇总成一行：谁超时、谁答了、谁首答、
+        // 切换决定（回落系统解析还是判定域名不存在），“一起超时”和“一家坏另一家顶上”能区分。
+        var providerResults: [String: String] = [:]
+        var firstAnswerName: String?
+        let providerOrder = providers.map(\.0) + custom.prefix(4).map(\.name)
         await withTaskGroup(of: FreshOutcome.self) { g in
             for c in custom.prefix(4) {
                 g.addTask {
+                    let t0 = Date()
                     let ips = await queryWire(base: c.url, host: h)
                     // wire 格式没有 Status，只能分有 IP / 无 IP：无 IP 算 1 次 unreachable（不参与 NXDOMAIN 判定）。
-                    return ips.isEmpty ? .doh(.unreachable) : .doh(.ips(ips))
+                    return ips.isEmpty ? .doh(name: c.name, ms: VODLog.ms(t0), .unreachable) : .doh(name: c.name, ms: VODLog.ms(t0), .ips(ips))
                 }
             }
-            for (_, base) in providers {
-                g.addTask { .doh(await queryOutcome(base: base, host: h)) }
+            for (name, base) in providers {
+                g.addTask {
+                    let t0 = Date()
+                    return .doh(name: name, ms: VODLog.ms(t0), await queryOutcome(base: base, host: h))
+                }
             }
             for await o in g {
                 switch o {
-                case .doh(let outcome):
+                case .doh(let name, let ms, let outcome):
                     answered += 1
+                    providerResults[name] = Self.dohProviderText(outcome, ms: ms)
                     switch outcome {
                     case .ips(let ips):
+                        if firstAnswerName == nil { firstAnswerName = name }
                         for ip in ips where !pool.contains(ip) { pool.append(ip) }
                         if !graceAdded {
                             graceAdded = true
@@ -201,30 +213,46 @@ enum VODDoH {
                 }
             }
         }
+        let parts = providerOrder.compactMap { n -> String? in
+            guard let t = providerResults[n] else { return nil }
+            return "\(n) \(t)" + (n == firstAnswerName ? "（首答）" : "")
+        }
         if !pool.isEmpty {
             let ordered = orderPool(pool, host: h)
             lock.lock(); cache[h] = (ordered, Date()); lock.unlock()
+            VODLog.i("网络", VODLog.dohSummary(host: h, parts: parts, tail: "共 \(pool.count) IP"))
             return (ordered, false)
         }
         // 无 IP：端点一致回答域名不存在（且没有任何一家不可达）→ 死域名，不回落系统解析。
         // 只要有一家不可达，就不能断定域名不存在——回落系统解析（2.6.7 的 8.5 秒 DoH 预解析
         // 就是 DoH 全灭后直接判死，没给系统解析机会）。
         if answered > 0, noSuchCount == answered, unreachableCount == 0 {
+            VODLog.i("网络", VODLog.dohSummary(host: h, parts: parts, tail: "域名不存在，不回落系统解析"))
             return ([], true)
         }
         let sys = resolveSystem(h)
         if !sys.isEmpty {
             let ordered = orderPool(sys, host: h)
             lock.lock(); cache[h] = (ordered, Date()); lock.unlock()
-            VODLog.i("网络", "DoH 全灭，回落系统解析 \(h) → \(sys.count) 个 IP")
+            VODLog.i("网络", VODLog.dohSummary(host: h, parts: parts, tail: "回落系统解析 \(sys.count) 个 IP"))
             return (ordered, false)
         }
+        VODLog.i("网络", VODLog.dohSummary(host: h, parts: parts, tail: "回落系统解析无结果"))
         return ([], false)
+    }
+
+    /// DoH 单家结果文案（2.6.11：分提供商归属）："120ms·3 IP" / "域名不存在（80ms）" / "超时/不可达（2500ms）"
+    private static func dohProviderText(_ o: VODProbeCache.DoHOutcome, ms: Int) -> String {
+        switch o {
+        case .ips(let ips): return "\(ms)ms·\(ips.count) IP"
+        case .noSuchDomain: return "域名不存在（\(ms)ms）"
+        case .unreachable: return "超时/不可达（\(ms)ms）"
+        }
     }
 
     /// resolveFresh 并行组内的结果：DoH 端点回答，或 grace 到时收口。
     private enum FreshOutcome {
-        case doh(VODProbeCache.DoHOutcome)
+        case doh(name: String, ms: Int, VODProbeCache.DoHOutcome)
         case graceExpired
     }
 
@@ -925,7 +953,8 @@ enum VODDoH {
         } catch let e as CancellationError {
             throw e
         } catch {
-            VODLog.w("网络", "DoH 加密解析取数失败（\(VODService.describe(error))），回落系统解析 \(host)")
+            // 2.6.11：失败原因已由 fetchByNameInner 按提供商记过，这里只记回落决定
+            VODLog.i("网络", "回落系统解析 \(host)")
             return try await VODService.get(url, timeout: timeout).0
         }
     }
@@ -946,13 +975,29 @@ enum VODDoH {
         // 2.6.10：DoH 解析器三家轮换（16:29 日志里单阿里端点成批超时）。
         // 只用实测可用的国内 DoH 端点（wire 格式 /dns-query；bootstrap IP 是各端点域名的实测 A 记录）。
         let resolver = nextPrivacyResolver()
+        let resolverName = privacyName(for: resolver.url)
         privacyContext.requireEncryptedNameResolution(true, fallbackResolver: .https(
             URL(string: resolver.url)!,
             serverAddresses: resolver.ips.map { NWEndpoint.hostPort(host: NWEndpoint.Host($0), port: 443) }))
         let conn = makeConnectionByName(host: host, port: port, scheme: scheme, privacyContext: privacyContext)
-        let d = try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: nil, poolKey: key)
-        VODLog.i("网络", "DoH 加密解析胜出 \(host)（\(scheme)，按域名直连）")
-        return d
+        do {
+            let d = try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: nil, poolKey: key)
+            VODLog.i("网络", "DoH 加密解析胜出 \(host)（\(scheme)，按域名直连 · \(resolverName)）")
+            return d
+        } catch {
+            // 2.6.11：失败按提供商记（哪家解析器取数失败），取消不记；回落决定由 fetchByName 记
+            if error is CancellationError { throw error }
+            VODLog.w("网络", "DoH 加密解析取数失败（\(resolverName)：\(VODService.describe(error))）")
+            throw error
+        }
+    }
+
+    /// PrivacyContext 轮换解析器 URL → 提供商名（2.6.11：分提供商归属）
+    private static func privacyName(for urlString: String) -> String {
+        if urlString.contains("alidns") { return "阿里" }
+        if urlString.contains("doh.pub") { return "腾讯" }
+        if urlString.contains("360.cn") { return "360" }
+        return "订阅"
     }
 
     /// 2.6.10：PrivacyContext 的 DoH 解析器轮换表（wire 格式 /dns-query）：
@@ -993,35 +1038,83 @@ enum VODDoH {
         let remembered = VODProbeCache.Store.shared.goodIP(forHost: host)
         var candidates = Array(ips.filter { cooled[$0] == nil }.prefix(6))
         if candidates.isEmpty { candidates = Array(ips.prefix(3)) }
-        return try await withThrowingTaskGroup(of: Result<(Data, String), Error>.self) { g in
+        // 2.6.11：竞速明细——每个 IP 的尝试结果都记下来，胜出/全部失败时记一行汇总
+        // （一行一个 host：IP、v4/v6、结果、延迟、胜出者、是否用了记住的好 IP），
+        // 不刷屏；失败被吞掉的腿不再无声。
+        struct IPRaceResult { let ip: String; let ms: Int; let data: Data?; let error: Error? }
+        var lastError: Error = VODError.timeout
+        var outcomes: [IPRaceResult] = []
+        let winner: (data: Data, ip: String)? = await withTaskGroup(of: IPRaceResult.self) { g in
             for (i, ip) in candidates.enumerated() {
                 g.addTask {
+                    let t0 = Date()
                     do {
                         if i > 0 { try await Task.sleep(nanoseconds: UInt64(i) * 250_000_000) }
                         let d = try await attempt(url: url, host: host, ip: ip, timeout: timeout, ua: ua)
-                        return .success((d, ip))
+                        return IPRaceResult(ip: ip, ms: VODLog.ms(t0), data: d, error: nil)
                     } catch {
                         lock.lock(); ipCooldown[ip] = Date(); lock.unlock()
                         // 记下的 IP 又不通了就清掉（下次重新按解析顺序试，不钉死 IP）
                         if ip == remembered { VODProbeCache.Store.shared.clearGoodIP(host: host) }
-                        return .failure(error)
+                        return IPRaceResult(ip: ip, ms: VODLog.ms(t0), data: nil, error: error)
                     }
                 }
             }
-            var lastError: Error = VODError.timeout
-            for try await r in g {
-                switch r {
-                case .success(let (d, ip)):
+            for await r in g {
+                outcomes.append(r)
+                if let d = r.data {
                     // 赢家记下来：下次解析排序时提到队首（持久化 24 小时）
-                    VODProbeCache.Store.shared.recordGoodIP(host: host, ip: ip)
+                    VODProbeCache.Store.shared.recordGoodIP(host: host, ip: r.ip)
                     g.cancelAll()
-                    return d
-                case .failure(let e):
-                    lastError = e
+                    return (d, r.ip)
                 }
+                lastError = r.error ?? VODError.timeout
             }
-            throw lastError
+            return nil
         }
+        // 汇总行：已出结果的腿按候选顺序排，没跑完的腿记“未试”
+        let results: [(ip: String, v6: Bool, result: String, ms: Int?)] = candidates.map { ip in
+            if let o = outcomes.first(where: { $0.ip == ip }) {
+                return (ip: ip, v6: ip.contains(":"), result: o.data != nil ? "通" : ipFailureText(o.error), ms: o.ms)
+            }
+            return (ip: ip, v6: ip.contains(":"), result: "未试", ms: nil)
+        }
+        if let w = winner {
+            VODLog.i("网络", VODLog.multiIPLine(host: host, results: results, winner: w.ip, remembered: remembered))
+            return w.data
+        }
+        VODLog.w("网络", VODLog.multiIPLine(host: host, results: results, winner: nil, remembered: remembered))
+        throw lastError
+    }
+
+    /// 多 IP 竞速里单个 IP 的失败文案（2.6.11：逐 IP 结果）：超时 / 拒绝 / TLS 失败 / 取消 / 失败
+    private static func ipFailureText(_ e: Error?) -> String {
+        guard let e else { return "失败" }
+        if e is CancellationError { return "取消" }
+        if let v = e as? VODError {
+            switch v {
+            case .timeout: return "超时"
+            case .tls: return "TLS 失败"
+            case .network(let m):
+                return (m.contains("拒绝") || m.contains("refused")) ? "拒绝" : "失败"
+            default: return "失败"
+            }
+        }
+        if let u = e as? URLError {
+            switch u.code {
+            case .timedOut: return "超时"
+            case .cannotConnectToHost: return "拒绝"
+            case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate,
+                 .serverCertificateHasUnknownRoot, .serverCertificateNotYetValid: return "TLS 失败"
+            case .cancelled: return "取消"
+            default: return "失败"
+            }
+        }
+        let d = String(describing: e)
+        if d.contains("timed out") || d.contains("Timeout") { return "超时" }
+        if d.contains("refused") { return "拒绝" }
+        if d.contains("TLS") || d.contains("certificate") { return "TLS 失败" }
+        return "失败"
     }
 
     private static func attempt(url: URL, host: String, ip: String, timeout: TimeInterval, ua: String?) async throws -> Data {
@@ -1038,7 +1131,7 @@ enum VODDoH {
         }
         let conn = makeConnection(host: host, ip: ip, port: port, scheme: scheme)
         let d = try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: ua, poolKey: key)
-        VODLog.i("网络", "DoH-IP 胜出 \(host) → \(ip)（\(scheme)）")
+        // 2.6.11：胜出由 fetch() 的竞速汇总行记（带逐 IP 结果），这里不再单记
         return d
     }
 

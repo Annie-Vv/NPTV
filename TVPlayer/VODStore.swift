@@ -125,12 +125,13 @@ final class VODStore: ObservableObject {
             let info = n.userInfo ?? [:]
             MainActor.assumeIsolated { self?.applyFix(info) }
         }
-        // 进后台 / 退出：把去抖中的数据立刻写盘
-        for name in [UIApplication.didEnterBackgroundNotification, UIApplication.willTerminateNotification] {
-            lifeObservers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.flushNow() }
-            })
-        }
+        // 进后台 / 退出：把去抖中的数据立刻写盘，并记会话标记（2.6.11：下次启动可判断上次是否正常结束）
+        lifeObservers.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushNow(); VODLog.markBackgrounded() }
+        })
+        lifeObservers.append(NotificationCenter.default.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushNow(); VODLog.markCleanExit() }
+        })
         lifeObservers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncDueConfigs() }
         })
@@ -362,6 +363,8 @@ final class VODStore: ObservableObject {
             }
         }
         guard !toPing.isEmpty else { return }
+        // 2.6.11：检测运行记触发来源（自动后台）与结果数；手动一键检测在 checkAll 里记
+        VODLog.i("检测", "后台刷新延迟：\(toPing.count) 个源过期/未测（自动，不阻塞界面）")
         for s in toPing { testing.insert(s.id) }
         Task {
             var idx = 0
@@ -632,10 +635,15 @@ final class VODStore: ObservableObject {
 
     /// 删除检测失败的源（界面先弹确认框）
     func removeDeadSources() {
-        let ids = Set(deadSources.map { $0.id })
-        guard !ids.isEmpty else { return }
-        VODLog.i("影视源", "删除 \(ids.count) 个失效源")
-        removeSources(ids: ids)
+        let dead = deadSources
+        guard !dead.isEmpty else { return }
+        // 2.6.11：不只记总数，每个被删的源记一行名字 + 失败证据
+        for s in dead {
+            let msg = status[s.id]?.message ?? ""
+            VODLog.i("影视源", "删除失效源：\(s.name)（\(msg.isEmpty ? "检测失败" : Self.reasonKey(msg))）")
+        }
+        VODLog.i("影视源", "删除 \(dead.count) 个失效源")
+        removeSources(ids: Set(dead.map { $0.id }))
     }
 
     // MARK: 解析接口

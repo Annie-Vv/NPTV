@@ -101,6 +101,10 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     private var headers: [String: String] = [:]
     /// 地址已通过预检（日志用）
     private var verified = false
+    /// 2.6.11：这次起播的预解析摘要（“预解析 N 片 · Xms”，playHLS 传；原因链里记“列表拉到了吗”）
+    private var playPreparse: String?
+    /// 2.6.11：分片测速由界面层注入（首片读到没有/几毫秒）；没注入就是“未测速”
+    var segmentProbe: (() -> String)?
     /// 播的是预解析选好画质的子列表时，原始地址（所有内核都失败时改播原地址再试一遍）
     private var fallback: VODPlayable?
     /// 插播广告时间段（预解析得到）和已经跳过的
@@ -238,7 +242,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     /// 播放一个地址。start：从第几秒开始（续播）
     func play(_ s: String, title t: String, subtitle sub: String, start: Double,
               headers h: [String: String] = [:], verified v: Bool = false,
-              fallback fb: VODPlayable? = nil, ads a: [VODAdRange] = [], clean cl: VODCleanList? = nil, only: Core? = nil) {
+              fallback fb: VODPlayable? = nil, ads a: [VODAdRange] = [], clean cl: VODCleanList? = nil, only: Core? = nil,
+              preparse pp: String? = nil) {
         stopLive?()
         outroFired = false
         sleptStop = false
@@ -246,6 +251,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         headers = h
         verified = v
         fallback = fb
+        playPreparse = pp
         // 2.6.1：有删掉广告的列表时，续播位置按改写后的时间轴（进度条 / 时长 / 续播都不含广告）
         clean = VODHLS.skipAds ? cl : nil
         cleanFor = clean != nil ? s : nil
@@ -1008,7 +1014,13 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         if !played {
             // 没起播：15 秒（和 ExoPlayer / IJK 加载重试的总时长相当，内核自己的重连在这期间进行）后换下一条线路
             let limit: Double = 15
-            if since > limit { engineFailed("\(Int(limit)) 秒没起播"); return }
+            if since > limit {
+                // 2.6.11：失败行后面跟一行原因链（列表/分片/内核错误/各阶段耗时/已试内核），
+                // 15 秒没起播到底卡在哪一步能从日志定
+                logStartFailureChain()
+                engineFailed("\(Int(limit)) 秒没起播")
+                return
+            }
         } else {
             // 有声音没画面：换内核（后台不判断；纯音频文件不会走到这里，因为别的内核也没画面时最后会停在最后一个内核）
             // 从开始出进度算 8 秒（续播时有的内核先出声音、跳转后几秒才出画面，不从起播算，免得误判）
@@ -1080,6 +1092,42 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         } else if !isPlaying {
             setPlaying(true)
         }
+    }
+
+    /// 2.6.11：15 秒没起播时的原因链——列表拉到了吗、分片拉到没有、内核最后一条错误原文、
+    /// 各阶段耗时、已试内核。分片测速由界面层注入（segmentProbe），没注入就是“未测速”。
+    private func logStartFailureChain() {
+        let list: String
+        if let pp = playPreparse { list = "已预解析（\(pp)）" }
+        else if verified { list = "已预检，未预解析" }
+        else { list = "未预解析/未预检，内核现拉" }
+        let seg = segmentProbe?() ?? "未测速"
+        let tapMs = tapAt.map { Int(Date().timeIntervalSince($0) * 1000) } ?? -1
+        let triedNames = tried.map { Self.coreName($0) }.joined(separator: "→")
+        VODLog.w("起播", VODLog.startFailureChain(
+            title: title, line: subtitle, core: Self.coreName(core), list: list, segment: seg,
+            engineError: engineLastErrorText(), tapToKernelMs: tapMs,
+            waitSecs: Date().timeIntervalSince(startedAt), tried: triedNames))
+    }
+
+    /// 当前内核最后一条错误原文（MPV 有，系统内核取 AVPlayerItem 的错误，其余内核不暴露，记“无”）
+    private func engineLastErrorText() -> String {
+        switch core {
+        case .mpv:
+            let t = MPVEngine.existing?.lastErrorText ?? ""
+            return t.isEmpty ? "无" : t
+        case .system:
+            return sys?.currentItem?.error?.localizedDescription ?? "无"
+        default:
+            return "无"
+        }
+    }
+
+    /// 2.6.11：选集时若已有一次起播在途，界面层用它记上一次是被取消还是被取代
+    func inFlightSummary() -> String? {
+        guard active else { return nil }
+        if played { return "已出画面，位置 \(Self.timeText(position))" }
+        return "已交给 \(Self.coreName(core)) \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒，未出进度"
     }
 
     /// 起播失败 / 播放出错：不换内核（和 TVBox 一样），交给换线路
