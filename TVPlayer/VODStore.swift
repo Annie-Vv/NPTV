@@ -70,6 +70,10 @@ final class VODStore: ObservableObject {
     /// 直播 Store（同步配置订阅时导入直播用；RootView 出现时 attach）
     private weak var live: Store?
     private var syncTimer: Timer?
+    /// 2.6.7 pass 级防重：init 的 4 秒延迟任务、didBecomeActive、每小时 timer 三处都会调 syncDueConfigs，
+    /// 短时间内连跑多遍会重复下载同一订阅；per-subscription 的 syncing 集合不动
+    private var syncPassRunning = false
+    private var lastSyncPassAt = Date.distantPast
 
     init() {
         let dec = JSONDecoder()
@@ -252,14 +256,26 @@ final class VODStore: ObservableObject {
     }
 
     /// 打开源选择时后台刷新没测过的源延迟（并发上限 6，不阻塞界面）
+    /// 2.6.7 缓存：未过期缓存直接复用（不发请求），只有未命中的才进批量 ping
     func refreshLatencies() {
         let targets = enabledSources.filter { status[$0.id] == nil && !testing.contains($0.id) }
         guard !targets.isEmpty, !checking else { return }
-        for s in targets { testing.insert(s.id) }
+        var toPing: [VODSource] = []
+        for s in targets {
+            if let e = VODProbeCache.Store.shared.cachedEntry(forKey: CMSAPI.dedupeKey(s)) {
+                let p = VODService.Ping(ok: e.ok, ms: e.ms, total: 0, message: e.message)
+                status[s.id] = p
+                recordLatency(s.id, p)
+            } else {
+                toPing.append(s)
+            }
+        }
+        guard !toPing.isEmpty else { return }
+        for s in toPing { testing.insert(s.id) }
         Task {
             var idx = 0
-            while idx < targets.count {
-                let batch = Array(targets[idx..<min(idx + 6, targets.count)])
+            while idx < toPing.count {
+                let batch = Array(toPing[idx..<min(idx + 6, toPing.count)])
                 idx += batch.count
                 await withTaskGroup(of: (UUID, VODService.Ping).self) { g in
                     for s in batch {
@@ -371,7 +387,7 @@ final class VODStore: ObservableObject {
         VODService.cancelBackground()
         VODLog.i("检测", "一键检测 \(targets.count) 个影视源，去重后实际请求 \(reps.count) 个"
                  + (dupCount > 0 ? "（\(dupCount) 个同站变体复用结果）" : "")
-                 + " · 直连∥DoH-IP 竞速，备用/网页兜底")
+                 + " · 直连∥DoH 加密解析竞速，备用/网页兜底")
         let t0 = Date()
         checkTotal = targets.count
         checkDone = 0
@@ -379,9 +395,30 @@ final class VODStore: ObservableObject {
         checkOK = 0
         Task {
             try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
+            // 2.6.7 缓存：先查未过期缓存，命中直接复用（不发请求），同站变体经 publish 同步；
+            // 只有未命中的代表源才进 DoH 预热与探测流水线
+            var toProbe: [VODSource] = []
+            var firstOK = 0
+            var dohRescued = 0
+            var altRescued = 0
+            var webRescued = 0
+            for s in reps {
+                if let e = VODProbeCache.Store.shared.cachedEntry(forKey: CMSAPI.dedupeKey(s)) {
+                    let p = VODService.Ping(ok: e.ok, ms: e.ms, total: 0, message: e.message)
+                    self.publish(s, p, groups: groups, final: true)
+                    self.checkDone += 1
+                    if p.ok { self.checkOK += 1; firstOK += 1 }
+                    VODLog.i("检测", "\(s.name)：缓存命中 · \(VODErrorText.ping(p))")
+                } else {
+                    toProbe.append(s)
+                }
+            }
+            if toProbe.isEmpty {
+                VODLog.i("检测", "全部 \(reps.count) 个代表源命中缓存，跳过 DoH 预热与探测流水线")
+            } else {
             // DoH 预解析：三家国内 DoH 竞速批量解析全部主机，IP 池进缓存
             self.checkPhase = L("DoH 解析")
-            let preTargets: [(host: String, scheme: String, port: Int)] = reps.compactMap {
+            let preTargets: [(host: String, scheme: String, port: Int)] = toProbe.compactMap {
                 guard let u = URL(string: CMSAPI.normalize($0.api)), let h = u.host else { return nil }
                 let scheme = u.scheme?.lowercased() ?? "https"
                 return (h, scheme, u.port ?? (scheme == "https" ? 443 : 80))
@@ -389,12 +426,12 @@ final class VODStore: ObservableObject {
             VODDoH.warmRelay()
             let pre = await VODDoH.prewarm(preTargets)
             VODLog.i("检测", "DoH 预解析 \(pre.ok)/\(pre.total) 个主机成功 · \(pre.ms) ms（阿里/腾讯/360 竞速）")
-            // 流水线：并发 6 条单源链（第一轮5s→备用5s→网页6s，HTML 直达网页），
+            // 流水线：并发 10 条单源链（轻探测3s→备用3s→网页5s→中转6s，HTML 直达网页），
             // 失败源立即进兜底与第一轮并行，不再三轮串行等全部完成。错峰 75ms。
             self.checkPhase = L("检测中")
             var final: [UUID: VODService.Ping] = [:]
             await withTaskGroup(of: (VODSource, VODService.Ping).self) { g in
-                var it = reps.makeIterator()
+                var it = toProbe.makeIterator()
                 var seq = 0
                 func add(_ s: VODSource) {
                     let delay = UInt64(seq % 10) * 50_000_000
@@ -411,20 +448,20 @@ final class VODStore: ObservableObject {
                     self.checkDone += 1
                     if p.ok { self.checkOK += 1 }
                     if p.ok {
-                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.dohRescued ? " · DoH-IP 通道" : p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
+                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.dohRescued ? " · DoH 加密解析" : p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
                     } else {
                         VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
                     }
                     if let n = it.next() { add(n) }
                 }
             }
-            let firstOK = final.values.filter { $0.ok && !$0.rescued }.count
-            let dohRescued = final.values.filter { $0.dohRescued }.count
-            let altRescued = final.values.filter { $0.rescued && !$0.webRescued && !$0.dohRescued }.count
-            let webRescued = final.values.filter { $0.webRescued }.count
-            VODLog.i("检测", "流水线完成：直连直通 \(firstOK)，DoH-IP 救回 \(dohRescued)，备用救回 \(altRescued)，网页救回 \(webRescued)，耗时 \(VODLog.ms(t0)) ms")
+            firstOK += final.values.filter { $0.ok && !$0.rescued }.count
+            dohRescued = final.values.filter { $0.dohRescued }.count
+            altRescued = final.values.filter { $0.rescued && !$0.webRescued && !$0.dohRescued }.count
+            webRescued = final.values.filter { $0.webRescued }.count
+            VODLog.i("检测", "流水线完成：直连直通 \(firstOK)，DoH 加密解析救回 \(dohRescued)，备用救回 \(altRescued)，网页救回 \(webRescued)，耗时 \(VODLog.ms(t0)) ms")
             // DoH 诊断：仍超时的主机区分 DNS 与路由问题
-            let stillTimeout = reps.filter { final[$0.id]?.ok == false && final[$0.id]?.message == "timeout" }
+            let stillTimeout = toProbe.filter { final[$0.id]?.ok == false && final[$0.id]?.message == "timeout" }
             if !stillTimeout.isEmpty {
                 VODLog.i("诊断", "对 \(stillTimeout.count) 个仍超时主机做 DoH 解析诊断")
                 await withTaskGroup(of: Void.self) { g in
@@ -435,7 +472,7 @@ final class VODStore: ObservableObject {
                 }
             }
             // 写状态：重复源复用代表源结果
-            for s in reps {
+            for s in toProbe {
                 guard let p = final[s.id] else { continue }
                 self.status[s.id] = p
                 self.testing.remove(s.id)
@@ -444,6 +481,7 @@ final class VODStore: ObservableObject {
                     self.testing.remove(d.id)
                     VODLog.i("检测", "\(d.name)：与「\(s.name)」同站接口，复用检测结果")
                 }
+            }
             }
             var okCount = 0
             var reasons: [String: Int] = [:]
@@ -456,7 +494,7 @@ final class VODStore: ObservableObject {
                 .joined(separator: "、")
             VODLog.i("检测", "完成：\(okCount) 个可用，\(targets.count - okCount) 个失效"
                      + (reasonText.isEmpty ? "" : "（\(reasonText)）")
-                     + " · 直连直通 \(firstOK)/\(reps.count)，DoH-IP 救回 \(dohRescued)，备用救回 \(altRescued)，网页通道救回 \(webRescued)"
+                     + " · 直连直通 \(firstOK)/\(reps.count)，DoH 加密解析救回 \(dohRescued)，备用救回 \(altRescued)，网页通道救回 \(webRescued)"
                      + " · \(VODLog.ms(t0)) ms")
             self.checkPhase = ""
             self.checking = false
@@ -603,6 +641,8 @@ final class VODStore: ObservableObject {
             guard var sub = configs.first(where: { $0.id == id }) else { return }
             if r.isRepoList {
                 sub.lastError = L("这是多仓库列表，请导入其中一个仓库")
+                // 2.6.7：和失败分支一样记时间（1 小时后再试），不然 lastSync 永远为空、每次回前台都重新下载
+                sub.lastSync = Date().addingTimeInterval(-VODConfigSubscription.interval + 3600)
             } else {
                 _ = applyConfig(r, to: &sub)
             }
@@ -618,10 +658,15 @@ final class VODStore: ObservableObject {
     }
 
     /// 到时间的配置订阅（自动同步开着、超过 12 小时）逐个同步
+    /// 2.6.7 pass 级防重：同一 pass 正在跑、或距上次 pass 开始不到 60 秒，直接跳过
     func syncDueConfigs() {
+        guard !syncPassRunning, Date().timeIntervalSince(lastSyncPassAt) >= 60 else { return }
+        syncPassRunning = true
+        lastSyncPassAt = Date()
         let due = configs.filter { $0.due() && !syncing.contains($0.id) }
-        guard !due.isEmpty else { return }
+        guard !due.isEmpty else { syncPassRunning = false; return }
         Task {
+            defer { self.syncPassRunning = false }
             for c in due { await self.syncConfig(c.id) }
         }
     }

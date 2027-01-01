@@ -44,13 +44,15 @@ enum VODDoH {
     }()
 
     /// 三家 DoH 并行竞速合并 IP 池（去重保序），单家 2.5 秒超时。
-    static func resolve(_ host: String, force: Bool = false) async -> [String] {
+    /// fast：第一个返回非空 IP 的 provider 即胜出（其余取消），仍写缓存；
+    /// prewarm 用它（检测只用第一个 IP，先拿到就走，不等三家合并）。默认非 fast 保持合并行为。
+    static func resolve(_ host: String, force: Bool = false, fast: Bool = false) async -> [String] {
         let h = host.lowercased()
         if isIPv4(h) { return [h] }
         // 2.5.0：配置 hosts 映射（a=IP 直接用；a=别的主机 → 解析那个主机）
         if let mapped = VODConfigExtras.hostMap().lookup(h), mapped != h {
             if isIPv4(mapped) { return [mapped] }
-            if VODConfigExtras.hostMap().lookup(mapped) == nil { return await resolve(mapped, force: force) }
+            if VODConfigExtras.hostMap().lookup(mapped) == nil { return await resolve(mapped, force: force, fast: fast) }
         }
         lock.lock()
         let hit = cache[h]
@@ -69,10 +71,28 @@ enum VODDoH {
             }
             return hit.ips
         }
-        return await resolveFresh(h)
+        return await resolveFresh(h, fast: fast)
     }
 
-    private static func resolveFresh(_ h: String) async -> [String] {
+    private static func resolveFresh(_ h: String, fast: Bool = false) async -> [String] {
+        // fast：第一个返回非空 IP 的 provider 即胜出，其余取消；胜出的 IP 仍写缓存。
+        if fast {
+            let custom = VODConfigExtras.dohServers()
+            let found: [String] = await withTaskGroup(of: [String].self) { g in
+                for c in custom.prefix(4) { g.addTask { await queryWire(base: c.url, host: h) } }
+                for (_, base) in providers {
+                    g.addTask { await query(base: base, host: h) }
+                }
+                for await ips in g {
+                    if !ips.isEmpty { g.cancelAll(); return ips }
+                }
+                return []
+            }
+            if !found.isEmpty {
+                lock.lock(); cache[h] = (found, Date()); lock.unlock()
+            }
+            return found
+        }
         var pool: [String] = []
         // 2.5.0：配置里的 doh 服务器（RFC 8484 报文格式）先查，结果排在内置三家前面
         let custom = VODConfigExtras.dohServers()
@@ -145,8 +165,9 @@ enum VODDoH {
             var it = uniq.makeIterator()
             func add(_ x: (host: String, scheme: String, port: Int)) {
                 g.addTask {
-                    let ips = await resolve(x.host)
-                    _ = await discoverECH(x.host)
+                    // fast：第一个返回 IP 的 provider 即胜出，不等三家合并；
+                    // ECH 发现不在这里做（每主机多一次 DoH 查询，检测根本不用它的结果）
+                    let ips = await resolve(x.host, fast: true)
                     guard let ip = ips.first else { return false }
                     await warmConnect(host: x.host.lowercased(), ip: ip, port: x.port, scheme: x.scheme)
                     return true
@@ -171,7 +192,7 @@ enum VODDoH {
         let ready: Bool = await withCheckedContinuation { cont in
             let box = ResumeBoxBool(cont)
             let queue = DispatchQueue(label: "nptv.doh.warm")
-            queue.asyncAfter(deadline: .now() + 3) { box.resume(false) }
+            queue.asyncAfter(deadline: .now() + 2) { box.resume(false) }
             conn.stateUpdateHandler = { state in
                 if state == .ready { box.resume(true) }
                 else if case .failed = state { box.resume(false) }
@@ -239,6 +260,7 @@ enum VODDoH {
     /// 典型是目标站托管在 Cloudflare（Worker 出站 TCP 不能连回 Cloudflare 自家 IP），换端点也一样，直接放弃。
     static let relayRefused = "目标站拒绝中转（多为 Cloudflare 托管站，Worker 无法转发）"
     private static var relayRefusedHosts: [String: Date] = [:]   // 30 分钟内不再走中转
+    private static var relayIPFailures: [String: Date] = [:]     // 中转 IP 最近失败时间（10 分钟内排序沉底，只调优先级，不删 IP）
     private static var backupDeadUntil = Date.distantPast        // 备用端点不可达时 10 分钟内跳过
 
     static func isRelayRefused(_ e: Error) -> Bool {
@@ -485,10 +507,18 @@ enum VODDoH {
         let ips = await resolve(epHost)
         guard !ips.isEmpty else { throw VODError.network("DoH 解析不到中转端点 \(epHost)") }
         VODLog.i("网络", "ech-wk 解析 \(epHost) → \(ips.count) 个 IP · \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
-        onStage?("连接 Cloudflare（\(min(ips.count, 4)) 个 IP 竞速）")
+        // 2.6.7：最近 10 分钟内失败过的 IP 沉底（只调优先级，不删 IP；边缘 IP 会变，不硬编码）
+        lock.lock()
+        let penalized = Set(relayIPFailures.filter { Date().timeIntervalSince($0.value) < 600 }.keys)
+        lock.unlock()
+        let ordered = VODProbeCache.orderIPs(ips, penalized: penalized)
+        if ordered != ips {
+            VODLog.i("网络", "ech-wk IP 排序：\(penalized.count) 个最近失败 IP 沉底 → \(ordered.joined(separator: ","))")
+        }
+        onStage?("连接 Cloudflare（\(min(ordered.count, 4)) 个 IP 竞速）")
         // 多 IP 错峰 300ms 并行竞速，先成功者胜，不再逐个等满超时
         return try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
-            for (i, ip) in ips.prefix(4).enumerated() {
+            for (i, ip) in ordered.prefix(4).enumerated() {
                 g.addTask {
                     do {
                         if i > 0 { try await Task.sleep(nanoseconds: UInt64(i) * 300_000_000) }
@@ -499,6 +529,7 @@ enum VODDoH {
                         return .success(d)
                     } catch {
                         if !(error is CancellationError) {
+                            lock.lock(); relayIPFailures[ip] = Date(); lock.unlock()
                             VODLog.w("网络", "ech-wk IP \(ip) 失败（\(VODService.describe(error))）· \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
                         }
                         return .failure(error)
@@ -705,6 +736,42 @@ enum VODDoH {
         lock.unlock()
     }
 
+    /// 按域名取数（2.6.7）：专用 PrivacyContext 强制加密 DNS 解析（阿里 DoH），
+    /// 按域名直连、不经过被污染的系统解析；TLS 的 SNI 由系统按域名自动设置。
+    /// PrivacyContext 这一路抛错时（DoH 不可达等），回落一次到系统解析的 VODService.get。
+    /// 注意：不用 NWParameters.PrivacyContext.default，那是进程级，会影响全部 URLSession。
+    static func fetchByName(_ url: URL, timeout: TimeInterval = 3) async throws -> Data {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { throw VODError.badURL }
+        do {
+            return try await fetchByNameInner(url, host: host, timeout: timeout)
+        } catch let e as CancellationError {
+            throw e
+        } catch {
+            VODLog.w("网络", "DoH 加密解析取数失败（\(VODService.describe(error))），回落系统解析 \(host)")
+            return try await VODService.get(url, timeout: timeout).0
+        }
+    }
+
+    private static func fetchByNameInner(_ url: URL, host: String, timeout: TimeInterval) async throws -> Data {
+        let scheme = url.scheme?.lowercased() ?? "https"
+        let port = url.port ?? (scheme == "https" ? 443 : 80)
+        let key = "\(host)|\(scheme)|name|\(port)"
+        // 先试池中保活连接，失败再新建（与 attempt() 同款模式）
+        if let pooled = checkout(key), pooled.state == .ready {
+            do {
+                return try await exchange(conn: pooled, url: url, host: host, port: port, timeout: timeout, ua: nil, poolKey: key)
+            } catch {
+                pooled.cancel()
+            }
+        }
+        let privacyContext = NWParameters.PrivacyContext(description: "NPTVDoH")
+        privacyContext.requireEncryptedNameResolution(true, fallbackResolver: .https(URL(string: "https://dns.alidns.com/dns-query")!, serverAddresses: [.hostPort(host: "223.5.5.5", port: 443), .hostPort(host: "223.6.6.6", port: 443)]))
+        let conn = makeConnectionByName(host: host, port: port, scheme: scheme, privacyContext: privacyContext)
+        let d = try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: nil, poolKey: key)
+        VODLog.i("网络", "DoH 加密解析胜出 \(host)（\(scheme)，按域名直连）")
+        return d
+    }
+
     /// DoH-IP 取数：解析 IP 池 → 前 4 个 IP 错峰 250ms 竞速建连发请求，先成功者胜。
     static func fetch(_ url: URL, timeout: TimeInterval = 5, ua: String? = nil) async throws -> Data {
         guard let host = url.host?.lowercased(), !host.isEmpty else { throw VODError.badURL }
@@ -775,6 +842,25 @@ enum VODDoH {
         }
         params.allowLocalEndpointReuse = true
         return NWConnection(host: NWEndpoint.Host(ip), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
+    }
+
+    /// 按域名建连（2.6.7，fetchByName 用）：域名直连，TLS 的 SNI 由系统按域名自动设置，
+    /// 不要手动 set_tls_server_name（那是给 IP 直连用的）；解析走所给 PrivacyContext 的加密 DNS。
+    private static func makeConnectionByName(host: String, port: Int, scheme: String, privacyContext: NWParameters.PrivacyContext) -> NWConnection {
+        let tcp = NWProtocolTCP.Options()
+        tcp.connectionTimeout = 4
+        tcp.enableKeepalive = true
+        let params: NWParameters
+        if scheme == "https" {
+            let tls = NWProtocolTLS.Options()
+            sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, "http/1.1")
+            params = NWParameters(tls: tls, tcp: tcp)
+        } else {
+            params = NWParameters(tls: nil, tcp: tcp)
+        }
+        params.allowLocalEndpointReuse = true
+        params.setPrivacyContext(privacyContext)
+        return NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: UInt16(port))!, using: params)
     }
 
     /// 在一条连接上发 GET 并读完整响应；可复用则回池。

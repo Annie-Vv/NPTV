@@ -28,6 +28,22 @@ enum VODService {
         return URLSession(configuration: c)
     }()
 
+    /// 2.6.7 轻探测专用会话：只读前 4KB 就断开，不等整包、不占长超时。
+    /// 与播放 session 分开（播放仍用 15/30 秒长超时）；并发放宽到 16（每源
+    /// 两条竞速腿、检测并发 6 时也不互相挤占），其余与 session 同款写法。
+    static let probeSession: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.urlCache = nil
+        c.timeoutIntervalForRequest = 3
+        c.timeoutIntervalForResource = 8
+        c.httpMaximumConnectionsPerHost = 16
+        c.waitsForConnectivity = false
+        c.allowsExpensiveNetworkAccess = true
+        c.allowsConstrainedNetworkAccess = true
+        return URLSession(configuration: c)
+    }()
+
     /// 超时日志去重：同一主机一轮检测只记一行（以前要么刷屏、要么被取消静默吞掉完全没行）
     private static let timeoutLogLock = NSLock()
     private static var timeoutLoggedHosts = Set<String>()
@@ -452,7 +468,7 @@ enum VODService {
         var rescued = false
         /// 第三轮网页通道（WKWebView）救回来的
         var webRescued = false
-        /// DoH-IP 通道（绕污染 DNS 直连真实 IP）救回来的
+        /// DoH 加密解析通道（PrivacyContext DoH 按域名直连）救回来的
         var dohRescued = false
     }
 
@@ -465,6 +481,56 @@ enum VODService {
         message == "timeout" || message == "html" || message == "tls"
             || ["HTTP 403", "HTTP 409", "HTTP 429", "HTTP 500", "HTTP 502", "HTTP 503"].contains(message)
             || message.contains("中断") || message.contains("无法连接")   // -1005/-1004 换通道可能通
+    }
+
+    /// 2.6.7 轻探测：只读前 4KB 就断开，3 秒判存活（完整 probeOnce 要下整包，
+    /// 直连不通时每源等满 5 秒超时，一键检测 42 秒就是这么来的）。
+    /// Range + Accept-Encoding: identity：要的是原始字节，不要 gzip（gzip 前 4KB
+    /// 看不出是不是 CMS JSON）；HTTP 200/206 且前缀像 CMS 才算通。
+    /// message 只用 reasonKey 认的 token：timeout / HTTP n / html / tls / bad url。
+    /// 取消重抛 CancellationError（非 throwing 签名写不出这句，所以这里必须是 throws）。
+    static func probeLight(_ s: VODSource, timeout: TimeInterval = 3) async throws -> Ping {
+        let t0 = Date()
+        guard let url = CMSAPI.probeURL(s) else {
+            return Ping(ok: false, ms: 0, total: 0, message: "bad url")
+        }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("bytes=0-4095", forHTTPHeaderField: "Range")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        do {
+            let (bytes, resp) = try await probeSession.bytes(for: req)
+            guard let h = resp as? HTTPURLResponse else {
+                return Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "html")
+            }
+            guard h.statusCode == 200 || h.statusCode == 206 else {
+                return Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "HTTP \(h.statusCode)")
+            }
+            var prefix = Data()
+            prefix.reserveCapacity(4096)
+            for try await b in bytes {
+                prefix.append(b)
+                if prefix.count >= 4096 { break }
+            }
+            // 跳出循环即释放迭代器、断开连接，不等整包下完
+            if VODProbeCache.looksLikeCMS(prefix) {
+                return Ping(ok: true, ms: VODLog.ms(t0), total: 0, message: "")
+            }
+            return Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "html")
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let e as URLError {
+            if e.code == .timedOut {
+                return Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "timeout")
+            }
+            if isTLS(e.code) {
+                return Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "tls")
+            }
+            // DNS / 连接失败等其他网络错误：reasonKey 只认上面几个 token，归入超时桶
+            return Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "timeout")
+        } catch {
+            return Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "timeout")
+        }
     }
 
     /// 单次探测：一个请求判可用（JSON ac=list / XML ac=videolist / type4 首页）。
@@ -557,85 +623,118 @@ enum VODService {
         }
     }
 
-    /// DoH-IP 轮：三家 DoH 竞速解析 + IP 池错峰竞速直连，救回即持久化通道记忆
-    static func pingDoH(_ s: VODSource, timeout: TimeInterval = 5, prev: Ping) async -> Ping {
+    /// ech-wk 中转（用户 Worker，WebSocket+ECH 抗 SNI 阻断）：直连失败过的主机
+    /// 下次直接走中转（relay-first 入口），或作为链路最后一层。成功返回 rescued
+    /// 的 Ping；失败返回带 describe 原因的失败 Ping，调用方决定要不要继续。
+    private static func pingRelay(_ s: VODSource, timeout: TimeInterval, prevMs: Int) async -> Ping {
+        guard VODDoH.relayEndpoint != nil else {
+            return Ping(ok: false, ms: prevMs, total: 0, message: "timeout")
+        }
         let t0 = Date()
         do {
-            let p = try await probeOnce(s, timeout: timeout, mode: .doh)
-            VODLog.i("检测", "\(s.name)：DoH-IP 通道救回（直连 \(prev.message)，DoH-IP \(VODLog.ms(t0)) ms），已记住通道")
-            return Ping(ok: true, ms: prev.ms + VODLog.ms(t0), total: max(p.total, p.items.count), message: "",
-                        noSearch: s.searchUnsupported, rescued: true, dohRescued: true)
+            let d = try await VODDoH.relayFetch(CMSAPI.probeURL(s) ?? URL(string: CMSAPI.normalize(s.api))!, timeout: timeout)
+            let pg = try CMSParser.parse(d, sourceID: s.id)
+            if !pg.items.isEmpty || !pg.categories.isEmpty || pg.total > 0 {
+                VODLog.i("检测", "\(s.name)：ech-wk 中转救回（\(VODLog.ms(t0)) ms）")
+                return Ping(ok: true, ms: prevMs + VODLog.ms(t0), total: max(pg.total, pg.items.count),
+                            message: "", noSearch: s.searchUnsupported, rescued: true)
+            }
+            return Ping(ok: false, ms: prevMs + VODLog.ms(t0), total: 0, message: "empty")
         } catch {
-            let m = describe(error)
-            VODLog.w("检测", "\(s.name)：DoH-IP 通道也失败（\(m)）")
-            return Ping(ok: false, ms: prev.ms + VODLog.ms(t0), total: 0, message: m)
+            VODLog.w("检测", "\(s.name)：ech-wk 中转也失败（\(describe(error))）")
+            return Ping(ok: false, ms: prevMs + VODLog.ms(t0), total: 0, message: describe(error))
         }
     }
 
-    /// 单源流水线（分层并行兜底）：直连与 DoH-IP 并行竞速——直连 2.8 秒未回即启动
-    /// DoH-IP，不串行干等；都失败再备用（翻转+okhttp）→网页。HTML 直达 DoH-IP/网页。
-    /// 无 VPN 直连被污染时 DoH-IP 是主力；开 VPN 直连快则直连先胜、DoH 任务取消。
+    /// 单源流水线（分层并行兜底）：轻探测与 DoH 加密解析并行竞速——直连 1.5 秒未回
+    /// 即启动 DoH，不串行干等；都失败再备用（翻转+okhttp）→网页→中转。
+    /// 直连失败过的主机（中转救回过）下次直接走中转，不再先等直连超时。
+    /// 2.6.7：第一腿改成只读前 4KB 的轻探测（3 秒），第二腿改成按域名连的
+    /// PrivacyContext DoH（fetchByName，失败时它内部回落系统解析），不再按 IP
+    /// 直连（pingDoH 已删）；每轮结果写进探测缓存。
     static func pingChain(_ s: VODSource) async -> Ping {
+        let t0 = Date()
         let host = URL(string: CMSAPI.normalize(s.api))?.host
-        if let ch = await VODHostMemo.shared.channel(host), ch.ua == "doh" {
-            let r = await pingDoH(s, timeout: 5, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
-            if r.ok { return r }
-            if let h = host { VODDoH.invalidate(host: h) }
+        // 链路结束统一写缓存（成功失败都写）；直连第一腿直接成功（无救回）清掉中转优先标记
+        func finish(_ r: Ping) -> Ping {
+            VODProbeCache.Store.shared.store(forKey: CMSAPI.dedupeKey(s), ok: r.ok, ms: r.ms, message: r.message)
+            if r.ok, !r.rescued, let h = host, !h.isEmpty {
+                VODProbeCache.Store.shared.clearRelayFirst(h)
+            }
+            return r
+        }
+        // 中转优先：这台主机直连失败过（中转救回过），跳过直连/备用/网页直接走中转；
+        // 中转失败直接返回，不再回头试直连
+        if let h = host, !h.isEmpty, VODDoH.relayEndpoint != nil,
+           VODProbeCache.Store.shared.isRelayFirst(h) {
+            let r = await pingRelay(s, timeout: 6, prevMs: 0)
+            if r.ok { VODProbeCache.Store.shared.markRelayFirst(h) }
+            return finish(r)
         }
         if let ch = await VODHostMemo.shared.channel(host), ch.ua == "web" {
             await WebGate.shared.acquire()
-            let r = await pingWeb(s, timeout: 6, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
+            let r = await pingWeb(s, timeout: 5, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
             await WebGate.shared.release()
-            if r.ok { return r }
+            if r.ok { return finish(r) }
         }
-        if CMSAPI.isConfigSource(s) { return await pingFirst(s, timeout: 5) }
-        // 直连 ∥ 延迟启动 DoH-IP 竞速
+        if CMSAPI.isConfigSource(s) { return finish(await pingFirst(s, timeout: 5)) }
+        // 轻探测 ∥ 延迟启动 DoH 加密解析竞速
         var firstFail: Ping? = nil
         var dohFail: Ping? = nil
-        let raced: Ping? = await withTaskGroup(of: Ping.self) { g in
-            g.addTask { await pingFirst(s, timeout: 5) }
+        let raced: Ping? = await withTaskGroup(of: (Int, Ping).self) { g in
+            g.addTask { (0, (try? await probeLight(s, timeout: 3)) ?? Ping(ok: false, ms: 0, total: 0, message: "cancelled")) }
             g.addTask {
-                try? await Task.sleep(nanoseconds: 2_800_000_000)
-                if Task.isCancelled { return Ping(ok: false, ms: 0, total: 0, message: "cancelled") }
-                return await pingDoH(s, timeout: 5, prev: Ping(ok: false, ms: 0, total: 0, message: "timeout"))
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                if Task.isCancelled { return (1, Ping(ok: false, ms: 0, total: 0, message: "cancelled")) }
+                guard let url = CMSAPI.probeURL(s) else {
+                    return (1, Ping(ok: false, ms: 0, total: 0, message: "bad url"))
+                }
+                let legT0 = Date()
+                do {
+                    let d = try await VODDoH.fetchByName(url, timeout: 3)
+                    var pg = try CMSParser.parse(d, sourceID: s.id)
+                    if s.isT4 { pg = t4Fix(pg) }
+                    guard !pg.items.isEmpty || !pg.categories.isEmpty || pg.total > 0 else {
+                        return (1, Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: "empty"))
+                    }
+                    VODLog.i("检测", "\(s.name)：DoH 加密解析救回（\(VODLog.ms(legT0)) ms）")
+                    return (1, Ping(ok: true, ms: VODLog.ms(t0), total: max(pg.total, pg.items.count),
+                                    message: "", noSearch: s.searchUnsupported, rescued: true, dohRescued: true))
+                } catch is CancellationError {
+                    return (1, Ping(ok: false, ms: 0, total: 0, message: "cancelled"))
+                } catch {
+                    return (1, Ping(ok: false, ms: VODLog.ms(t0), total: 0, message: describe(error)))
+                }
             }
             var winner: Ping? = nil
-            for await r in g {
+            for await (idx, r) in g {
                 if r.ok { winner = r; g.cancelAll(); break }
-                if r.dohRescued || r.message != "cancelled" && dohFail == nil && firstFail != nil { dohFail = r }
-                else if firstFail == nil { firstFail = r }
-                else { dohFail = r }
+                if r.message == "cancelled" { continue }
+                if idx == 0 { firstFail = r } else { dohFail = r }
             }
             return winner
         }
-        if let raced { return raced }
+        if let raced { return finish(raced) }
         var r = firstFail ?? dohFail ?? Ping(ok: false, ms: 0, total: 0, message: "timeout")
-        if !altEligible(r.message) { return r }
+        if !altEligible(r.message) { return finish(r) }
         if r.message != "html" {
-            r = await pingAlt(s, timeout: 5, first: r)
-            if r.ok { return r }
+            r = await pingAlt(s, timeout: 3, first: r)
+            if r.ok { return finish(r) }
         }
         if r.message == "timeout" || r.message == "html" {
             await WebGate.shared.acquire()
-            r = await pingWeb(s, timeout: 6, prev: r)
+            r = await pingWeb(s, timeout: 5, prev: r)
             await WebGate.shared.release()
         }
         if !r.ok, VODDoH.relayEndpoint != nil {
             // ech-wk 中转最后一层（用户 Worker，WebSocket+ECH 抗 SNI 阻断）
-            let t0 = Date()
-            do {
-                let d = try await VODDoH.relayFetch(CMSAPI.probeURL(s) ?? URL(string: CMSAPI.normalize(s.api))!, timeout: 8)
-                let pg = try CMSParser.parse(d, sourceID: s.id)
-                if !pg.items.isEmpty || !pg.categories.isEmpty || pg.total > 0 {
-                    VODLog.i("检测", "\(s.name)：ech-wk 中转救回（\(VODLog.ms(t0)) ms）")
-                    return Ping(ok: true, ms: r.ms + VODLog.ms(t0), total: max(pg.total, pg.items.count),
-                                message: "", noSearch: s.searchUnsupported, rescued: true)
-                }
-            } catch {
-                VODLog.w("检测", "\(s.name)：ech-wk 中转也失败（\(describe(error))）")
+            let rr = await pingRelay(s, timeout: 6, prevMs: r.ms)
+            if rr.ok {
+                if let h = host, !h.isEmpty { VODProbeCache.Store.shared.markRelayFirst(h) }
+                return finish(rr)
             }
         }
-        return r
+        return finish(r)
     }
 
     /// 测试单个影视源（手动测速）：与一键检测同一条流水线
