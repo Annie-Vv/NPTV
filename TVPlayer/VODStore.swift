@@ -42,6 +42,12 @@ final class VODStore: ObservableObject {
     /// 实际延迟（ms）持久化，源选择按它排序；失效集合与最近使用同样持久化
     @Published var latency: [UUID: Int] = [:]
     @Published var latencyFailed = Set<UUID>()
+    /// 2.6.8：可用源集合（持久化 vodLatencyOK；与 latencyFailed 分开——可用性与延迟分开存）
+    @Published var latencyOK = Set<UUID>()
+    /// 2.6.8：路标（源 → direct/alt/doh/relay/web），数字旁边标明走的哪条路
+    @Published var latencyRoute: [UUID: String] = [:]
+    /// 2.6.8：延迟已过期（>1 小时），旧值置灰 + 上次测量时间，后台静默重测
+    @Published var latencyStale: [UUID: Bool] = [:]
     @Published var recentSourceIDs: [UUID] = []
     @Published var testing = Set<UUID>()
     /// 一键检测进行中
@@ -87,6 +93,14 @@ final class VODStore: ObservableObject {
             latency = Dictionary(uniqueKeysWithValues: m.compactMap { k, v in UUID(uuidString: k).map { ($0, v) } })
         }
         latencyFailed = Set((ud.stringArray(forKey: "vodLatencyFail") ?? []).compactMap(UUID.init(uuidString:)))
+        latencyOK = Set((ud.stringArray(forKey: "vodLatencyOK") ?? []).compactMap(UUID.init(uuidString:)))
+        // 2.6.8：从缓存恢复路标与过期态（旧缓存的流水线总耗时已在 VODProbeCache.load() 迁移时清零）
+        for s in sources {
+            if let e = VODProbeCache.Store.shared.cachedEntry(forKey: CMSAPI.dedupeKey(s)) {
+                latencyRoute[s.id] = e.route
+                latencyStale[s.id] = VODProbeCache.isLatencyStale(e)
+            }
+        }
         recentSourceIDs = (ud.stringArray(forKey: "vodRecent") ?? []).compactMap(UUID.init(uuidString:))
         autoNext = ud.object(forKey: "vodAutoNext") as? Bool ?? true
         skipAds = ud.object(forKey: "vodSkipAds") as? Bool ?? true
@@ -118,6 +132,11 @@ final class VODStore: ObservableObject {
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
             self?.syncDueConfigs()
+            self?.backgroundRefreshLatencies()
+        }
+        // 2.6.8：网络变化（Wi-Fi/蜂窝切换）时后台静默重测过期延迟，不阻塞界面
+        VODDoH.startPathMonitor { [weak self] in
+            Task { @MainActor in self?.backgroundRefreshLatencies() }
         }
         syncTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.syncDueConfigs() }
@@ -246,26 +265,92 @@ final class VODStore: ObservableObject {
         ud.set(recentSourceIDs.map(\.uuidString), forKey: "vodRecent")
     }
 
+    /// 2.6.8：可用性与延迟分开存——延迟只存暖连接等待首字节中位数（ttfbMs），
+    /// 无暖样本时不存数字（显示“—”）；路标与过期态随之存。
     func recordLatency(_ id: UUID, _ p: VODService.Ping) {
-        if p.ok { latency[id] = p.ms; latencyFailed.remove(id) }
-        else { latencyFailed.insert(id) }
+        if p.ok {
+            latencyOK.insert(id)
+            latencyFailed.remove(id)
+            if let t = p.ttfbMs { latency[id] = t } else { latency.removeValue(forKey: id) }
+            if p.route.isEmpty { latencyRoute.removeValue(forKey: id) } else { latencyRoute[id] = p.route }
+            latencyStale[id] = p.stale
+        } else {
+            latencyFailed.insert(id)
+            latencyOK.remove(id)
+            latency.removeValue(forKey: id)
+            latencyRoute.removeValue(forKey: id)
+            latencyStale.removeValue(forKey: id)
+        }
         if let d = try? JSONEncoder().encode(Dictionary(uniqueKeysWithValues: latency.map { ($0.key.uuidString, $0.value) })) {
             ud.set(d, forKey: "vodLatency")
         }
         ud.set(Array(latencyFailed).map(\.uuidString), forKey: "vodLatencyFail")
+        ud.set(Array(latencyOK).map(\.uuidString), forKey: "vodLatencyOK")
+    }
+
+    /// 2.6.8：该源是否可用（探测口径 ok；播放判坏的源不算可用）
+    func isAvailable(_ s: VODSource) -> Bool {
+        latencyOK.contains(s.id) || status[s.id]?.ok == true
+    }
+
+    /// 2.6.8：该源是否播放判坏（连续 3 次播放失败且健康分 < 0）
+    func isBad(_ s: VODSource) -> Bool {
+        VODProbeCache.Store.shared.isBad(forKey: CMSAPI.dedupeKey(s))
+    }
+
+    /// 2.6.8：该源的健康分（播放证据 + 截断延迟惩罚 + 平滑）
+    func healthScore(_ s: VODSource) -> Double {
+        VODProbeCache.Store.shared.score(forKey: CMSAPI.dedupeKey(s))
+    }
+
+    /// 2.6.8：排序——先按路分组（直连 < 备用 < DoH < 中转 < 网页），组内按健康分降序，
+    /// 分相同按截断后延迟升序；无延迟排组末。健康分已含截断延迟惩罚与播放证据，
+    /// 无播放数据时退化为按延迟排序。
+    func sortedByLatency(_ list: [VODSource]) -> [VODSource] {
+        list.sorted {
+            let ra = VODProbeCache.sortRank(route: latencyRoute[$0.id] ?? "")
+            let rb = VODProbeCache.sortRank(route: latencyRoute[$1.id] ?? "")
+            if ra != rb { return ra < rb }
+            let sa = healthScore($0), sb = healthScore($1)
+            if sa != sb { return sa > sb }
+            let ma = latency[$0.id].map { min($0, VODProbeCache.latencyCap) } ?? .max
+            let mb = latency[$1.id].map { min($0, VODProbeCache.latencyCap) } ?? .max
+            return ma < mb
+        }
+    }
+
+    /// 2.6.8：缓存条目重建 Ping——保留路标（旧代码把 rescued/dohRescued/webRescued 全置 false，
+    /// 导致重进页面后路标丢失），延迟用暖 TTFB（不是旧版流水线总耗时）。
+    private func pingFromCache(_ e: VODProbeCache.Entry) -> VODService.Ping {
+        VODService.Ping(ok: e.ok, ms: e.ttfbMs ?? e.ms, total: 0, message: e.message,
+                        rescued: ["alt", "doh", "relay", "web"].contains(e.route),
+                        webRescued: e.route == "web",
+                        dohRescued: e.route == "doh",
+                        relayRescued: e.route == "relay",
+                        route: e.route, ttfbMs: e.ttfbMs, samples: e.samples,
+                        stale: VODProbeCache.isLatencyStale(e))
     }
 
     /// 打开源选择时后台刷新没测过的源延迟（并发上限 6，不阻塞界面）
     /// 2.6.7 缓存：未过期缓存直接复用（不发请求），只有未命中的才进批量 ping
+    /// 2.6.8：延迟已过期的源也进重测（stale-while-revalidate：旧值先置灰显示，后台重测完再换新值）
     func refreshLatencies() {
-        let targets = enabledSources.filter { status[$0.id] == nil && !testing.contains($0.id) }
+        let targets = enabledSources.filter { s in
+            if testing.contains(s.id) { return false }
+            if status[s.id] == nil { return true }
+            if let e = VODProbeCache.Store.shared.cachedEntry(forKey: CMSAPI.dedupeKey(s)) {
+                return VODProbeCache.isLatencyStale(e)
+            }
+            return true
+        }
         guard !targets.isEmpty, !checking else { return }
         var toPing: [VODSource] = []
         for s in targets {
             if let e = VODProbeCache.Store.shared.cachedEntry(forKey: CMSAPI.dedupeKey(s)) {
-                let p = VODService.Ping(ok: e.ok, ms: e.ms, total: 0, message: e.message)
+                let p = pingFromCache(e)
                 status[s.id] = p
                 recordLatency(s.id, p)
+                if VODProbeCache.isLatencyStale(e) { toPing.append(s) }
             } else {
                 toPing.append(s)
             }
@@ -289,6 +374,15 @@ final class VODStore: ObservableObject {
                 }
             }
         }
+    }
+
+    /// 2.6.8：后台静默重测（App 启动 / 网络变化时）：只重测延迟过期或未测的源，
+    /// 不阻塞界面；10 分钟内只跑一次（网络抖动时不反复触发）。
+    private var lastBackgroundRefreshAt = Date.distantPast
+    func backgroundRefreshLatencies() {
+        guard Date().timeIntervalSince(lastBackgroundRefreshAt) >= 600 else { return }
+        lastBackgroundRefreshAt = Date()
+        refreshLatencies()
     }
 
     /// 添加源；同一地址不重复添加。返回是否新加
@@ -366,6 +460,7 @@ final class VODStore: ObservableObject {
         if final { testing.remove(s.id) }
         for d in groups[CMSAPI.dedupeKey(s)] ?? [] where d.id != s.id {
             status[d.id] = p
+            recordLatency(d.id, p)
             if final { testing.remove(d.id) }
         }
     }
@@ -384,7 +479,6 @@ final class VODStore: ObservableObject {
         }
         let dupCount = targets.count - reps.count
         VODService.resetTimeoutLog()
-        VODService.cancelBackground()
         VODLog.i("检测", "一键检测 \(targets.count) 个影视源，去重后实际请求 \(reps.count) 个"
                  + (dupCount > 0 ? "（\(dupCount) 个同站变体复用结果）" : "")
                  + " · 直连∥DoH 加密解析竞速，备用/网页兜底")
@@ -394,7 +488,8 @@ final class VODStore: ObservableObject {
         checkPhase = L("第一轮")
         checkOK = 0
         Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)   // 等后台请求取消干净
+            // 2.6.8：不再取消后台请求——检测跑在独立 probeSession + DoH/中转 NWConnection 上，
+            // 不需要独占网络；取消共享 session 会误杀用户正在进行的详情/搜索/列表请求。
             // 2.6.7 缓存：先查未过期缓存，命中直接复用（不发请求），同站变体经 publish 同步；
             // 只有未命中的代表源才进 DoH 预热与探测流水线
             var toProbe: [VODSource] = []
@@ -404,11 +499,19 @@ final class VODStore: ObservableObject {
             var webRescued = 0
             for s in reps {
                 if let e = VODProbeCache.Store.shared.cachedEntry(forKey: CMSAPI.dedupeKey(s)) {
-                    let p = VODService.Ping(ok: e.ok, ms: e.ms, total: 0, message: e.message)
-                    self.publish(s, p, groups: groups, final: true)
-                    self.checkDone += 1
-                    if p.ok { self.checkOK += 1; firstOK += 1 }
-                    VODLog.i("检测", "\(s.name)：缓存命中 · \(VODErrorText.ping(p))")
+                    let p = pingFromCache(e)
+                    if e.ok, VODProbeCache.isLatencyStale(e) {
+                        // 2.6.8：延迟过期——旧值置灰显示（final: false，不计入进度），
+                        // 同时进探测流水线后台重测；绝不在点开时同步重测
+                        self.publish(s, p, groups: groups, final: false)
+                        toProbe.append(s)
+                        VODLog.i("检测", "\(s.name)：缓存命中（延迟已过期，后台重测）· \(VODErrorText.ping(p))")
+                    } else {
+                        self.publish(s, p, groups: groups, final: true)
+                        self.checkDone += 1
+                        if p.ok { self.checkOK += 1; firstOK += 1 }
+                        VODLog.i("检测", "\(s.name)：缓存命中 · \(VODErrorText.ping(p))")
+                    }
                 } else {
                     toProbe.append(s)
                 }
@@ -448,7 +551,7 @@ final class VODStore: ObservableObject {
                     self.checkDone += 1
                     if p.ok { self.checkOK += 1 }
                     if p.ok {
-                        VODLog.i("检测", "\(s.name)：可用 · \(p.ms) ms" + (p.dohRescued ? " · DoH 加密解析" : p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
+                        VODLog.i("检测", "\(s.name)：可用 · \(p.ttfbMs.map { "\($0) ms" } ?? "—")" + (p.route.isEmpty ? "" : " · \(VODProbeCache.routeLabel(p.route))") + (p.samples < 3 ? " · 样本不足" : "") + (p.relayRescued ? " · 中转" : p.dohRescued ? " · DoH 加密解析" : p.webRescued ? " · 网页通道" : p.rescued ? " · 备用通道" : "") + (p.noSearch ? " · 不支持搜索" : ""))
                     } else {
                         VODLog.w("检测", "\(s.name)：\(VODErrorText.ping(p))（\(p.message)）")
                     }
@@ -489,7 +592,7 @@ final class VODStore: ObservableObject {
                 guard let p = self.status[s.id] else { continue }
                 if p.ok { okCount += 1 } else { reasons[Self.reasonKey(p.message), default: 0] += 1 }
             }
-            let reasonText = ["双超时(网络不通)", "HTML挑战", "HTTP错误", "TLS失败", "配置地址", "没有影片", "其他"]
+            let reasonText = ["双超时(网络不通)", "HTML挑战", "HTTP错误", "TLS失败", "证书问题", "配置地址", "没有影片", "其他"]
                 .compactMap { k in reasons[k].map { "\(k) \($0)" } }
                 .joined(separator: "、")
             VODLog.i("检测", "完成：\(okCount) 个可用，\(targets.count - okCount) 个失效"
@@ -506,6 +609,7 @@ final class VODStore: ObservableObject {
         case "timeout": return "双超时(网络不通)"
         case "html": return "HTML挑战"
         case "tls": return "TLS失败"
+        case "cert": return "证书问题"
         case "config": return "配置地址"
         case "empty": return "没有影片"
         default: return message.hasPrefix("HTTP") ? "HTTP错误" : "其他"

@@ -415,8 +415,13 @@ enum VODErrorText {
 
     static func ping(_ p: VODService.Ping) -> String {
         if p.ok {
-            var t = "\(p.ms) ms"
-            if p.rescued { t += " · " + L("备用通道") }
+            // 2.6.8：显示暖连接等待首字节中位数（不是旧版流水线总耗时），带路标；
+            // 样本 <3 标“~”（样本不足），过期标“旧”
+            var t = p.ttfbMs.map { "\($0) ms" } ?? "—"
+            let label = VODProbeCache.routeLabel(p.route)
+            if !label.isEmpty { t += " · " + label }
+            if p.samples > 0 && p.samples < 3 { t += " ~" }
+            if p.stale { t += " · " + L("旧") }
             if p.noSearch { t += " · " + L("不支持搜索") }
             return t
         }
@@ -427,6 +432,7 @@ enum VODErrorText {
         case "unreadable": return L("格式不支持")
         case "html": return L("返回网页")
         case "tls": return L("TLS 失败")
+        case "cert": return L("证书问题")
         case "nosearch": return L("不支持搜索")
         default: return p.message.hasPrefix("HTTP") ? p.message : L("失败")
         }
@@ -457,8 +463,6 @@ struct VODHomeView: View {
     @State private var needSourceNote = false
     /// 2.6.3：影视页滚动偏移（往上滑为正）：顶部区 0→120pt 内淡出收起，海报顶满
     @State private var scrollOffset: CGFloat = 0
-    /// 2.6.6：顶栏罩底色用的配色（深色黑 / 浅色白）
-    @Environment(\.colorScheme) private var scheme
 
     private let columns = [GridItem(.adaptive(minimum: 104, maximum: 160), spacing: 12, alignment: .top)]
 
@@ -474,7 +478,7 @@ struct VODHomeView: View {
                             ScrollView {
                                 VStack(spacing: 0) {
                                     scrollOffsetReader
-                                    heroTop(width: geo.size.width, height: geo.size.height) { pageHeader }
+                                    heroBlock(width: geo.size.width, height: geo.size.height)
                                     featuredBelow(width: geo.size.width, sourceTitle: nil)
                                     emptyState
                                         .padding(.top, featured.loaded && !featured.isEmpty ? 6 : 0)
@@ -492,15 +496,16 @@ struct VODHomeView: View {
                     }
                     .task { await featured.load() }
                 } else if let s = vod.currentSource {
-                    // 2.6.6：整个影视页一个 ScrollView：全屏海报在最上面（顶满屏幕高度），
-                    // 顶部区（大标题 / 按钮 / 源条 / 分类 / 筛选）盖在海报上、往上滑时淡出收起；
-                    // 再往下是热门电影 / 剧集 → 继续观看 → 源内容网格。下拉刷新保留。
+                    // 2.6.8：整个影视页一个 ScrollView：全屏海报在最上面（顶满屏幕高度），
+                    // 控制条（源条 / 分类 / 筛选 / 图标按钮）移到海报下面、随内容滚动，
+                    // 不再浮在海报上挡住海报自带标题；再往下是热门电影 / 剧集 → 继续观看 → 源内容网格。下拉刷新保留。
                     GeometryReader { geo in
                         ScrollViewReader { proxy in
                             ScrollView {
                                 VStack(spacing: 0) {
                                     scrollOffsetReader
-                                    heroTop(width: geo.size.width, height: geo.size.height) { headerZone(s) }
+                                    heroBlock(width: geo.size.width, height: geo.size.height)
+                                    controlsBelowHero(s)
                                     gridContent(s, width: geo.size.width)
                                 }
                             }
@@ -574,41 +579,36 @@ struct VODHomeView: View {
         .id("vodTop")
     }
 
-    /// 顶部区随滚动收起：往上滑 0→120pt 内整体淡出、轻微上移缩小；往下滑恢复。
-    /// 滚动直接驱动数值，不加动画（加动画会滞后）；减弱动态效果时不收起；
-    /// 完全收起后不接手势，免得透明的按钮挡住海报。
-    private func collapsing<Content: View>(_ content: Content) -> some View {
-        let offset = Quiet.reduceMotion ? 0 : Double(scrollOffset)
-        return content
-            .opacity(NPTV263Logic.headerOpacity(offset))
-            .offset(y: CGFloat(NPTV263Logic.headerOffsetY(offset)))
-            .scaleEffect(CGFloat(NPTV263Logic.headerScale(offset)), anchor: .top)
-            .allowsHitTesting(NPTV263Logic.headerCollapse(offset) < 1)
-    }
-
-    /// 滚动偏移进来后记下来给顶栏收起用。
+    /// 滚动偏移进来后记下来给顶栏收起用。2.6.8：控制条已移到海报下方不再收起，
+    /// 偏移仍由 scrollOffsetReader 采集（回顶部 / 视差共用坐标空间 "vodHomeScroll"）。
     private func onScroll(_ v: CGFloat) {
         scrollOffset = v
     }
 
-    private var pageHeader: some View {
-        PageHeader(title: L("影视")) {
-            HStack(spacing: 10) {
-                if model.loading && model.items.isEmpty { ProgressView() }
-                NavigationLink { VODSearchView() } label: { headerIcon("magnifyingglass") }
-                NavigationLink { VODLibraryView() } label: { headerIcon("clock.arrow.circlepath") }
-                NavigationLink { VODSourcesView() } label: { headerIcon("slider.horizontal.3") }
-                NavigationLink { VODLogView() } label: { headerIcon("doc.text.magnifyingglass") }
-            }
+    /// 2.6.8：4 个图标按钮（搜索/历史/源管理/日志）随控制条移到海报下方，不再浮在海报上
+    private var iconButtons: some View {
+        HStack(spacing: 10) {
+            if model.loading && model.items.isEmpty { ProgressView() }
+            NavigationLink { VODSearchView() } label: { headerIcon("magnifyingglass") }
+            NavigationLink { VODLibraryView() } label: { headerIcon("clock.arrow.circlepath") }
+            NavigationLink { VODSourcesView() } label: { headerIcon("slider.horizontal.3") }
+            NavigationLink { VODLogView() } label: { headerIcon("doc.text.magnifyingglass") }
         }
     }
 
-    /// 有源时的顶部区：大标题 + 源选择条 + 分类 chips + 筛选条，一起收起（功能都在，只是视觉收起）
-    private func headerZone(_ s: VODSource) -> some View {
+    /// 2.6.8：海报下面的控制区（市面主流做法）：源条 → 分类 chips → 筛选行 → 图标按钮行；
+    /// 随内容滚动，不再浮在海报上、不套 collapsing、不需要罩子。
+    /// 图标按钮放三行下方一排（源条同一行放不下：源胶囊 + 延迟 + 4 图标 + 刷新在 iPhone 上超宽）。
+    private func controlsBelowHero(_ s: VODSource) -> some View {
         VStack(spacing: 0) {
-            pageHeader
             sourceBar(s)
             categoryBar(s)
+            HStack {
+                Spacer()
+                iconButtons
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 6)
         }
     }
 
@@ -653,7 +653,9 @@ struct VODHomeView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "server.rack").font(.caption.weight(.bold)).foregroundColor(.red)
                     Text(s.name).font(.subheadline.weight(.semibold)).foregroundColor(.primary).lineLimit(1)
-                    SourceLatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
+                    SourceLatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id),
+                                       route: vod.latencyRoute[s.id] ?? "", stale: vod.latencyStale[s.id] ?? false,
+                                       samples: vod.status[s.id]?.samples ?? 0)
                     Image(systemName: "chevron.down").font(.caption2.weight(.bold)).foregroundColor(.secondary)
                 }
                 .padding(.horizontal, 14).padding(.vertical, 8)
@@ -663,8 +665,10 @@ struct VODHomeView: View {
                 SourcePickerSheet(showAdd: $showAdd, showImport: $showImport).environmentObject(vod)
             }
             if let p = vod.status[s.id] {
+                // 2.6.8：颜色分档与徽标统一（绿 <800 / 橙 <2000 / 红 ≥2000），用暖 TTFB 不用流水线总耗时
+                let ms = p.ttfbMs ?? Int.max
                 Text(VODErrorText.ping(p)).font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundColor(p.ok ? (p.ms < 1500 ? .green : .orange) : .red)
+                    .foregroundColor(p.ok ? (ms < 800 ? .green : (ms < 2000 ? .orange : .red)) : .red)
             }
             Spacer()
             Button { model.reload(s) } label: {
@@ -715,7 +719,7 @@ struct VODHomeView: View {
                                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
                             }
                             .font(.caption.weight(cur.isEmpty ? .medium : .bold))
-                            .foregroundColor(cur.isEmpty ? .primary.opacity(0.85) : .red)
+                            .foregroundColor(cur.isEmpty ? .primary.opacity(0.85) : Quiet.accent)
                             .padding(.horizontal, 11).padding(.vertical, 5)
                             .glassBG(.capsule)
                         }
@@ -738,12 +742,12 @@ struct VODHomeView: View {
                         } label: {
                             Text(c.name)
                                 .font(small ? Font.caption.weight(on ? .bold : .medium) : Font.subheadline.weight(on ? .semibold : .medium))
-                                .foregroundColor(on ? .white : .primary.opacity(0.85))
+                                .foregroundColor(on ? .black : .primary.opacity(0.85))
                                 .padding(.horizontal, small ? 11 : 15).padding(.vertical, small ? 5 : 7)
                                 .background(Group {
                                     if on {
-                                        Capsule().fill(LinearGradient(colors: [Color(red: 1, green: 0.27, blue: 0.38), Color(red: 0.85, green: 0.15, blue: 0.45)],
-                                                                      startPoint: .leading, endPoint: .trailing))
+                                        // 2.6.8：选中态红粉渐变改成克制强调色 Quiet.accent（成熟克制设计）
+                                        Capsule().fill(Quiet.accent)
                                     } else {
                                         Color.clear.glassBG(.capsule)
                                     }
@@ -759,7 +763,7 @@ struct VODHomeView: View {
     }
 
     /// 2.6.3：源内容区（热门电影 / 剧集 → 继续观看 → 源内容网格 → 底栏），放在同一个 ScrollView 里，
-    /// 不再自己套 ScrollView；全屏海报在它上面（heroTop），顶部区收起后它自然向上顶满
+    /// 不再自己套 ScrollView；全屏海报与控制条在它上面（2.6.8：海报在上、控制条在下）
     private func gridContent(_ s: VODSource, width: CGFloat) -> some View {
         Group {
             if model.top.isEmpty {
@@ -787,7 +791,7 @@ struct VODHomeView: View {
         }
     }
 
-    /// 2.6.6：全屏海报（只含轮播本身；顶栏盖在它上面，见 heroTop）。
+    /// 2.6.6：全屏海报（只含轮播本身；2.6.8 起顶栏不再盖在它上面，见 controlsBelowHero）。
     /// 只在“最新”分类显示；切了分类就收起，海报区回到顶栏高度。豆瓣拿不到数据时整块不显示。
     private func heroBlock(width: CGFloat, height: CGFloat) -> some View {
         Group {
@@ -796,27 +800,6 @@ struct VODHomeView: View {
             }
         }
     }
-
-    /// 2.6.6：全屏海报 + 盖在上面的顶栏：海报顶满屏幕高度，顶栏浮在海报上方、
-    /// 随滚动在 0→120pt 内淡出（collapsing）。顶栏后面有一层顶部罩（深色模式黑、浅色模式白，
-    /// 顶部 0.5 渐隐到底部 0），保证标题 / 按钮 / 源条 / chips 在海报上可读；
-    /// 罩随顶栏一起淡出、不接手势，顶栏透明处点按仍能落到海报上。
-    private func heroTop<Header: View>(width: CGFloat, height: CGFloat, @ViewBuilder header: () -> Header) -> some View {
-        ZStack(alignment: .top) {
-            heroBlock(width: width, height: height)
-            collapsing(header())
-                .background(
-                    LinearGradient(stops: [.init(color: scrimColor.opacity(0.5), location: 0),
-                                           .init(color: scrimColor.opacity(0.28), location: 0.6),
-                                           .init(color: scrimColor.opacity(0), location: 1)],
-                                   startPoint: .top, endPoint: .bottom)
-                    .allowsHitTesting(false)
-                )
-        }
-    }
-
-    /// 顶栏罩底色：深色模式用黑、浅色模式用白（顶值 0.5 与 VODHeroLayout.headerScrimOpacity 对应）
-    private var scrimColor: Color { scheme == .dark ? .black : .white }
 
     /// 2.6.6：海报精选下面的部分：热门电影 / 剧集 + 源标题（海报本身已移到 heroTop 里）；
     /// 豆瓣拿不到数据时整块不显示。grid 里和“没加源”的空状态共用这一块
@@ -1581,14 +1564,14 @@ struct SourcePickerSheet: View {
         vod.recentSourceIDs.compactMap { id in vod.enabledSources.first { $0.id == id } }
     }
     private var available: [VODSource] {
-        vod.enabledSources.filter { vod.latency[$0.id] != nil && !vod.latencyFailed.contains($0.id) }
-            .sorted { (vod.latency[$0.id] ?? Int.max) < (vod.latency[$1.id] ?? Int.max) }
+        // 2.6.8：可用 = 探测 ok 且未被播放判坏；排序按路分组 + 健康分（组内延迟截断 8000ms）
+        vod.sortedByLatency(vod.enabledSources.filter { vod.isAvailable($0) && !vod.isBad($0) })
     }
     private var untested: [VODSource] {
-        vod.enabledSources.filter { vod.latency[$0.id] == nil && !vod.latencyFailed.contains($0.id) }
+        vod.enabledSources.filter { !vod.isAvailable($0) && !vod.latencyFailed.contains($0.id) && !vod.isBad($0) }
     }
     private var failedList: [VODSource] {
-        vod.enabledSources.filter { vod.latencyFailed.contains($0.id) }
+        vod.enabledSources.filter { vod.latencyFailed.contains($0.id) || vod.isBad($0) }
     }
 
     var body: some View {
@@ -1640,8 +1623,11 @@ struct SourcePickerSheet: View {
                                 .foregroundColor(.primary).lineLimit(1)
                             Spacer()
                             SourceLatencyBadge(ms: vod.latency[s.id],
-                                         failed: vod.latencyFailed.contains(s.id),
-                                         testing: vod.testing.contains(s.id))
+                                         failed: vod.latencyFailed.contains(s.id) || vod.isBad(s),
+                                         testing: vod.testing.contains(s.id),
+                                         route: vod.latencyRoute[s.id] ?? "",
+                                         stale: vod.latencyStale[s.id] ?? false,
+                                         samples: vod.status[s.id]?.samples ?? 0)
                         }
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())

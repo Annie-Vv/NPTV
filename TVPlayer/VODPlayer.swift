@@ -58,6 +58,8 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
     var onPrevious: (() -> Void)?
     /// 所有内核都放不了这个地址：返回 true 表示外面接手（自动换线路），不显示错误面板
     var onAllEnginesFailed: ((String) -> Bool)?
+    /// 2.6.8：起播成功（出第一帧画面，见 logStartIfReady）：外面按源记账（播放成功权重 5）
+    var onPlayStarted: (() -> Void)?
     /// 跳过了一段插播广告（秒数）：播放页弹提示
     var onAdSkipped: ((Int) -> Void)?
     /// 锁屏封面
@@ -676,6 +678,7 @@ final class VODPlayer: NSObject, ObservableObject, VLCMediaPlayerDelegate {
         guard played, videoOK, !startLogged else { return }
         startLogged = true
         VODLog.i("播放", "起播成功：\(Self.coreName(core))，出画面用时 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒")
+        onPlayStarted?()
     }
 
     // MARK: 系统内核

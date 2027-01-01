@@ -292,6 +292,34 @@ enum VODDoH {
         return false
     }
 
+    // MARK: 网络变化监听（2.6.8）
+    /// NWPathMonitor（iOS 12+）：只做“网络变了”的触发器——Wi-Fi/蜂窝切换、断网恢复时
+    /// 通知调用方后台静默重测过期延迟。绝不直接测速、不碰探测 session。
+    /// 放在 VODDoH.swift（已 import Network）；不进 VODService.swift / VODProbeCache.swift
+    ///（那两个文件只用 Foundation、Linux 可编译测试）。
+    private static var pathMonitor: NWPathMonitor?
+    private static var pathMonitorStarted = false
+    private static var lastPathSignature: String?
+
+    static func startPathMonitor(onChange: @escaping () -> Void) {
+        guard !pathMonitorStarted else { return }
+        pathMonitorStarted = true
+        let m = NWPathMonitor()
+        pathMonitor = m
+        m.pathUpdateHandler = { path in
+            guard path.status == .satisfied else { return }
+            // 签名 = 状态 + 接口类型 + 是否计费网络：Wi-Fi 切蜂窝时状态仍是 satisfied，
+            // 只看状态发现不了变化；首次回调只记签名不触发
+            let sig = "\(path.status)-\(path.availableInterfaces.map { "\($0.type)" }.sorted().joined(separator: ","))-\(path.isExpensive)"
+            if let last = lastPathSignature, last != sig {
+                VODLog.i("网络", "网络变化（\(last) → \(sig)），后台静默重测过期延迟")
+                onChange()
+            }
+            lastPathSignature = sig
+        }
+        m.start(queue: DispatchQueue(label: "nptv.pathmonitor", qos: .utility))
+    }
+
     private final class Flag: @unchecked Sendable {
         private let l = NSLock()
         private var v = false

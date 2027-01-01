@@ -37,7 +37,8 @@ struct VODSourcesView: View {
     @State private var scannedLive: String?
 
     private var filteredSources: [VODSource] {
-        vod.sources.sorted { (vod.latency[$0.id] ?? Int.max) < (vod.latency[$1.id] ?? Int.max) }
+        // 2.6.8：按路分组 + 健康分排序（组内延迟截断 8000ms）
+        vod.sortedByLatency(vod.sources)
     }
     private var filteredParses: [VODParse] { vod.parses }
 
@@ -138,9 +139,9 @@ struct VODSourcesView: View {
                         Text(L("还没有影视源。点右上角“+”添加苹果CMS接口，或导入 TVBox 配置。"))
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    sourceGroup("available", L("可用 · 按延迟排序"), filteredSources.filter { vod.latency[$0.id] != nil && !vod.latencyFailed.contains($0.id) })
-                    sourceGroup("untested", L("未测"), filteredSources.filter { vod.latency[$0.id] == nil && !vod.latencyFailed.contains($0.id) })
-                    sourceGroup("failed", L("失效"), filteredSources.filter { vod.latencyFailed.contains($0.id) })
+                    sourceGroup("available", L("可用 · 按延迟排序"), filteredSources.filter { vod.isAvailable($0) && !vod.isBad($0) })
+                    sourceGroup("untested", L("未测"), filteredSources.filter { !vod.isAvailable($0) && !vod.latencyFailed.contains($0.id) && !vod.isBad($0) })
+                    sourceGroup("failed", L("失效"), filteredSources.filter { vod.latencyFailed.contains($0.id) || vod.isBad($0) })
                     if selectingSources && !vod.sources.isEmpty {
                         MultiSelectBar(total: vod.sources.count, selected: selectedSources.count,
                                        onToggleAll: {
@@ -545,7 +546,9 @@ struct VODSourcesView: View {
                 Text(s.api).font(.caption2).foregroundColor(.secondary).lineLimit(1)
             }
             Spacer()
-            SourceLatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id), testing: vod.testing.contains(s.id))
+            SourceLatencyBadge(ms: vod.latency[s.id], failed: vod.latencyFailed.contains(s.id) || vod.isBad(s), testing: vod.testing.contains(s.id),
+                               route: vod.latencyRoute[s.id] ?? "", stale: vod.latencyStale[s.id] ?? false,
+                               samples: vod.status[s.id]?.samples ?? 0)
             Toggle("", isOn: Binding(get: { s.enabled }, set: { _ in vod.toggle(s) })).labelsHidden()
                 .disabled(selectingSources)
         }

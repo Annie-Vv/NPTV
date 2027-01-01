@@ -206,15 +206,24 @@ extension View {
 }
 
 /// 实际延迟徽标：绿 <800ms / 橙 <2000ms / 红 ≥2000ms；未测「—」，失效「失效」
+/// 2.6.8：数字是暖连接等待首字节中位数（不是旧版流水线总耗时），旁边标路标
+/// （直连/备用/DoH/中转/网页）；延迟过期（>1 小时）置灰并标“旧”；样本 <3 标“~”表示样本不足
 struct SourceLatencyBadge: View {
     let ms: Int?
     var failed = false
     var testing = false
+    var route = ""
+    var stale = false
+    var samples = 0
     var body: some View {
         Group {
             if testing { ProgressView().scaleEffect(0.65).frame(width: 44) }
             else if failed { badge(L("失效"), .red) }
-            else if let ms = ms { badge("\(ms) ms", ms < 800 ? .green : (ms < 2000 ? .orange : .red)) }
+            else if let ms = ms {
+                let label = VODProbeCache.routeLabel(route)
+                let t = "\(ms) ms" + (label.isEmpty ? "" : " · \(label)") + (samples > 0 && samples < 3 ? " ~" : "") + (stale ? " · 旧" : "")
+                badge(t, stale ? .secondary : (ms < 800 ? .green : (ms < 2000 ? .orange : .red)))
+            }
             else { badge("—", .secondary) }
         }
     }

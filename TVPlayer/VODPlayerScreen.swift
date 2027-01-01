@@ -21,6 +21,28 @@ final class VODPlayback: ObservableObject, Identifiable {
     private var noticeTask: Task<Void, Never>?
     /// 这一集已经失败过的线路（自动换线路时跳过；用户手动选集 / 换线路时清空）
     private var failedLines = Set<Int>()
+    /// 2.6.8：播放健康记账去重（每集只记一次成功、一次失败；用户手动选集/换线时清掉本集的键）
+    private var healthLoggedSuccess = Set<String>()
+    private var healthLoggedFailure = Set<String>()
+    private func healthKey(episode e: Int) -> String { "\(item.sourceID.uuidString)-\(item.vodID)-\(e)" }
+    /// 2.6.8：起播成功记账（权重 5；logStartIfReady 每 start() 只触发一次，这里再按集去重一次，
+    /// applyClean 换列表重启也不会重复记）
+    private func recordPlaySuccess() {
+        let key = healthKey(episode: episode)
+        guard !healthLoggedSuccess.contains(key) else { return }
+        healthLoggedSuccess.insert(key)
+        guard let src = vod?.source(item.sourceID) else { return }
+        VODProbeCache.Store.shared.recordPlaySuccess(forKey: CMSAPI.dedupeKey(src))
+    }
+    /// 2.6.8：播放失败记账（权重 1；每集只记一次——同一集多条线路连着失败不重复扣分，
+    /// 3 次不同集失败才判坏；探测失败不走这里）
+    private func recordPlayFailure() {
+        let key = healthKey(episode: episode)
+        guard !healthLoggedFailure.contains(key) else { return }
+        healthLoggedFailure.insert(key)
+        guard let src = vod?.source(item.sourceID) else { return }
+        VODProbeCache.Store.shared.recordPlayFailure(forKey: CMSAPI.dedupeKey(src))
+    }
     /// 当前这次起播的开始位置（换线路时沿用）
     private var startPos: Double = 0
     private var closed = false
@@ -103,6 +125,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         p.onNext = { [weak self] in self?.next() }
         p.onPrevious = { [weak self] in self?.previous() }
         p.onAllEnginesFailed = { [weak self] why in self?.enginesFailed(why) ?? false }
+        p.onPlayStarted = { [weak self] in self?.recordPlaySuccess() }
         p.onAdSkipped = { [weak self] secs in self?.showNotice(LF("已跳过广告 %@ 秒", String(secs))) }
         p.onOutro = { [weak self] in self?.outroReached() }
         p.onPiPRestore = { [weak self] in self?.pipRestore() }
@@ -113,6 +136,9 @@ final class VODPlayback: ObservableObject, Identifiable {
     /// 选集 / 换线路（用户操作）：清空失败记录后起播
     func play(episode e: Int, line l: Int? = nil, resume: Bool) {
         failedLines = []
+        // 2.6.8：手动重试本集时清掉本集的健康记账去重键，新的起播重新记
+        healthLoggedSuccess.remove(healthKey(episode: e))
+        healthLoggedFailure.remove(healthKey(episode: e))
         start(episode: e, line: l, resume: resume, at: nil)
     }
 
@@ -428,6 +454,7 @@ final class VODPlayback: ObservableObject, Identifiable {
     private func switchLine(_ why: String) -> Bool {
         guard !closed else { return true }
         failedLines.insert(line)
+        recordPlayFailure()
         if let ep = current {
             VODService.forgetResolved(ep.url, source: vod?.source(item.sourceID), flag: lineName)
             if VODDead.isGone(why) { VODDead.shared.mark(ep.url, source: vod?.source(item.sourceID), flag: lineName, why: Self.goneCode(why)) }
@@ -454,6 +481,7 @@ final class VODPlayback: ObservableObject, Identifiable {
             // 所有线路都已知失效：显示“换源搜索”的提示（不用播放器默认的错误面板）
             if nextFallback(excluding: failedLines.union([line])) == nil, allLinesDead(name: ep.name, index: episode) {
                 let t = item.name, sub = subtitle
+                recordPlayFailure()
                 Task { [weak self] in
                     guard let self = self, !self.closed else { return }
                     VODLog.e("换线", "\(self.item.name) · \(ep.name)：所有线路都已知失效（源站 404）")
@@ -465,6 +493,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         guard nextFallback(excluding: failedLines.union([line])) != nil else {
             // 所有线路都试过了（和 TVBox / 影视仓一样）：显示错误，带「重试」「换源搜索同名」，不再自动循环重试
             let t = item.name, sub = subtitle
+            recordPlayFailure()
             Task { [weak self] in
                 guard let self = self, !self.closed else { return }
                 VODLog.e("换线", "\(self.item.name) · \(self.current?.name ?? "")：所有线路都无法播放（\(why)）")
@@ -629,6 +658,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         nextReady = nil
         guard let p = player else { return }
         p.onAllEnginesFailed = nil
+        p.onPlayStarted = nil
         if p.active, p.position > 0 { save(p.position, p.duration) }
         p.onProgress = nil
         p.onEnded = nil
