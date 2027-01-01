@@ -4,6 +4,11 @@ import Security
 #if canImport(Compression)
 import Compression
 #endif
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 /// 高级绕污染通道：直连网络对采集站域名存在 DNS 污染 / SNI / IP 层干扰时，
 /// 用国内 DoH（阿里 / 腾讯 / 360）竞速解析真实 IP，再直连 IP 建连：
@@ -46,19 +51,21 @@ enum VODDoH {
     /// 三家 DoH 并行竞速合并 IP 池（去重保序），单家 2.5 秒超时。
     /// fast：第一个返回非空 IP 的 provider 即胜出（其余取消），仍写缓存；
     /// prewarm 用它（检测只用第一个 IP，先拿到就走，不等三家合并）。默认非 fast 保持合并行为。
-    static func resolve(_ host: String, force: Bool = false, fast: Bool = false) async -> [String] {
+    /// 2.6.9：返回带定性——noSuchDomain = 各家一致回答域名不存在（NXDOMAIN/NODATA）；
+    /// DoH 全灭（不可达）时回落系统解析（getaddrinfo），不再直接判域名死刑。
+    static func resolve(_ host: String, force: Bool = false, fast: Bool = false) async -> (ips: [String], noSuchDomain: Bool) {
         let h = host.lowercased()
-        if isIPv4(h) { return [h] }
+        if isIPv4(h) { return ([h], false) }
         // 2.5.0：配置 hosts 映射（a=IP 直接用；a=别的主机 → 解析那个主机）
         if let mapped = VODConfigExtras.hostMap().lookup(h), mapped != h {
-            if isIPv4(mapped) { return [mapped] }
+            if isIPv4(mapped) { return ([mapped], false) }
             if VODConfigExtras.hostMap().lookup(mapped) == nil { return await resolve(mapped, force: force, fast: fast) }
         }
         lock.lock()
         let hit = cache[h]
         lock.unlock()
         if let hit, !force {
-            if Date().timeIntervalSince(hit.at) < ttl { return hit.ips }
+            if Date().timeIntervalSince(hit.at) < ttl { return (hit.ips, false) }
             // 过期：先用旧池，后台刷新
             lock.lock()
             let need = refreshing.insert(h).inserted
@@ -69,13 +76,41 @@ enum VODDoH {
                     lock.lock(); refreshing.remove(h); lock.unlock()
                 }
             }
-            return hit.ips
+            return (hit.ips, false)
         }
         return await resolveFresh(h, fast: fast)
     }
 
-    private static func resolveFresh(_ h: String, fast: Bool = false) async -> [String] {
+    /// 2.6.9：系统解析回落（DoH 全灭时）：getaddrinfo 走系统 DNS，不经过 DoH 端点。
+    /// 只在 DoH 判为不可达（不是 NXDOMAIN）时用；NXDOMAIN 不回落（域名本身不存在，
+    /// 系统解析也一样）。同步调用（系统解析器自带缓存，通常很快）；只取 A 记录，与 DoH 一致。
+    static func resolveSystem(_ host: String) -> [String] {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let rc = host.withCString { getaddrinfo($0, nil, &hints, &result) }
+        guard rc == 0, let head = result else { return [] }
+        defer { freeaddrinfo(result) }
+        var ips: [String] = []
+        var node: UnsafeMutablePointer<addrinfo>? = head
+        while let n = node {
+            let ai = n.pointee
+            if ai.ai_family == AF_INET, let sa = ai.ai_addr {
+                var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    ips.append(String(cString: buf))
+                }
+            }
+            node = ai.ai_next
+        }
+        return ips
+    }
+
+    private static func resolveFresh(_ h: String, fast: Bool = false) async -> (ips: [String], noSuchDomain: Bool) {
         // fast：第一个返回非空 IP 的 provider 即胜出，其余取消；胜出的 IP 仍写缓存。
+        // fast 不判定 NXDOMAIN（要等全部端点回答才定得了，违背 fast 的初衷）——返回 noSuchDomain=false。
         if fast {
             let custom = VODConfigExtras.dohServers()
             let found: [String] = await withTaskGroup(of: [String].self) { g in
@@ -91,45 +126,74 @@ enum VODDoH {
             if !found.isEmpty {
                 lock.lock(); cache[h] = (found, Date()); lock.unlock()
             }
-            return found
+            return (found, false)
         }
         var pool: [String] = []
-        // 2.5.0：配置里的 doh 服务器（RFC 8484 报文格式）先查，结果排在内置三家前面
+        var answered = 0
+        var noSuchCount = 0
+        var unreachableCount = 0
+        // 2.5.0：配置里的 doh 服务器（RFC 8484 报文格式）先查，结果排在内置三家前面。
+        // wire 格式没有 Status，只能分有 IP / 无 IP：无 IP 算 1 次 unreachable（不参与 NXDOMAIN 判定）。
         let custom = VODConfigExtras.dohServers()
         if !custom.isEmpty {
             await withTaskGroup(of: [String].self) { g in
                 for c in custom.prefix(4) { g.addTask { await queryWire(base: c.url, host: h) } }
                 for await ips in g { for ip in ips where !pool.contains(ip) { pool.append(ip) } }
             }
+            if pool.isEmpty { unreachableCount += 1 }
         }
-        await withTaskGroup(of: [String].self) { g in
+        await withTaskGroup(of: VODProbeCache.DoHOutcome.self) { g in
             for (_, base) in providers {
-                g.addTask { await query(base: base, host: h) }
+                g.addTask { await queryOutcome(base: base, host: h) }
             }
-            for await ips in g {
-                for ip in ips where !pool.contains(ip) { pool.append(ip) }
+            for await o in g {
+                answered += 1
+                switch o {
+                case .ips(let ips): for ip in ips where !pool.contains(ip) { pool.append(ip) }
+                case .noSuchDomain: noSuchCount += 1
+                case .unreachable: unreachableCount += 1
+                }
             }
         }
         if !pool.isEmpty {
             lock.lock(); cache[h] = (pool, Date()); lock.unlock()
+            return (pool, false)
         }
-        return pool
+        // 无 IP：端点一致回答域名不存在（且没有任何一家不可达）→ 死域名，不回落系统解析。
+        // 只要有一家不可达，就不能断定域名不存在——回落系统解析（2.6.7 的 8.5 秒 DoH 预解析
+        // 就是 DoH 全灭后直接判死，没给系统解析机会）。
+        if answered > 0, noSuchCount == answered, unreachableCount == 0 {
+            return ([], true)
+        }
+        let sys = resolveSystem(h)
+        if !sys.isEmpty {
+            lock.lock(); cache[h] = (sys, Date()); lock.unlock()
+            VODLog.i("网络", "DoH 全灭，回落系统解析 \(h) → \(sys.count) 个 IP")
+            return (sys, false)
+        }
+        return ([], false)
     }
 
-    private static func query(base: String, host: String) async -> [String] {
-        guard var comps = URLComponents(string: base) else { return [] }
+    /// 2.6.9：DoH JSON 查询——返回分类结果（Status 3/NODATA 与不可达分开；
+    /// 见 VODProbeCache.classifyDoH）。失败（超时/非 200/解析失败）一律是 .unreachable，
+    /// 不判域名死刑。
+    private static func queryOutcome(base: String, host: String) async -> VODProbeCache.DoHOutcome {
+        guard var comps = URLComponents(string: base) else { return .unreachable }
         comps.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
-        guard let u = comps.url else { return [] }
+        guard let u = comps.url else { return .unreachable }
         var req = URLRequest(url: u, timeoutInterval: 2.5)
         req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
         guard let (d, r) = try? await session.data(for: req),
               (r as? HTTPURLResponse)?.statusCode == 200,
-              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-              let answers = obj["Answer"] as? [[String: Any]] else { return [] }
-        return answers.compactMap { a -> String? in
-            guard (a["type"] as? Int) == 1, let ip = a["data"] as? String, isIPv4(ip) else { return nil }
-            return ip
-        }
+              let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return .unreachable }
+        let status = obj["Status"] as? Int
+        let answers = obj["Answer"] as? [[String: Any]] ?? []
+        return VODProbeCache.classifyDoH(status: status, answers: answers)
+    }
+
+    private static func query(base: String, host: String) async -> [String] {
+        if case .ips(let ips) = await queryOutcome(base: base, host: host) { return ips }
+        return []
     }
 
     /// 2.5.0：RFC 8484 GET（?dns=base64url 报文，application/dns-message）；有的服务器也认 JSON，失败再试 JSON
@@ -167,7 +231,7 @@ enum VODDoH {
                 g.addTask {
                     // fast：第一个返回 IP 的 provider 即胜出，不等三家合并；
                     // ECH 发现不在这里做（每主机多一次 DoH 查询，检测根本不用它的结果）
-                    let ips = await resolve(x.host, fast: true)
+                    let ips = await resolve(x.host, fast: true).ips
                     guard let ip = ips.first else { return false }
                     await warmConnect(host: x.host.lowercased(), ip: ip, port: x.port, scheme: x.scheme)
                     return true
@@ -260,7 +324,8 @@ enum VODDoH {
     /// 典型是目标站托管在 Cloudflare（Worker 出站 TCP 不能连回 Cloudflare 自家 IP），换端点也一样，直接放弃。
     static let relayRefused = "目标站拒绝中转（多为 Cloudflare 托管站，Worker 无法转发）"
     private static var relayRefusedHosts: [String: Date] = [:]   // 30 分钟内不再走中转
-    private static var relayIPFailures: [String: Date] = [:]     // 中转 IP 最近失败时间（10 分钟内排序沉底，只调优先级，不删 IP）
+    // 2.6.9：中转 IP 熔断状态已移到 VODProbeCache.Store（relayBreakers，持久化）；
+    // 这里不再另存一份内存版失败时间（两处记账会打架）。
     private static var backupDeadUntil = Date.distantPast        // 备用端点不可达时 10 分钟内跳过
 
     static func isRelayRefused(_ e: Error) -> Bool {
@@ -532,16 +597,22 @@ enum VODDoH {
         let path = epURL.path.isEmpty ? "/" : epURL.path
         onStage?("解析中转地址")
         let t0 = Date()
-        let ips = await resolve(epHost)
-        guard !ips.isEmpty else { throw VODError.network("DoH 解析不到中转端点 \(epHost)") }
+        let r = await resolve(epHost)
+        let ips = r.ips
+        guard !ips.isEmpty else {
+            throw VODError.network(r.noSuchDomain ? "DoH 解析不到中转端点 \(epHost)（域名不存在）" : "DoH 解析不到中转端点 \(epHost)")
+        }
         VODLog.i("网络", "ech-wk 解析 \(epHost) → \(ips.count) 个 IP · \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
-        // 2.6.7：最近 10 分钟内失败过的 IP 沉底（只调优先级，不删 IP；边缘 IP 会变，不硬编码）
-        lock.lock()
-        let penalized = Set(relayIPFailures.filter { Date().timeIntervalSince($0.value) < 600 }.keys)
-        lock.unlock()
-        let ordered = VODProbeCache.orderIPs(ips, penalized: penalized)
-        if ordered != ips {
-            VODLog.i("网络", "ech-wk IP 排序：\(penalized.count) 个最近失败 IP 沉底 → \(ordered.joined(separator: ","))")
+        // 2.6.9：熔断器——连续失败 3 次跳闸的 IP 1 小时内一次也不拨（到期只放 1 个半开试探），
+        // 不再只是排序沉底（2.6.7 的做法仍会每次都拨死 IP，死 IP 就是这么每次都超时）。
+        // 状态持久化在 VODProbeCache.Store（重启不失忆）；全在熔断中时直接失败，交给 URLSession 通道。
+        let ordered = VODProbeCache.Store.shared.relayIPsAllowed(ips)
+        guard !ordered.isEmpty else {
+            VODLog.w("网络", "ech-wk 全部 \(ips.count) 个 IP 都在熔断中，跳过直连，交给 URLSession 通道")
+            throw VODError.timeout
+        }
+        if ordered.count != ips.count {
+            VODLog.i("网络", "ech-wk 熔断跳过 \(ips.count - ordered.count) 个 IP → \(ordered.joined(separator: ","))")
         }
         onStage?("连接 Cloudflare（\(min(ordered.count, 4)) 个 IP 竞速）")
         // 多 IP 错峰 300ms 并行竞速，先成功者胜，不再逐个等满超时
@@ -553,11 +624,12 @@ enum VODDoH {
                         let d = try await wsExchange(ip: ip, epHost: epHost, port: port, secure: secure,
                                                      path: path, connectFrame: "CONNECT:\(host):80|\(httpReq)",
                                                      timeout: timeout, onStage: onStage)
+                        VODProbeCache.Store.shared.recordRelayIPSuccess(ip)
                         VODLog.i("网络", "ech-wk DoH-IP 直连救回 \(host)（端点 \(epHost) → \(ip)）· \(d.count) 字节 · \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
                         return .success(d)
                     } catch {
                         if !(error is CancellationError) {
-                            lock.lock(); relayIPFailures[ip] = Date(); lock.unlock()
+                            VODProbeCache.Store.shared.recordRelayIPFailure(ip)
                             VODLog.w("网络", "ech-wk IP \(ip) 失败（\(VODService.describe(error))）· \(Int(Date().timeIntervalSince(t0) * 1000)) ms")
                         }
                         return .failure(error)
@@ -803,7 +875,14 @@ enum VODDoH {
     /// DoH-IP 取数：解析 IP 池 → 前 4 个 IP 错峰 250ms 竞速建连发请求，先成功者胜。
     static func fetch(_ url: URL, timeout: TimeInterval = 5, ua: String? = nil) async throws -> Data {
         guard let host = url.host?.lowercased(), !host.isEmpty else { throw VODError.badURL }
-        let ips = await resolve(host)
+        // 2.6.9：域名不存在（各家 DoH 一致回答 NXDOMAIN/NODATA）直接报死域名，不再反复解析重试；
+        // 只是 DoH 不可达时 resolve() 内部已回落过系统解析，这里拿到的空就是系统解析也失败。
+        let r = await resolve(host)
+        if r.noSuchDomain {
+            VODLog.w("网络", "DoH：\(host) 域名不存在（NXDOMAIN），不再重试解析")
+            throw VODError.network("域名不存在")
+        }
+        let ips = r.ips
         guard !ips.isEmpty else { throw VODError.network("DoH 解析不到 \(host)") }
         lock.lock()
         let cooled = ipCooldown.filter { Date().timeIntervalSince($0.value) < 300 }

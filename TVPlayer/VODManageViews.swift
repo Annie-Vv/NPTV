@@ -189,7 +189,7 @@ struct VODSourcesView: View {
                         if vod.syncing.contains(c.id) {
                             ProgressView()
                         } else if c.canSync {
-                            Button(L("立即同步")) { Task { await vod.syncConfig(c.id) } }
+                            Button(L("立即同步")) { Task { await vod.syncConfig(c.id, force: true) } }
                                 .font(.caption.weight(.semibold))
                                 .buttonStyle(.bordered)
                         }

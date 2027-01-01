@@ -76,10 +76,14 @@ final class VODStore: ObservableObject {
     /// 直播 Store（同步配置订阅时导入直播用；RootView 出现时 attach）
     private weak var live: Store?
     private var syncTimer: Timer?
-    /// 2.6.7 pass 级防重：init 的 4 秒延迟任务、didBecomeActive、每小时 timer 三处都会调 syncDueConfigs，
-    /// 短时间内连跑多遍会重复下载同一订阅；per-subscription 的 syncing 集合不动
+    /// 2.6.9 pass 级防重（持久化）：init 的 4 秒延迟任务、didBecomeActive、每小时 timer 三处都会调
+    /// syncDueConfigs；2.6.7 的 60 秒内存守卫在重启后失效（2.6.8 日志里两遍同步相隔 110 秒，
+    /// 各是哪个触发点日志里没有生命周期行，无法从单份日志定死——但内存守卫拦不住重启后的
+    /// init 任务，也拦不住 didBecomeActive 的再次触发）。改成“上一次完整同步完成 5 分钟内
+    /// 不再重跑”，完成时间持久化到 UserDefaults（vodLastSyncPassAt），重启也认；
+    /// 跑一半被杀掉不算完成（时间不更新），下次还跑。
     private var syncPassRunning = false
-    private var lastSyncPassAt = Date.distantPast
+    private var lastSyncPassCompletedAt = Date.distantPast
 
     init() {
         let dec = JSONDecoder()
@@ -111,6 +115,8 @@ final class VODStore: ObservableObject {
         if currentSourceID == nil || !sources.contains(where: { $0.id == currentSourceID && $0.enabled }) {
             currentSourceID = enabledSources.first?.id
         }
+        // 2.6.9：上一次完整同步的完成时间（持久化，见 syncDueConfigs）
+        if let t = ud.object(forKey: "vodLastSyncPassAt") as? Date { lastSyncPassCompletedAt = t }
         VODConfigExtras.store(configs)
         loaded = true
         VODStoreBridge.current = self
@@ -735,9 +741,16 @@ final class VODStore: ObservableObject {
         return sum
     }
 
-    /// 立即同步一个配置订阅
-    func syncConfig(_ id: UUID) async {
+    /// 立即同步一个配置订阅。force = 手动“立即同步”按钮（用户明确要就现在跑，不受 5 分钟守卫拦）；
+    /// 自动 pass 与导入后同步走默认 force=false：5 分钟内刚同步成功过（lastSync 就是成功时间，
+    /// 失败/多仓列表时会被回拨 11 小时，不会误拦）的订阅直接跳过——同一订阅短时间内
+    /// 重复下载是 2.6.8 日志里两遍同步的根因之一。
+    func syncConfig(_ id: UUID, force: Bool = false) async {
         guard let sub0 = configs.first(where: { $0.id == id }), sub0.canSync, !syncing.contains(id) else { return }
+        if !force, let t = sub0.lastSync, Date().timeIntervalSince(t) < 300 {
+            VODLog.i("配置订阅", "\(sub0.name)：5 分钟内刚同步成功过，跳过")
+            return
+        }
         syncing.insert(id)
         defer { syncing.remove(id) }
         do {
@@ -762,16 +775,19 @@ final class VODStore: ObservableObject {
     }
 
     /// 到时间的配置订阅（自动同步开着、超过 12 小时）逐个同步
-    /// 2.6.7 pass 级防重：同一 pass 正在跑、或距上次 pass 开始不到 60 秒，直接跳过
+    /// 2.6.9 pass 级防重（持久化）：同一 pass 正在跑、或距上一次完整同步完成不到 5 分钟，直接跳过。
+    /// 手动“立即同步”不走这里（syncConfig force:true），不受拦。
     func syncDueConfigs() {
-        guard !syncPassRunning, Date().timeIntervalSince(lastSyncPassAt) >= 60 else { return }
+        guard !syncPassRunning, Date().timeIntervalSince(lastSyncPassCompletedAt) >= 300 else { return }
         syncPassRunning = true
-        lastSyncPassAt = Date()
         let due = configs.filter { $0.due() && !syncing.contains($0.id) }
         guard !due.isEmpty else { syncPassRunning = false; return }
         Task {
             defer { self.syncPassRunning = false }
             for c in due { await self.syncConfig(c.id) }
+            // 完整一轮跑完才记时间（持久化，重启也认）
+            self.lastSyncPassCompletedAt = Date()
+            self.ud.set(Date(), forKey: "vodLastSyncPassAt")
         }
     }
 

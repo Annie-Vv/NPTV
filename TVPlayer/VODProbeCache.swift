@@ -15,6 +15,110 @@ enum VODProbeCache {
     static let latencyTTL: TimeInterval = 1 * 3600
     /// 2.6.8：排序用的延迟封顶（抄 tvbox-lan LATENCY_CAP_MS）
     static let latencyCap = 8000
+    /// 2.6.9：浏览取数总预算（秒）：直连 + 备用 + DoH + 网页 + 中转五腿合计上限。
+    /// 每腿另有自己的短时限；总预算是防止某腿无视时限的安全网（WKWebView 这类）。
+    static let browseBudget: TimeInterval = 20
+    /// 2.6.9：浏览写回的证据维度（tvbox-lan dims 模型：search 权重 1、detail 权重 2、play 权重 5）。
+    enum BrowseKind { case search, detail }
+
+    /// 2.6.9：直连腿时限（秒）按健康分分档（分档点抄 tvbox-lan 阈值 ±20）：
+    /// 分高（≥20，有播放成功或延迟很低）给足 5 秒；分中给 3.5 秒；
+    /// 分低（≤ -20，多次失败）只给 2.5 秒就走下一腿——直连已死时不浪费等待。
+    /// 无样本时健康分 -8（平滑 +4、无延迟按 8000 惩罚），落中档 3.5 秒。
+    static func directLegTimeout(score: Double) -> TimeInterval {
+        if score >= 20 { return 5 }
+        if score > -20 { return 3.5 }
+        return 2.5
+    }
+
+    /// 2.6.9：网络类失败（熔断器/直连失败记账只认这些；服务器有回包的
+    /// HTTP/HTML/空内容不算——那是内容问题，不是连不上）。
+    static func isNetworkFailureMessage(_ msg: String) -> Bool {
+        msg == "timeout" || msg == "tls"
+            || msg.contains("未能连接") || msg.contains("无法连接")
+            || msg.contains("中断") || msg.contains("未能找到")
+    }
+
+    /// 2.6.9 Single-Flight key：完整归一化 URL（含 query——go-chi/stampede 只哈希 path
+    /// 会串结果，是反面教训）+ Range 标记 + UA + 请求头指纹（头不同 = 不同请求，不共享）。
+    /// 归一化只靠 URL 自身的 scheme/host 小写——绝不先 parse 再 encode（query 原样进 key）。
+    static func flightKey(url: URL, range: Bool, ua: String, headers: [String: String]) -> String {
+        var k = url.absoluteString
+        if range { k += "|range" }
+        k += "|ua=" + ua
+        if !headers.isEmpty {
+            k += "|h=" + headers.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "&")
+        }
+        return k
+    }
+
+    /// DoH 单端点查询结果（供 VODDoH.query() 用；Status 语义见 RFC 8484 JSON API）：
+    /// .ips = 拿到 A 记录；.noSuchDomain = 端点明确回答域名不存在（Status 3 NXDOMAIN，
+    /// 或 Status 0 但无 A 记录 = NODATA，对直连等于死域名）；.unreachable = 请求失败/超时/
+    /// 非 200 或其他 Status（端点本身不可达，不是域名问题——这时要回落系统解析，不能判域名死刑）。
+    enum DoHOutcome: Equatable {
+        case ips([String])
+        case noSuchDomain
+        case unreachable
+    }
+
+    static func classifyDoH(status: Int?, answers: [[String: Any]]) -> DoHOutcome {
+        guard let status else { return .unreachable }
+        let ips = answers.compactMap { a -> String? in
+            guard (a["type"] as? Int) == 1, let ip = a["data"] as? String, isIPv4(ip) else { return nil }
+            return ip
+        }
+        if !ips.isEmpty { return .ips(ips) }
+        if status == 3 || status == 0 { return .noSuchDomain }
+        return .unreachable
+    }
+
+    private static func isIPv4(_ s: String) -> Bool {
+        let parts = s.split(separator: ".")
+        return parts.count == 4 && parts.allSatisfy { p in Int(p).map { (0...255).contains($0) } ?? false }
+    }
+
+    /// 2.6.9 熔断器状态（sony gobreaker 三态，纯数据，可单测；持久化到 UserDefaults，
+    /// App 重启也不失忆——否则每重启一次死 IP 又要重新拨 3 次才跳闸）。
+    struct BreakerState: Codable, Equatable {
+        /// 连续失败次数（成功清零）
+        var consecutiveFailures: Int = 0
+        /// 跳闸时间（nil = 闭合）；跳闸后 openSeconds 内一次也不拨
+        var openedAt: Date? = nil
+        /// 半开试探进行中（到期后只放 1 个试探，其他调用直接拒绝）
+        var probeInFlight: Bool = false
+    }
+
+    enum CircuitBreaker {
+        /// 连续失败满这个次数跳闸（gobreaker 默认 6；NPTV 按现有节奏取 3，
+        /// 与 isBad 的“连续 3 次播放失败判坏”同档）
+        static let tripFailures = 3
+        /// 直连熔断打开时长：10 分钟（现有 relayIPFailures / backupDeadUntil 的量级）
+        static let hostOpenSeconds: TimeInterval = 600
+        /// 中转 IP 熔断打开时长：1 小时（现有“3 次超时退避 1 小时”的量级）
+        static let relayOpenSeconds: TimeInterval = 3600
+
+        /// 纯函数：当前状态能不能拨？返回 (allow, probe)。
+        /// 闭合 → 能拨；打开未到期 → 不能拨；打开已到期且无试探在途 → 能拨（这次就是唯一的半开试探）。
+        static func allows(_ s: BreakerState, openSeconds: TimeInterval, now: Date = Date()) -> (allow: Bool, probe: Bool) {
+            guard let opened = s.openedAt else { return (true, false) }
+            if now.timeIntervalSince(opened) < openSeconds { return (false, false) }
+            if s.probeInFlight { return (false, false) }
+            return (true, true)
+        }
+
+        /// 纯函数：成功 → 闭合（失败计数、跳闸时间、试探标记全清）。
+        static func onSuccess(_ s: BreakerState) -> BreakerState { BreakerState() }
+
+        /// 纯函数：失败 → 连续失败 +1；满阈值跳闸（记跳闸时间）；试探标记清除（这次试探已出结果）。
+        static func onFailure(_ s: BreakerState, tripFailures: Int = tripFailures, now: Date = Date()) -> BreakerState {
+            var x = s
+            x.consecutiveFailures += 1
+            x.probeInFlight = false
+            if x.consecutiveFailures >= tripFailures { x.openedAt = now }
+            return x
+        }
+    }
 
     struct Entry: Codable, Equatable {
         var ok: Bool
@@ -83,6 +187,18 @@ enum VODProbeCache {
         var playFails: Int = 0
         var lastPlayOK: Date? = nil
         var lastPlayFail: Date? = nil
+        /// 2.6.9：浏览/搜索证据原始计数（tvbox-lan dims 模型；权重在 totals() 里乘：
+        /// search 权重 1、detail 权重 2；play 仍记在 success/failure 里，每次成功 +5、失败 +1）。
+        var searchOK: Double = 0
+        var searchFail: Double = 0
+        var detailOK: Double = 0
+        var detailFail: Double = 0
+    }
+
+    /// 2.6.9：健康分用的加权合计（纯函数，可单测；tvbox-lan WEIGHTS search 1 / detail 2 / play 5）。
+    static func totals(_ h: Health) -> (success: Double, failure: Double) {
+        (h.success + h.searchOK * 1 + h.detailOK * 2,
+         h.failure + h.searchFail * 1 + h.detailFail * 2)
     }
 
     /// 2.6.8：健康分（纯函数，可单测；抄 tvbox-lan 公式）：
@@ -130,9 +246,14 @@ enum VODProbeCache {
         private let relayKey = "vodRelayFirst"
         /// 2.6.8：播放健康分（播放成功/失败记账）
         private let healthKey = "vodProbeHealth"
+        /// 2.6.9：熔断器状态（每 host 直连一个，每 relay IP 一个；持久化，重启不失忆）
+        private let hostBreakerKey = "vodBreakerHosts"
+        private let relayBreakerKey = "vodBreakerRelayIPs"
         private var entries: [String: Entry] = [:]
         private var relayFirst: [String: Date] = [:]
         private var health: [String: Health] = [:]
+        private var hostBreakers: [String: BreakerState] = [:]
+        private var relayBreakers: [String: BreakerState] = [:]
         private var loaded = false
 
         private func load() {
@@ -145,11 +266,17 @@ enum VODProbeCache {
                let m = try? JSONDecoder().decode([String: Date].self, from: d) { relayFirst = m }
             if let d = ud.data(forKey: healthKey),
                let m = try? JSONDecoder().decode([String: Health].self, from: d) { health = m }
+            if let d = ud.data(forKey: hostBreakerKey),
+               let m = try? JSONDecoder().decode([String: BreakerState].self, from: d) { hostBreakers = m }
+            if let d = ud.data(forKey: relayBreakerKey),
+               let m = try? JSONDecoder().decode([String: BreakerState].self, from: d) { relayBreakers = m }
             // 2.6.8 迁移：旧版 Entry 没有 measuredAt，ms 是流水线累计总耗时
             // （如 46408ms 这种毒数据），不能再当延迟用——只保留可用性，延迟清零，
             // 下次探测重新量。只迁移一次（写回后 measuredAt 非空）。
+            // 2.6.9：只迁 ms != 0 的（毒数据一定非零）；recordBrowse 新建的无延迟条目
+            // （ms == 0、measuredAt == nil、route 是刚写回的赢家路）不能被清掉 route。
             var migrated = false
-            for (k, var e) in entries where e.measuredAt == nil {
+            for (k, var e) in entries where e.measuredAt == nil && e.ms != 0 {
                 e.ms = 0; e.ttfbMs = nil; e.samples = 0; e.route = ""
                 entries[k] = e; migrated = true
             }
@@ -163,6 +290,12 @@ enum VODProbeCache {
         }
         private func saveHealth() {
             if let d = try? JSONEncoder().encode(health) { UserDefaults.standard.set(d, forKey: healthKey) }
+        }
+        private func saveHostBreakers() {
+            if let d = try? JSONEncoder().encode(hostBreakers) { UserDefaults.standard.set(d, forKey: hostBreakerKey) }
+        }
+        private func saveRelayBreakers() {
+            if let d = try? JSONEncoder().encode(relayBreakers) { UserDefaults.standard.set(d, forKey: relayBreakerKey) }
         }
 
         /// 未过期才返回；过期条目顺手清掉。
@@ -209,13 +342,44 @@ enum VODProbeCache {
             health[key] = h; saveHealth()
         }
 
-        /// 2.6.8：该源的健康分（延迟惩罚用缓存里的暖 TTFB；无延迟按 8000ms 封顶）。
+        /// 2.6.9：浏览/搜索/详情写回（tvbox-lan dims 模型 + FongMi NetCache 失败保旧值）：
+        /// 成功 → 合并进同一条 Entry（ok=true、at=now、route=赢下的路；已有的暖 TTFB/样本/
+        /// 测量时间原样保留——浏览没有暖样本，绝不能用 nil 覆盖检测量到的延迟；更绝不写
+        /// 浏览墙钟总耗时）+ 按 kind 记一维成功证据；失败 → 只记一维失败证据，Entry 一个字
+        /// 不动（旧值由 latencyTTL 与 stale 展示处理，失败不污染缓存）。检测面板读同一份，
+        /// 不再出现“浏览刚救回、检测还显示超时”。
+        func recordBrowse(forKey key: String, ok: Bool, route: String, kind: BrowseKind, now: Date = Date()) {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            var h = health[key] ?? Health()
+            if ok {
+                var e = entries[key] ?? Entry(ok: true, ms: 0, message: "", at: now)
+                e.ok = true; e.at = now
+                if !route.isEmpty { e.route = route }
+                entries[key] = e
+                saveEntries()
+                switch kind {
+                case .search: h.searchOK += 1
+                case .detail: h.detailOK += 1
+                }
+            } else {
+                switch kind {
+                case .search: h.searchFail += 1
+                case .detail: h.detailFail += 1
+                }
+            }
+            health[key] = h; saveHealth()
+        }
+
+        /// 2.6.9：该源的健康分（延迟惩罚用缓存里的暖 TTFB；无延迟按 8000ms 封顶；
+        /// 成功/失败合计含三维证据：播放权重 5、搜索 1、详情 2）。
         func score(forKey key: String, now: Date = Date()) -> Double {
             lock.lock(); defer { lock.unlock() }
             load()
             let h = health[key] ?? Health()
             let lat = entries[key]?.ttfbMs
-            return VODProbeCache.healthScore(success: h.success, failure: h.failure,
+            let t = VODProbeCache.totals(h)
+            return VODProbeCache.healthScore(success: t.success, failure: t.failure,
                                              latencyMs: lat, lastPlayOK: h.lastPlayOK, now: now)
         }
 
@@ -225,8 +389,78 @@ enum VODProbeCache {
             load()
             guard let h = health[key], h.playFails >= 3 else { return false }
             let lat = entries[key]?.ttfbMs
-            return VODProbeCache.healthScore(success: h.success, failure: h.failure,
+            let t = VODProbeCache.totals(h)
+            return VODProbeCache.healthScore(success: t.success, failure: t.failure,
                                              latencyMs: lat, lastPlayOK: h.lastPlayOK, now: now) < 0
+        }
+
+        // MARK: 2.6.9 熔断器（每 host 直连一个，每 relay IP 一个；状态持久化）
+
+        /// 直连腿能不能拨？闭合 → 能；打开未到期 → 不能；打开已到期 → 只放 1 个半开试探
+        /// （本次调用拿到试探权并记下，其他调用直接拒绝——原子操作，锁内完成）。
+        /// 注意：跳过不计失败（腿没跑，不延长跳闸）；半开试探的结果由 recordDirectSuccess/Failure 结算。
+        func directAllowed(host: String, now: Date = Date()) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            let k = host.lowercased()
+            var s = hostBreakers[k] ?? BreakerState()
+            let r = CircuitBreaker.allows(s, openSeconds: CircuitBreaker.hostOpenSeconds, now: now)
+            if r.probe {
+                s.probeInFlight = true
+                hostBreakers[k] = s; saveHostBreakers()
+            }
+            return r.allow
+        }
+
+        /// 直连腿成功 → 熔断器闭合（失败计数、跳闸时间、试探标记全清）。
+        func recordDirectSuccess(host: String) {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            if hostBreakers.removeValue(forKey: host.lowercased()) != nil { saveHostBreakers() }
+        }
+
+        /// 直连腿网络类失败 → 连续失败 +1；满 3 次跳闸（10 分钟内一次也不拨）。
+        /// 只认网络类失败（调用方先过 isNetworkFailureMessage）；HTTP/HTML/空内容不记。
+        func recordDirectFailure(host: String, now: Date = Date()) {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            let k = host.lowercased()
+            hostBreakers[k] = CircuitBreaker.onFailure(hostBreakers[k] ?? BreakerState(), now: now)
+            saveHostBreakers()
+        }
+
+        /// 中转 IP 列表里现在能拨的（闭合的 + 至多 1 个半开试探），保持原顺序；
+        /// 全在熔断中时返回空——调用方不要拨任何 IP，改走 URLSession 通道。
+        func relayIPsAllowed(_ ips: [String], now: Date = Date()) -> [String] {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            var out: [String] = []
+            var changed = false
+            for ip in ips {
+                var s = relayBreakers[ip] ?? BreakerState()
+                let r = CircuitBreaker.allows(s, openSeconds: CircuitBreaker.relayOpenSeconds, now: now)
+                if r.allow {
+                    if r.probe { s.probeInFlight = true; relayBreakers[ip] = s; changed = true }
+                    out.append(ip)
+                }
+            }
+            if changed { saveRelayBreakers() }
+            return out
+        }
+
+        /// 中转 IP 成功 → 熔断器闭合。
+        func recordRelayIPSuccess(_ ip: String) {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            if relayBreakers.removeValue(forKey: ip) != nil { saveRelayBreakers() }
+        }
+
+        /// 中转 IP 失败 → 连续失败 +1；满 3 次跳闸（1 小时内一次也不拨）。
+        func recordRelayIPFailure(_ ip: String, now: Date = Date()) {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            relayBreakers[ip] = CircuitBreaker.onFailure(relayBreakers[ip] ?? BreakerState(), now: now)
+            saveRelayBreakers()
         }
 
         /// 该主机是否标记为“直连失败过，下次直接走中转”（未过期才算）。
@@ -258,7 +492,8 @@ enum VODProbeCache {
             lock.lock(); defer { lock.unlock() }
             load()
             entries.removeAll(); relayFirst.removeAll(); health.removeAll()
-            saveEntries(); saveRelay(); saveHealth()
+            hostBreakers.removeAll(); relayBreakers.removeAll()
+            saveEntries(); saveRelay(); saveHealth(); saveHostBreakers(); saveRelayBreakers()
         }
     }
 }

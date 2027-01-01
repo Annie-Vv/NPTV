@@ -104,8 +104,39 @@ enum VODService {
         if first { VODLog.e("网络", text) }
     }
 
-    static func get(_ url: URL, timeout: TimeInterval = 12, range: Bool = false, headers: [String: String] = [:],
+    /// 2.6.9 Single-Flight：同一 URL 在途只发一份（ysc-helper sf_map / purefence actor 形态）。
+    /// 共享任务是非结构化 Task：等待者取消不取消它（取消只断开等待者）；失败不缓存，
+    /// 错误原样抛给每个等待者（不归 nil，退避才能区分超时/DNS/证书）；只去重“同时在途”的，
+    /// 顺序发出的两次请求各跑各的（采样那种就靠这个）。
+    private actor FlightBoard {
+        static let shared = FlightBoard()
+        private var inflight: [String: Task<(Data, HTTPURLResponse), Error>] = [:]
+        func flight(for key: String, make: @Sendable @escaping () async throws -> (Data, HTTPURLResponse)) async throws -> (Data, HTTPURLResponse) {
+            if let t = inflight[key] { return try await t.value }
+            let t = Task { try await make() }
+            inflight[key] = t
+            do {
+                let r = try await t.value
+                inflight[key] = nil
+                return r
+            } catch {
+                inflight[key] = nil
+                throw error
+            }
+        }
+    }
+
+    /// 2.6.9：默认超时 12 秒 → 8 秒；同一 URL 并发只发一份（见 FlightBoard）。
+    static func get(_ url: URL, timeout: TimeInterval = 8, range: Bool = false, headers: [String: String] = [:],
                     ua: String? = nil) async throws -> (Data, HTTPURLResponse) {
+        let key = VODProbeCache.flightKey(url: url, range: range, ua: ua ?? userAgent, headers: headers)
+        return try await FlightBoard.shared.flight(for: key) {
+            try await getUnshared(url, timeout: timeout, range: range, headers: headers, ua: ua)
+        }
+    }
+
+    private static func getUnshared(_ url: URL, timeout: TimeInterval, range: Bool, headers: [String: String],
+                                    ua: String?) async throws -> (Data, HTTPURLResponse) {
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
         req.setValue(ua ?? userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("*/*", forHTTPHeaderField: "Accept")
@@ -113,7 +144,9 @@ enum VODService {
         if range { req.setValue("bytes=0-4095", forHTTPHeaderField: "Range") }
         let t0 = Date()
         do {
-            let (d, r) = try await session.data(for: req)
+            // 2.6.9：总 deadline 硬上限——URLSession 自己的超时是“包间 idle”，DNS 卡住或
+            // 服务器一字节一字节喂时它不管用；withTimeout 到时真取消（FongMi bindDeadline 形态）。
+            let (d, r) = try await withTimeout(timeout) { try await session.data(for: req) }
             guard let h = r as? HTTPURLResponse else { throw VODError.network("no response") }
             guard (200..<400).contains(h.statusCode) else { throw VODError.http(h.statusCode) }
             VODLog.i("网络", "\(h.statusCode) · \(VODLog.ms(t0)) ms · \(d.count) 字节 · \(VODLog.short(url))")
@@ -226,15 +259,60 @@ enum VODService {
     /// 浏览路径一口气走完记忆→备用→网页，检测与浏览行为一致（2.0.9 检测可用点进去超时就是因为不一致）。
     enum PageMode { case first, alt, web, doh, browse, browseAlt }
 
-    private static func page(_ s: VODSource, _ url: URL?, timeout: TimeInterval = 12,
-                             headers: [String: String] = [:], mode: PageMode = .browse) async throws -> VODPage {
+    /// 2.6.9：浏览取数总入口——总预算 + 每腿短时限 + 直连熔断 + 三路写回。
+    /// 总预算 = 站点显式 timeout（有则 min(·, 20)）否则 20 秒（browseBudget）；
+    /// 成功/失败都写回同一份健康记录（recordBrowse：成功合并路标、不碰暖 TTFB；
+    /// 失败只记证据、不覆盖旧值）；“不支持搜索”与取消不记失败。
+    private static func page(_ s: VODSource, _ url: URL?, timeout: TimeInterval = 8,
+                             headers: [String: String] = [:], mode: PageMode = .browse,
+                             dim: VODProbeCache.BrowseKind = .search) async throws -> VODPage {
+        let key = CMSAPI.dedupeKey(s)
+        let budget = s.timeout > 0 ? min(s.requestTimeout(timeout), VODProbeCache.browseBudget) : VODProbeCache.browseBudget
+        do {
+            let (pg, route) = try await withTimeout(budget) {
+                try await pageChain(s, url, timeout: timeout, headers: headers, mode: mode, budget: budget)
+            }
+            VODProbeCache.Store.shared.recordBrowse(forKey: key, ok: true, route: route, kind: dim)
+            return pg
+        } catch {
+            if !(error is CancellationError), !isNoSearchError(error) {
+                VODProbeCache.Store.shared.recordBrowse(forKey: key, ok: false, route: "", kind: dim)
+            }
+            throw error
+        }
+    }
+
+    private static func isNoSearchError(_ e: Error) -> Bool {
+        if case VODError.noSearch = e { return true }
+        return false
+    }
+
+    /// 2.6.9：取数链（page 的本体，返回页面 + 赢下的路）。
+    /// 每腿时限 = min(腿上限, 剩余预算)：直连按健康分 2.5/3.5/5 秒、备用 4 秒、
+    /// DoH 4 秒、网页 6 秒、中转 5 秒；顺序仍是直连 → 备用 → DoH → 网页 → 中转，
+    /// 中转只在最后（走直连、中转只备选）；直连熔断中时跳过直连腿（不拨、不记失败），
+    /// 半开试探由 directAllowed 原子发放 1 个。
+    private static func pageChain(_ s: VODSource, _ url: URL?, timeout: TimeInterval,
+                                  headers: [String: String], mode: PageMode, budget: TimeInterval) async throws -> (VODPage, String) {
         guard let base = url else { throw VODError.badURL }
         // 2.5.0：站点 header 每次请求都带上（调用方显式给的优先）；站点 timeout 覆盖默认超时
         let headers = s.headers.merging(headers) { _, b in b }
         let timeout = s.requestTimeout(timeout)
+        let deadline = Date().addingTimeInterval(budget)
+        func remaining() -> TimeInterval { max(0, deadline.timeIntervalSinceNow) }
+        /// 腿时限：不超过腿上限，也不超过剩余预算；剩余不足 0.5 秒时直接报超时，不再开新腿。
+        func leg(_ cap: TimeInterval) throws -> TimeInterval {
+            guard remaining() > 0.5 else { throw VODError.timeout }
+            return min(cap, remaining())
+        }
+        let host = base.host?.lowercased()
+        // 直连熔断只拦“主直连腿”（browse/browseAlt/first）；alt 轮本身就是备用腿，不拦；
+        // doh/web 分支在下面直接返回，也不走这条判断。
+        let checkBreaker = (mode == .browse || mode == .browseAlt || mode == .first)
+        let directAllowed = !checkBreaker || host.map { VODProbeCache.Store.shared.directAllowed(host: $0) } ?? true
         // 2.5.0：配置 hosts 映射到的主机：直接走 DoH-IP 通道（按映射 IP 连，SNI / Host 仍是原主机名）
         if mode != .doh, VODConfigExtras.hostMap().lookup(base.host) != nil {
-            do { return try await dohPage(s, base, timeout: timeout) }
+            do { return (try await dohPage(s, base, timeout: leg(min(4, timeout))), "doh") }
             catch { VODLog.w("接口", "\(s.name)：hosts 映射通道失败（\(describe(error))），按常规通道") }
         }
         // 起始通道：alt/web 轮直接翻转；其余先用持久化记忆（重启后 http 主机直通，不再先超时）
@@ -255,14 +333,14 @@ enum VODService {
             }
         }
         if mode == .doh {
-            let pg = try await dohPage(s, base, timeout: timeout)
+            let pg = try await dohPage(s, base, timeout: leg(min(4, timeout)))
             await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "doh")
-            return pg
+            return (pg, "doh")
         }
         if (mode == .browse || mode == .first),
            let ch = await VODHostMemo.shared.channel(base.host), ch.ua == "doh" {
             do {
-                return try await dohPage(s, base, timeout: timeout)
+                return (try await dohPage(s, base, timeout: leg(min(4, timeout))), "doh")
             } catch {
                 if let h = base.host { VODDoH.invalidate(host: h) }
                 VODLog.w("接口", "\(s.name)：DoH-IP 记忆通道失效（\(describe(error))），回退直连")
@@ -270,30 +348,42 @@ enum VODService {
         }
         if mode == .web {
             // 第三轮：网页通道加载翻转后的地址（双超时多半 https 不通，http 在浏览器里再验一次）
-            let pg = try await webPage(s, start, timeout: timeout)
+            let pg = try await webPage(s, start, timeout: leg(min(6, timeout)))
             await VODHostMemo.shared.mark(base.host, scheme: start.scheme?.lowercased() ?? "https", ua: "web")
             postSchemeFix(s, scheme: start.scheme?.lowercased() ?? "https")
-            return pg
+            return (pg, "web")
         }
+        // 直连腿时限按健康分分档（分低给更短 deadline，失败即走下一腿）
+        let directCap = VODProbeCache.directLegTimeout(score: VODProbeCache.Store.shared.score(forKey: CMSAPI.dedupeKey(s)))
         do {
-            let pg = try await fetchPage(s, start, timeout: timeout, headers: headers, ua: startUA)
+            if !directAllowed {
+                VODLog.w("接口", "\(s.name)：直连熔断中（连续失败已跳闸），跳过直连腿")
+                throw VODError.timeout
+            }
+            let pg = try await fetchPage(s, start, timeout: leg(min(directCap, timeout)), headers: headers, ua: startUA)
             if startKind == "okhttp" || start.scheme?.lowercased() != base.scheme?.lowercased() {
                 await VODHostMemo.shared.mark(base.host, scheme: start.scheme?.lowercased() ?? "https", ua: startKind)
             }
             if mode == .alt { postSchemeFix(s, scheme: start.scheme?.lowercased() ?? "http") }
-            return pg
+            if checkBreaker, let h = host { VODProbeCache.Store.shared.recordDirectSuccess(host: h) }
+            return (pg, startUA != nil || start.scheme?.lowercased() != base.scheme?.lowercased() ? "alt" : "direct")
         } catch {
             let msg = describe(error)
+            // 只记真实跑过的直连腿的网络类失败；熔断跳过（directAllowed == false）不记，
+            // HTTP/HTML/空内容这些有回包的也不记。
+            if checkBreaker, directAllowed, let h = host, VODProbeCache.isNetworkFailureMessage(msg) {
+                VODProbeCache.Store.shared.recordDirectFailure(host: h)
+            }
             guard mode == .browse || mode == .browseAlt, altEligible(msg) else { throw error }
             // 备用通道：翻转 scheme + okhttp UA（与检测第二轮完全一致）
             if let fu = flippedSchemeURL(start) {
                 VODLog.w("接口", "\(s.name)：\(msg)，备用通道重试（\(fu.scheme ?? "") + okhttp）")
                 do {
-                    let pg = try await fetchPage(s, fu, timeout: min(timeout, 8), headers: headers, ua: altUserAgent)
+                    let pg = try await fetchPage(s, fu, timeout: leg(min(4, timeout)), headers: headers, ua: altUserAgent)
                     await VODHostMemo.shared.mark(base.host, scheme: fu.scheme?.lowercased() ?? "http", ua: "okhttp")
                     postSchemeFix(s, scheme: fu.scheme?.lowercased() ?? "http")
                     VODLog.i("接口", "\(s.name)：备用通道救回，已记住该主机通道")
-                    return pg
+                    return (pg, "alt")
                 } catch {
                     if mode == .browseAlt { throw error }
                     VODLog.w("接口", "\(s.name)：备用通道也失败（\(describe(error))），试网页通道")
@@ -301,27 +391,27 @@ enum VODService {
             } else if mode == .browseAlt { throw error }
             // DoH-IP 通道：绕开污染 DNS 直连真实 IP（SNI/证书按原主机名）
             do {
-                let pg = try await dohPage(s, base, timeout: min(max(timeout, 5), 8))
+                let pg = try await dohPage(s, base, timeout: leg(min(4, timeout)))
                 await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "doh")
                 VODLog.i("接口", "\(s.name)：DoH-IP 通道救回，已记住该主机通道")
-                return pg
+                return (pg, "doh")
             } catch {
                 VODLog.w("接口", "\(s.name)：DoH-IP 通道也失败（\(describe(error))），试网页通道")
             }
             // 网页通道：WKWebView 加载原地址过 JS 挑战
             do {
-                let pg = try await webPage(s, base, timeout: max(timeout, 10))
+                let pg = try await webPage(s, base, timeout: leg(min(6, timeout)))
                 await VODHostMemo.shared.mark(base.host, scheme: base.scheme?.lowercased() ?? "https", ua: "web")
                 VODLog.i("接口", "\(s.name)：网页通道救回")
-                return pg
+                return (pg, "web")
             } catch {
                 // echproxy 中转最后一层（用户自填 Worker 地址才启用）
                 guard VODDoH.relayEndpoint != nil else { throw error }
-                let d = try await VODDoH.relayFetch(base, timeout: 8)
+                let d = try await VODDoH.relayFetch(base, timeout: leg(min(5, timeout)))
                 var pg = try CMSParser.parse(d, sourceID: s.id)
                 if s.isT4 { pg = t4Fix(pg) }
                 VODLog.i("接口", "\(s.name)：echproxy 中转救回")
-                return pg
+                return (pg, "relay")
             }
         }
     }
@@ -455,7 +545,7 @@ enum VODService {
     }
 
     /// 某个分类的某一页（type = nil：全部最新）。成功的结果写进缓存
-    static func list(_ s: VODSource, type: String?, page pg: Int, timeout: TimeInterval = 12,
+    static func list(_ s: VODSource, type: String?, page pg: Int, timeout: TimeInterval = 8,
                      filters: [String: String] = [:]) async throws -> VODPage {
         let p = try await page(s, CMSAPI.listURL(s, type: type, page: pg, filters: filters), timeout: timeout)
         if !p.items.isEmpty || !p.filters.isEmpty {
@@ -495,7 +585,8 @@ enum VODService {
     }
 
     static func detail(_ s: VODSource, id: String) async throws -> VODItem? {
-        let p = try await page(s, CMSAPI.detailURL(s, ids: [id]))
+        // 2.6.9：详情取数记 detail 维证据（权重 2），与列表/搜索（权重 1）分开
+        let p = try await page(s, CMSAPI.detailURL(s, ids: [id]), dim: .detail)
         let it = p.items.first { $0.vodID == id } ?? p.items.first
         if let x = it, x.hasDetail {
             var c = VODPage()
@@ -725,9 +816,14 @@ enum VODService {
     /// dns.google 直连超时已弃用。
     static func dohDiagnose(_ s: VODSource) async {
         guard let host = URL(string: CMSAPI.normalize(s.api))?.host?.lowercased() else { return }
-        let ips = await VODDoH.resolve(host, force: true)
+        let r = await VODDoH.resolve(host, force: true)
+        let ips = r.ips
         if ips.isEmpty {
-            VODLog.w("诊断", "\(s.name) \(host)：国内 DoH 也解析不到 A 记录 → 域名本身问题")
+            if r.noSuchDomain {
+                VODLog.w("诊断", "\(s.name) \(host)：DoH 明确回答域名不存在（NXDOMAIN）→ 死域名，不再重试")
+            } else {
+                VODLog.w("诊断", "\(s.name) \(host)：DoH 不可达且系统解析也失败 → 可能是网络问题，不是域名本身问题")
+            }
         } else {
             VODLog.w("诊断", "\(s.name) \(host)：DoH 解析到 \(ips.count) 个 IP（首个 \(ips[0])）但直连/IP 都连不上 → IP 层也被封，只能靠 VPN/服务器中转")
         }
@@ -805,11 +901,25 @@ enum VODService {
             if r.ok { return await finish(r) }
         }
         if CMSAPI.isConfigSource(s) { return await finish(await pingFirst(s, timeout: 5)) }
+        // 2.6.9：直连熔断中时不拨直连腿（半开试探由 directAllowed 原子发放 1 个），
+        // 轻探测直接记一次“跳过”，流水线继续走备用/网页/中转；跳过不计失败（腿没跑，
+        // 不延长跳闸），也不影响 DoH 腿。直连证据（成功/真实失败）记在竞速结束后。
+        let directHost = host?.lowercased()
+        let directAllowed = directHost.map { VODProbeCache.Store.shared.directAllowed(host: $0) } ?? true
+        let directSkipped = !directAllowed
+        if directSkipped {
+            VODLog.w("检测", "\(s.name)：直连熔断中，跳过轻探测直连腿")
+        }
         // 轻探测 ∥ 延迟启动 DoH 加密解析竞速
         var firstFail: Ping? = nil
         var dohFail: Ping? = nil
         let raced: Ping? = await withTaskGroup(of: (Int, Ping).self) { g in
-            g.addTask { (0, (try? await probeLight(s, timeout: 3)) ?? Ping(ok: false, ms: 0, total: 0, message: "cancelled")) }
+            g.addTask {
+                if !directAllowed {
+                    return (0, Ping(ok: false, ms: 0, total: 0, message: "timeout"))
+                }
+                return (0, (try? await probeLight(s, timeout: 3)) ?? Ping(ok: false, ms: 0, total: 0, message: "cancelled"))
+            }
             g.addTask {
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 if Task.isCancelled { return (1, Ping(ok: false, ms: 0, total: 0, message: "cancelled")) }
@@ -840,6 +950,16 @@ enum VODService {
                 if idx == 0 { firstFail = r } else { dohFail = r }
             }
             return winner
+        }
+        // 2.6.9：直连证据记账（只记真实跑过的腿）：直连赢了 → 熔断器闭合；
+        // 直连腿网络类失败 → 连续失败 +1（满 3 次跳闸）；熔断跳过不记。
+        // 注意：DoH 赢了也不影响这条——直连腿确实失败了，照记。
+        if !directSkipped, let h = directHost {
+            if let w = raced, w.route == "direct" {
+                VODProbeCache.Store.shared.recordDirectSuccess(host: h)
+            } else if let f = firstFail, VODProbeCache.isNetworkFailureMessage(f.message) {
+                VODProbeCache.Store.shared.recordDirectFailure(host: h)
+            }
         }
         if let raced { return await finish(raced) }
         var r = firstFail ?? dohFail ?? Ping(ok: false, ms: 0, total: 0, message: "timeout")
