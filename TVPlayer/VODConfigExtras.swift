@@ -245,12 +245,17 @@ enum VODConfigExtras {
 enum VODDNSWire {
     /// A 记录查询报文
     static func query(_ host: String, id: UInt16 = 0) -> Data {
+        query(host, type: 1, id: id)
+    }
+
+    /// 2.6.10：指定记录类型的查询报文（1 = A，28 = AAAA）
+    static func query(_ host: String, type: UInt16, id: UInt16 = 0) -> Data {
         var d = Data([UInt8(id >> 8), UInt8(id & 0xFF), 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
         for label in host.split(separator: ".") {
             let b = Array(label.utf8.prefix(63))
             d.append(UInt8(b.count)); d.append(contentsOf: b)
         }
-        d.append(contentsOf: [0x00, 0x00, 0x01, 0x00, 0x01])
+        d.append(contentsOf: [0x00, UInt8(type >> 8), UInt8(type & 0xFF), 0x00, 0x01])
         return d
     }
 
@@ -287,5 +292,66 @@ enum VODDNSWire {
             i += rdlen
         }
         return out
+    }
+
+    /// 2.6.10：解析应答里的 AAAA 记录 IP（与 parseA 同款走位，只认 type 28、rdlen 16）
+    static func parseAAAA(_ data: Data) -> [String] {
+        let b = [UInt8](data)
+        guard b.count >= 12 else { return [] }
+        let qd = Int(b[4]) << 8 | Int(b[5])
+        let an = Int(b[6]) << 8 | Int(b[7])
+        var i = 12
+        func skipName() -> Bool {
+            while i < b.count {
+                let l = Int(b[i])
+                if l == 0 { i += 1; return true }
+                if l & 0xC0 == 0xC0 { i += 2; return i <= b.count }
+                i += l + 1
+            }
+            return false
+        }
+        for _ in 0..<qd { guard skipName() else { return [] }; i += 4 }
+        var out: [String] = []
+        for _ in 0..<an {
+            guard skipName(), i + 10 <= b.count else { break }
+            let type = Int(b[i]) << 8 | Int(b[i + 1])
+            let rdlen = Int(b[i + 8]) << 8 | Int(b[i + 9])
+            i += 10
+            guard i + rdlen <= b.count else { break }
+            if type == 28, rdlen == 16 { out.append(formatIPv6(Array(b[i..<(i + 16)]))) }
+            i += rdlen
+        }
+        return out
+    }
+
+    /// 2.6.10：16 字节 → IPv6 文本（RFC 5952 形状：最长连续零段压成 "::"，只压一处；
+    /// 纯 Swift，不用 inet_ntop，保持 Linux 可测）。
+    static func formatIPv6(_ bytes: [UInt8]) -> String {
+        guard bytes.count == 16 else { return "" }
+        var groups: [UInt16] = []
+        for k in stride(from: 0, to: 16, by: 2) { groups.append(UInt16(bytes[k]) << 8 | UInt16(bytes[k + 1])) }
+        // 找最长连续零段（长度 ≥ 2 才压；并列取最前一段）
+        var bestStart = -1, bestLen = 0, curStart = -1, curLen = 0
+        for (idx, g) in groups.enumerated() {
+            if g == 0 {
+                if curStart < 0 { curStart = idx; curLen = 1 } else { curLen += 1 }
+                if curLen > bestLen { bestStart = curStart; bestLen = curLen }
+            } else { curStart = -1; curLen = 0 }
+        }
+        if bestLen < 2 { return groups.map { String($0, radix: 16) }.joined(separator: ":") }
+        var parts: [String] = []
+        var i = 0
+        while i < 8 {
+            if i == bestStart {
+                parts.append("")
+                if bestStart == 0 { parts.append("") }
+                if bestStart + bestLen == 8 { parts.append("") }
+                i += bestLen
+            } else {
+                parts.append(String(groups[i], radix: 16))
+                i += 1
+            }
+        }
+        return parts.joined(separator: ":")
     }
 }

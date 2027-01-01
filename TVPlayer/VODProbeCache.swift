@@ -15,6 +15,15 @@ enum VODProbeCache {
     static let latencyTTL: TimeInterval = 1 * 3600
     /// 2.6.8：排序用的延迟封顶（抄 tvbox-lan LATENCY_CAP_MS）
     static let latencyCap = 8000
+    /// 2.6.10：上次通的 IP 记忆有效期 24 小时（过期后重新按解析顺序试；IP 会变，不钉死）。
+    static let goodIPTTL: TimeInterval = 24 * 3600
+
+    /// 2.6.10：某 host 上次直连通的 IP（hosts 映射形态，见 GitHub 借鉴报告 §二-15）：
+    /// 钉 IP 但保 SNI/Host 用原域名，证书按域名校验（§一-4 doh_pin）。
+    struct GoodIPEntry: Codable, Equatable {
+        var ip: String
+        var at: Date
+    }
     /// 2.6.9：浏览取数总预算（秒）：直连 + 备用 + DoH + 网页 + 中转五腿合计上限。
     /// 每腿另有自己的短时限；总预算是防止某腿无视时限的安全网（WKWebView 这类）。
     static let browseBudget: TimeInterval = 20
@@ -33,10 +42,14 @@ enum VODProbeCache {
 
     /// 2.6.9：网络类失败（熔断器/直连失败记账只认这些；服务器有回包的
     /// HTTP/HTML/空内容不算——那是内容问题，不是连不上）。
+    /// 2.6.10：“无法发起请求”是 URLSession -1000 的新文案（见 VODService.getUnshared）：
+    /// 请求在联网前就被系统拒绝（本机解析/发起环节出问题），URL 本身经实测是干净的，
+    /// 不是“错误的URL”——同一个 host 连着 -1000 就是直连走不通，熔断器要记账。
     static func isNetworkFailureMessage(_ msg: String) -> Bool {
         msg == "timeout" || msg == "tls"
             || msg.contains("未能连接") || msg.contains("无法连接")
             || msg.contains("中断") || msg.contains("未能找到")
+            || msg.contains("无法发起请求")
     }
 
     /// 2.6.9 Single-Flight key：完整归一化 URL（含 query——go-chi/stampede 只哈希 path
@@ -53,20 +66,23 @@ enum VODProbeCache {
     }
 
     /// DoH 单端点查询结果（供 VODDoH.query() 用；Status 语义见 RFC 8484 JSON API）：
-    /// .ips = 拿到 A 记录；.noSuchDomain = 端点明确回答域名不存在（Status 3 NXDOMAIN，
-    /// 或 Status 0 但无 A 记录 = NODATA，对直连等于死域名）；.unreachable = 请求失败/超时/
-    /// 非 200 或其他 Status（端点本身不可达，不是域名问题——这时要回落系统解析，不能判域名死刑）。
+    /// .ips = 拿到记录（type 1 = A，type 28 = AAAA）；.noSuchDomain = 端点明确回答域名不存在
+    /// （Status 3 NXDOMAIN，或 Status 0 但无记录 = NODATA，对直连等于死域名）；.unreachable =
+    /// 请求失败/超时/非 200 或其他 Status（端点本身不可达，不是域名问题——这时要回落系统解析，不能判域名死刑）。
     enum DoHOutcome: Equatable {
         case ips([String])
         case noSuchDomain
         case unreachable
     }
 
-    static func classifyDoH(status: Int?, answers: [[String: Any]]) -> DoHOutcome {
+    /// 2.6.10：type 缺省 1（A 记录，老调用不动）；28 = AAAA 记录。
+    /// 有记录永远赢；Status 3 或 Status 0 且无记录 = 死域名；其他 = 端点不可达。
+    static func classifyDoH(status: Int?, answers: [[String: Any]], type: Int = 1) -> DoHOutcome {
         guard let status else { return .unreachable }
         let ips = answers.compactMap { a -> String? in
-            guard (a["type"] as? Int) == 1, let ip = a["data"] as? String, isIPv4(ip) else { return nil }
-            return ip
+            guard (a["type"] as? Int) == type, let ip = a["data"] as? String else { return nil }
+            if type == 28 { return isIPv6(ip) ? ip : nil }
+            return isIPv4(ip) ? ip : nil
         }
         if !ips.isEmpty { return .ips(ips) }
         if status == 3 || status == 0 { return .noSuchDomain }
@@ -76,6 +92,60 @@ enum VODProbeCache {
     private static func isIPv4(_ s: String) -> Bool {
         let parts = s.split(separator: ".")
         return parts.count == 4 && parts.allSatisfy { p in Int(p).map { (0...255).contains($0) } ?? false }
+    }
+
+    /// 2.6.10：纯 Swift 的 IPv6 文本校验（不用 inet_pton，保持 Linux 可测）：
+    /// 允许 "::" 压缩与内嵌 IPv4（如 ::ffff:1.2.3.4）；每段 1–4 位十六进制。
+    static func isIPv6(_ s: String) -> Bool {
+        if s.isEmpty || s.contains(" ") { return false }
+        let hasDoubleColon = s.contains("::")
+        // "::" 只能出现一次；":::" 非法
+        if hasDoubleColon {
+            if s.components(separatedBy: "::").count != 2 || s.contains(":::") { return false }
+        }
+        var groups = s.split(separator: ":", omittingEmptySubsequences: false).map(String.init)
+        // 内嵌 IPv4 占两段
+        var embeddedV4 = false
+        if let last = groups.last, last.contains("."), isIPv4(last) {
+            embeddedV4 = true
+            groups.removeLast()
+        } else if groups.contains(where: { $0.contains(".") }) {
+            return false
+        }
+        if hasDoubleColon {
+            // 压缩后显式段数 < 8（"::" 本身 = 全零地址，段数为 0 也合法）
+            let explicit = groups.filter { !$0.isEmpty }.count + (embeddedV4 ? 2 : 0)
+            if explicit >= 8 { return false }
+        } else {
+            let total = groups.count + (embeddedV4 ? 2 : 0)
+            if total != 8 { return false }
+        }
+        return groups.allSatisfy { g in
+            g.isEmpty || (g.count <= 4 && g.allSatisfy { $0.isHexDigit })
+        }
+    }
+
+    /// 2.6.10：Happy Eyeballs 交错（RFC 8305 形状）：v6 在前、v6/v4 轮流，
+    /// 先通者胜——同一域名不同 IP 通断不同（用户已验证：104.21.37.94 通、
+    /// 172.67.206.218 不通），v6 封锁又常只针对 v4。
+    static func interleaveIPs(v6: [String], v4: [String]) -> [String] {
+        var out: [String] = []
+        var i = 0
+        while i < v6.count || i < v4.count {
+            if i < v6.count { out.append(v6[i]) }
+            if i < v4.count { out.append(v4[i]) }
+            i += 1
+        }
+        return out
+    }
+
+    /// 2.6.10：上次通的 IP 提到队首（下次优先用；不在名单里不动）。
+    static func orderWithGoodIP(_ ips: [String], goodIP: String?) -> [String] {
+        guard let good = goodIP, let idx = ips.firstIndex(of: good), idx != 0 else { return ips }
+        var out = ips
+        out.remove(at: idx)
+        out.insert(good, at: 0)
+        return out
     }
 
     /// 2.6.9 熔断器状态（sony gobreaker 三态，纯数据，可单测；持久化到 UserDefaults，
@@ -249,11 +319,14 @@ enum VODProbeCache {
         /// 2.6.9：熔断器状态（每 host 直连一个，每 relay IP 一个；持久化，重启不失忆）
         private let hostBreakerKey = "vodBreakerHosts"
         private let relayBreakerKey = "vodBreakerRelayIPs"
+        /// 2.6.10：上次通的 IP（每 host 一个；持久化，重启不失忆）
+        private let goodIPKey = "vodGoodIP"
         private var entries: [String: Entry] = [:]
         private var relayFirst: [String: Date] = [:]
         private var health: [String: Health] = [:]
         private var hostBreakers: [String: BreakerState] = [:]
         private var relayBreakers: [String: BreakerState] = [:]
+        private var goodIPs: [String: GoodIPEntry] = [:]
         private var loaded = false
 
         private func load() {
@@ -270,6 +343,8 @@ enum VODProbeCache {
                let m = try? JSONDecoder().decode([String: BreakerState].self, from: d) { hostBreakers = m }
             if let d = ud.data(forKey: relayBreakerKey),
                let m = try? JSONDecoder().decode([String: BreakerState].self, from: d) { relayBreakers = m }
+            if let d = ud.data(forKey: goodIPKey),
+               let m = try? JSONDecoder().decode([String: GoodIPEntry].self, from: d) { goodIPs = m }
             // 2.6.8 迁移：旧版 Entry 没有 measuredAt，ms 是流水线累计总耗时
             // （如 46408ms 这种毒数据），不能再当延迟用——只保留可用性，延迟清零，
             // 下次探测重新量。只迁移一次（写回后 measuredAt 非空）。
@@ -296,6 +371,34 @@ enum VODProbeCache {
         }
         private func saveRelayBreakers() {
             if let d = try? JSONEncoder().encode(relayBreakers) { UserDefaults.standard.set(d, forKey: relayBreakerKey) }
+        }
+        private func saveGoodIPs() {
+            if let d = try? JSONEncoder().encode(goodIPs) { UserDefaults.standard.set(d, forKey: goodIPKey) }
+        }
+
+        /// 2.6.10：上次通的 IP（未过期才返回；过期顺手清掉）。host 小写归一。
+        func goodIP(forHost host: String, now: Date = Date()) -> String? {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            guard let e = goodIPs[host.lowercased()] else { return nil }
+            if now.timeIntervalSince(e.at) > VODProbeCache.goodIPTTL { goodIPs[host.lowercased()] = nil; saveGoodIPs(); return nil }
+            return e.ip
+        }
+
+        /// 2.6.10：记下这次通的 IP（下次优先拨它；只记直连赢家，不记中转 IP）。
+        func recordGoodIP(host: String, ip: String, now: Date = Date()) {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            goodIPs[host.lowercased()] = GoodIPEntry(ip: ip, at: now)
+            saveGoodIPs()
+        }
+
+        /// 2.6.10：记下的 IP 又不通了就清掉（下次重新按解析顺序试，不钉死 IP）。
+        func clearGoodIP(host: String) {
+            lock.lock(); defer { lock.unlock() }
+            load()
+            goodIPs[host.lowercased()] = nil
+            saveGoodIPs()
         }
 
         /// 未过期才返回；过期条目顺手清掉。

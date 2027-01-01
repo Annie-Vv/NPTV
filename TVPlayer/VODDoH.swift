@@ -24,6 +24,14 @@ enum VODDoH {
     private static var ipCooldown: [String: Date] = [:]   // 失败 IP 拉黑冷却
     private static let ttl: TimeInterval = 600
 
+    /// 2.6.10 内置国内 DoH 端点（2027-01-01 逐个实测可用，真实 DoH 查询返回有效 A/AAAA）：
+    /// 阿里 dns.alidns.com/resolve（JSON）、腾讯 doh.pub/dns-query（JSON）、360 doh.360.cn/resolve（JSON）。
+    /// 注意 360 的 /dns-query 只认 wire 格式（JSON 参数报 400），JSON 走 /resolve；阿里同理。
+    /// 以下几家没有公开可用的 DoH，不要硬编地址进来：
+    /// 114DNS（dns.114dns.com / doh.114dns.com 均空回复、域名不解析；官方只提供明文 UDP/TCP 53）、
+    /// 百度（doh.baidu.com / dns.baidu.com 不解析、端点超时）、CNNIC SDNS（doh.sdnic.cn 不解析、
+    /// 1.2.4.8/dns-query 8 秒超时）。DoT（853）从本机无法验证——连阿里已知的 DoT 也握手失败，
+    /// 故 DoT 不纳入互备；只剩明文 53 的走系统解析回落（resolveSystem）。
     private static let providers: [(String, String)] = [
         ("阿里", "https://dns.alidns.com/resolve"),
         ("腾讯", "https://doh.pub/dns-query"),
@@ -83,29 +91,45 @@ enum VODDoH {
 
     /// 2.6.9：系统解析回落（DoH 全灭时）：getaddrinfo 走系统 DNS，不经过 DoH 端点。
     /// 只在 DoH 判为不可达（不是 NXDOMAIN）时用；NXDOMAIN 不回落（域名本身不存在，
-    /// 系统解析也一样）。同步调用（系统解析器自带缓存，通常很快）；只取 A 记录，与 DoH 一致。
+    /// 系统解析也一样）。同步调用（系统解析器自带缓存，通常很快）。
+    /// 2.6.10：A + AAAA 全量返回（AF_UNSPEC），v6 在前交错——多 IP 直连的弹药，
+    /// 系统解析也不能只给第一条。
     static func resolveSystem(_ host: String) -> [String] {
         var hints = addrinfo()
-        hints.ai_family = AF_INET
+        hints.ai_family = AF_UNSPEC
         hints.ai_socktype = SOCK_STREAM
         var result: UnsafeMutablePointer<addrinfo>?
         let rc = host.withCString { getaddrinfo($0, nil, &hints, &result) }
         guard rc == 0, let head = result else { return [] }
         defer { freeaddrinfo(result) }
-        var ips: [String] = []
+        var v6: [String] = []
+        var v4: [String] = []
         var node: UnsafeMutablePointer<addrinfo>? = head
         while let n = node {
             let ai = n.pointee
-            if ai.ai_family == AF_INET, let sa = ai.ai_addr {
-                var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
-                if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
-                    ips.append(String(cString: buf))
+            if let sa = ai.ai_addr {
+                if ai.ai_family == AF_INET6 {
+                    var sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    if inet_ntop(AF_INET6, &sin6.sin6_addr, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                        v6.append(String(cString: buf))
+                    }
+                } else if ai.ai_family == AF_INET {
+                    var sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    if inet_ntop(AF_INET, &sin.sin_addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                        v4.append(String(cString: buf))
+                    }
                 }
             }
             node = ai.ai_next
         }
-        return ips
+        return VODProbeCache.interleaveIPs(v6: v6, v4: v4)
+    }
+
+    /// 2.6.10：上次通的 IP 提到队首（持久化记忆；不在名单里不动）。
+    private static func orderPool(_ ips: [String], host: String) -> [String] {
+        VODProbeCache.orderWithGoodIP(ips, goodIP: VODProbeCache.Store.shared.goodIP(forHost: host))
     }
 
     private static func resolveFresh(_ h: String, fast: Bool = false) async -> (ips: [String], noSuchDomain: Bool) {
@@ -124,40 +148,63 @@ enum VODDoH {
                 return []
             }
             if !found.isEmpty {
-                lock.lock(); cache[h] = (found, Date()); lock.unlock()
+                let ordered = orderPool(found, host: h)
+                lock.lock(); cache[h] = (ordered, Date()); lock.unlock()
+                return (ordered, false)
             }
             return (found, false)
         }
+        // 非 fast：内置三家 + 订阅自带 DoH 服务器同一组并行查 A + AAAA，答案先进池；
+        // 池非空后只等 0.4 秒补答案（grace 定时任务），不等死端点拖满单次 2.5 秒；
+        // 全部失败才回落系统解析。只修 DNS：返回全部 A/AAAA 记录（v6 在前交错），
+        // IP 被封、SNI 被拦、服务器拒绝它都救不了。
         var pool: [String] = []
         var answered = 0
         var noSuchCount = 0
         var unreachableCount = 0
-        // 2.5.0：配置里的 doh 服务器（RFC 8484 报文格式）先查，结果排在内置三家前面。
-        // wire 格式没有 Status，只能分有 IP / 无 IP：无 IP 算 1 次 unreachable（不参与 NXDOMAIN 判定）。
+        var graceAdded = false
         let custom = VODConfigExtras.dohServers()
-        if !custom.isEmpty {
-            await withTaskGroup(of: [String].self) { g in
-                for c in custom.prefix(4) { g.addTask { await queryWire(base: c.url, host: h) } }
-                for await ips in g { for ip in ips where !pool.contains(ip) { pool.append(ip) } }
+        // DoH 查询任务数（grace 定时任务不计）：全答完就收口，不等 grace 定时器。
+        let totalTasks = custom.prefix(4).count + providers.count
+        await withTaskGroup(of: FreshOutcome.self) { g in
+            for c in custom.prefix(4) {
+                g.addTask {
+                    let ips = await queryWire(base: c.url, host: h)
+                    // wire 格式没有 Status，只能分有 IP / 无 IP：无 IP 算 1 次 unreachable（不参与 NXDOMAIN 判定）。
+                    return ips.isEmpty ? .doh(.unreachable) : .doh(.ips(ips))
+                }
             }
-            if pool.isEmpty { unreachableCount += 1 }
-        }
-        await withTaskGroup(of: VODProbeCache.DoHOutcome.self) { g in
             for (_, base) in providers {
-                g.addTask { await queryOutcome(base: base, host: h) }
+                g.addTask { .doh(await queryOutcome(base: base, host: h)) }
             }
             for await o in g {
-                answered += 1
                 switch o {
-                case .ips(let ips): for ip in ips where !pool.contains(ip) { pool.append(ip) }
-                case .noSuchDomain: noSuchCount += 1
-                case .unreachable: unreachableCount += 1
+                case .doh(let outcome):
+                    answered += 1
+                    switch outcome {
+                    case .ips(let ips):
+                        for ip in ips where !pool.contains(ip) { pool.append(ip) }
+                        if !graceAdded {
+                            graceAdded = true
+                            g.addTask {
+                                try? await Task.sleep(nanoseconds: 400_000_000)
+                                return .graceExpired
+                            }
+                        }
+                    case .noSuchDomain: noSuchCount += 1
+                    case .unreachable: unreachableCount += 1
+                    }
+                    if answered == totalTasks { g.cancelAll(); break }
+                case .graceExpired:
+                    g.cancelAll()
+                    break
                 }
             }
         }
         if !pool.isEmpty {
-            lock.lock(); cache[h] = (pool, Date()); lock.unlock()
-            return (pool, false)
+            let ordered = orderPool(pool, host: h)
+            lock.lock(); cache[h] = (ordered, Date()); lock.unlock()
+            return (ordered, false)
         }
         // 无 IP：端点一致回答域名不存在（且没有任何一家不可达）→ 死域名，不回落系统解析。
         // 只要有一家不可达，就不能断定域名不存在——回落系统解析（2.6.7 的 8.5 秒 DoH 预解析
@@ -167,19 +214,43 @@ enum VODDoH {
         }
         let sys = resolveSystem(h)
         if !sys.isEmpty {
-            lock.lock(); cache[h] = (sys, Date()); lock.unlock()
+            let ordered = orderPool(sys, host: h)
+            lock.lock(); cache[h] = (ordered, Date()); lock.unlock()
             VODLog.i("网络", "DoH 全灭，回落系统解析 \(h) → \(sys.count) 个 IP")
-            return (sys, false)
+            return (ordered, false)
         }
         return ([], false)
+    }
+
+    /// resolveFresh 并行组内的结果：DoH 端点回答，或 grace 到时收口。
+    private enum FreshOutcome {
+        case doh(VODProbeCache.DoHOutcome)
+        case graceExpired
     }
 
     /// 2.6.9：DoH JSON 查询——返回分类结果（Status 3/NODATA 与不可达分开；
     /// 见 VODProbeCache.classifyDoH）。失败（超时/非 200/解析失败）一律是 .unreachable，
     /// 不判域名死刑。
+    /// 2.6.10：A + AAAA 各查一次（并行），返回 v6 在前交错的全部记录；
+    /// 任一有记录即赢；都没记录才按 Status 判定（两边都明确 NXDOMAIN 才判死域名，
+    /// 否则不可达——回落系统解析）。
     private static func queryOutcome(base: String, host: String) async -> VODProbeCache.DoHOutcome {
+        async let a = queryOutcomeType(base: base, host: host, type: "A", code: 1)
+        async let aaaa = queryOutcomeType(base: base, host: host, type: "AAAA", code: 28)
+        let (ra, rb) = await (a, aaaa)
+        var v6: [String] = []
+        var v4: [String] = []
+        if case .ips(let ips) = rb { v6 = ips }
+        if case .ips(let ips) = ra { v4 = ips }
+        if !v6.isEmpty || !v4.isEmpty { return .ips(VODProbeCache.interleaveIPs(v6: v6, v4: v4)) }
+        if ra == .noSuchDomain && rb == .noSuchDomain { return .noSuchDomain }
+        return .unreachable
+    }
+
+    /// 2.6.10：单种记录类型的 DoH JSON 查询（A=1，AAAA=28）。
+    private static func queryOutcomeType(base: String, host: String, type: String, code: Int) async -> VODProbeCache.DoHOutcome {
         guard var comps = URLComponents(string: base) else { return .unreachable }
-        comps.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: "A")]
+        comps.queryItems = [URLQueryItem(name: "name", value: host), URLQueryItem(name: "type", value: type)]
         guard let u = comps.url else { return .unreachable }
         var req = URLRequest(url: u, timeoutInterval: 2.5)
         req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
@@ -188,7 +259,7 @@ enum VODDoH {
               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return .unreachable }
         let status = obj["Status"] as? Int
         let answers = obj["Answer"] as? [[String: Any]] ?? []
-        return VODProbeCache.classifyDoH(status: status, answers: answers)
+        return VODProbeCache.classifyDoH(status: status, answers: answers, type: code)
     }
 
     private static func query(base: String, host: String) async -> [String] {
@@ -197,20 +268,27 @@ enum VODDoH {
     }
 
     /// 2.5.0：RFC 8484 GET（?dns=base64url 报文，application/dns-message）；有的服务器也认 JSON，失败再试 JSON
+    /// 2.6.10：A + AAAA 各发一次 wire 查询（并行），返回 v6 在前交错的全部记录。
     private static func queryWire(base: String, host: String) async -> [String] {
+        async let a = queryWireType(base: base, host: host, type: 1)
+        async let aaaa = queryWireType(base: base, host: host, type: 28)
+        let (v4, v6) = await (a, aaaa)
+        if !v4.isEmpty || !v6.isEmpty { return VODProbeCache.interleaveIPs(v6: v6, v4: v4) }
+        return await query(base: base, host: host)
+    }
+
+    /// 2.6.10：单种记录类型的 RFC 8484 wire 查询。
+    private static func queryWireType(base: String, host: String, type: UInt16) async -> [String] {
         guard var comps = URLComponents(string: base) else { return [] }
         var items = comps.queryItems ?? []
-        items.append(URLQueryItem(name: "dns", value: VODDNSWire.base64url(VODDNSWire.query(host))))
+        items.append(URLQueryItem(name: "dns", value: VODDNSWire.base64url(VODDNSWire.query(host, type: type))))
         comps.queryItems = items
-        if let u = comps.url {
-            var req = URLRequest(url: u, timeoutInterval: 2.5)
-            req.setValue("application/dns-message", forHTTPHeaderField: "Accept")
-            if let (d, r) = try? await session.data(for: req), (r as? HTTPURLResponse)?.statusCode == 200 {
-                let ips = VODDNSWire.parseA(d).filter { isIPv4($0) }
-                if !ips.isEmpty { return ips }
-            }
-        }
-        return await query(base: base, host: host)
+        guard let u = comps.url else { return [] }
+        var req = URLRequest(url: u, timeoutInterval: 2.5)
+        req.setValue("application/dns-message", forHTTPHeaderField: "Accept")
+        guard let (d, r) = try? await session.data(for: req), (r as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+        if type == 28 { return VODDNSWire.parseAAAA(d) }
+        return VODDNSWire.parseA(d).filter { isIPv4($0) }
     }
 
     static func isIPv4(_ s: String) -> Bool {
@@ -865,14 +943,39 @@ enum VODDoH {
             }
         }
         let privacyContext = NWParameters.PrivacyContext(description: "NPTVDoH")
-        privacyContext.requireEncryptedNameResolution(true, fallbackResolver: .https(URL(string: "https://dns.alidns.com/dns-query")!, serverAddresses: [.hostPort(host: "223.5.5.5", port: 443), .hostPort(host: "223.6.6.6", port: 443)]))
+        // 2.6.10：DoH 解析器三家轮换（16:29 日志里单阿里端点成批超时）。
+        // 只用实测可用的国内 DoH 端点（wire 格式 /dns-query；bootstrap IP 是各端点域名的实测 A 记录）。
+        let resolver = nextPrivacyResolver()
+        privacyContext.requireEncryptedNameResolution(true, fallbackResolver: .https(
+            URL(string: resolver.url)!,
+            serverAddresses: resolver.ips.map { NWEndpoint.hostPort(host: NWEndpoint.Host($0), port: 443) }))
         let conn = makeConnectionByName(host: host, port: port, scheme: scheme, privacyContext: privacyContext)
         let d = try await exchange(conn: conn, url: url, host: host, port: port, timeout: timeout, ua: nil, poolKey: key)
         VODLog.i("网络", "DoH 加密解析胜出 \(host)（\(scheme)，按域名直连）")
         return d
     }
 
-    /// DoH-IP 取数：解析 IP 池 → 前 4 个 IP 错峰 250ms 竞速建连发请求，先成功者胜。
+    /// 2.6.10：PrivacyContext 的 DoH 解析器轮换表（wire 格式 /dns-query）：
+    /// 阿里 dns.alidns.com（223.5.5.5/223.6.6.6）、腾讯 doh.pub（1.12.12.12/120.53.53.53）、
+    /// 360 doh.360.cn（101.198.192.33/101.198.193.29）。bootstrap IP 均由阿里 DoH 实测解析得到。
+    /// 114DNS / 百度 / CNNIC 无公开可用的 DoH（见 providers 注释），不在此表。
+    private static let privacyResolvers: [(url: String, ips: [String])] = [
+        ("https://dns.alidns.com/dns-query", ["223.5.5.5", "223.6.6.6"]),
+        ("https://doh.pub/dns-query", ["1.12.12.12", "120.53.53.53"]),
+        ("https://doh.360.cn/dns-query", ["101.198.192.33", "101.198.193.29"]),
+    ]
+    private static var privacyRoundRobin = 0
+
+    /// 2.6.10：轮换取下一个解析器（调用间均分三家；单家超时不影响下一跳）。
+    private static func nextPrivacyResolver() -> (url: String, ips: [String]) {
+        lock.lock(); defer { lock.unlock() }
+        let r = privacyResolvers[privacyRoundRobin % privacyResolvers.count]
+        privacyRoundRobin += 1
+        return r
+    }
+
+    /// DoH-IP 取数：解析 IP 池（A + AAAA 全量，v6 在前交错，上次通的 IP 队首）→
+    /// 前 6 个 IP 错峰 250ms 竞速建连发请求，先成功者胜，赢家记下来下次优先用。
     static func fetch(_ url: URL, timeout: TimeInterval = 5, ua: String? = nil) async throws -> Data {
         guard let host = url.host?.lowercased(), !host.isEmpty else { throw VODError.badURL }
         // 2.6.9：域名不存在（各家 DoH 一致回答 NXDOMAIN/NODATA）直接报死域名，不再反复解析重试；
@@ -887,16 +990,20 @@ enum VODDoH {
         lock.lock()
         let cooled = ipCooldown.filter { Date().timeIntervalSince($0.value) < 300 }
         lock.unlock()
-        var candidates = Array(ips.filter { cooled[$0] == nil }.prefix(4))
-        if candidates.isEmpty { candidates = Array(ips.prefix(2)) }
-        return try await withThrowingTaskGroup(of: Result<Data, Error>.self) { g in
+        let remembered = VODProbeCache.Store.shared.goodIP(forHost: host)
+        var candidates = Array(ips.filter { cooled[$0] == nil }.prefix(6))
+        if candidates.isEmpty { candidates = Array(ips.prefix(3)) }
+        return try await withThrowingTaskGroup(of: Result<(Data, String), Error>.self) { g in
             for (i, ip) in candidates.enumerated() {
                 g.addTask {
                     do {
                         if i > 0 { try await Task.sleep(nanoseconds: UInt64(i) * 250_000_000) }
-                        return .success(try await attempt(url: url, host: host, ip: ip, timeout: timeout, ua: ua))
+                        let d = try await attempt(url: url, host: host, ip: ip, timeout: timeout, ua: ua)
+                        return .success((d, ip))
                     } catch {
                         lock.lock(); ipCooldown[ip] = Date(); lock.unlock()
+                        // 记下的 IP 又不通了就清掉（下次重新按解析顺序试，不钉死 IP）
+                        if ip == remembered { VODProbeCache.Store.shared.clearGoodIP(host: host) }
                         return .failure(error)
                     }
                 }
@@ -904,7 +1011,9 @@ enum VODDoH {
             var lastError: Error = VODError.timeout
             for try await r in g {
                 switch r {
-                case .success(let d):
+                case .success(let (d, ip)):
+                    // 赢家记下来：下次解析排序时提到队首（持久化 24 小时）
+                    VODProbeCache.Store.shared.recordGoodIP(host: host, ip: ip)
                     g.cancelAll()
                     return d
                 case .failure(let e):

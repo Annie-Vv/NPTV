@@ -165,14 +165,20 @@ enum VODService {
                 logTimeoutOnce(url, "超时（等满 \(Int(elapsed * 1000)) ms 无响应）· \(VODLog.short(url))")
             } else {
                 VODLog.e("网络", "\(e.localizedDescription)（\(e.code.rawValue)）· \(VODLog.ms(t0)) ms · \(VODLog.short(url))")
-                if e.code.rawValue == -1000 {
-                    // 错误URL 定位：打印原始 scalar 码点，看混进了什么不可见/全角字符
+                if e.code == .badURL {
+                    // 2.6.10：-1000 不是 URL 本身坏——ahjiuman 一案已用真实拼装代码复现：
+                    // normalize/url/flipped 全链路拼出的 URL 字节干净、Linux 上同 URL 能拿到 200，
+                    // 只是公开 DNS 解析到的 IP（154.194.148.181）对所有路径都回 openresty 404。
+                    // -1000 是请求在联网前就被系统拒绝（本机解析/发起环节），码点照打、供定位。
                     let codes = url.absoluteString.unicodeScalars.prefix(90).map { String(format: "%04X", $0.value) }.joined(separator: " ")
-                    VODLog.e("网络", "错误URL 原始码点：\(codes)")
+                    VODLog.e("网络", "-1000 原始码点：\(codes)")
                 }
             }
             if e.code == .timedOut { throw VODError.timeout }
             if isTLS(e.code) { throw VODError.tls }
+            // 2.6.10：-1000 不叫“错误的URL”（URL 已证干净）；叫“无法发起请求”，
+            // 进 isNetworkFailureMessage，熔断器按 host 记账——同一 host 连着 -1000 就是直连走不通。
+            if e.code == .badURL { throw VODError.network("无法发起请求") }
             throw VODError.network(e.localizedDescription)
         } catch is CancellationError {
             throw CancellationError()

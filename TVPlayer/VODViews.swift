@@ -1601,7 +1601,9 @@ struct SourcePickerSheet: View {
         }
         .navigationViewStyle(.stack)
         .modifier(PickerDetents())
-        .onAppear { vod.refreshLatencies() }
+        // 2.6.10：选择界面不探测——这里是用户选择的地方，只显示已缓存的延迟/路标
+        // （过期标旧值，不重新测）；自动检测与刷新只留在源管理/一键检测入口。
+        // 此前出现时触发整单探测重排，已删。
     }
 
     @ViewBuilder
@@ -1624,7 +1626,8 @@ struct SourcePickerSheet: View {
                             Spacer()
                             SourceLatencyBadge(ms: vod.latency[s.id],
                                          failed: vod.latencyFailed.contains(s.id) || vod.isBad(s),
-                                         testing: vod.testing.contains(s.id),
+                                         // 2.6.10：本界面永不探测，徽标永不转圈（只读缓存）
+                                         testing: false,
                                          route: vod.latencyRoute[s.id] ?? "",
                                          stale: vod.latencyStale[s.id] ?? false,
                                          samples: vod.status[s.id]?.samples ?? 0)
