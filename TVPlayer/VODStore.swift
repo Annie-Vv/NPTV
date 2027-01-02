@@ -156,11 +156,13 @@ final class VODStore: ObservableObject {
         if let api = info["api"] as? String, !api.isEmpty, s.api != api {
             VODLog.i("影视源", "\(s.name)：接口地址自动改为 \(VODLog.short(api))")
             // 同站变体源一并改 scheme（豪华/火狐这类同主机），不然变体还走不通的那条
-            let key = CMSAPI.dedupeKey(s)
+            // 2.6.12（A11）：按主机同步（dedupeKey 含路径族，/provide/vod 与 /api.php/provide 的变体会被漏掉）
+            let host = URL(string: CMSAPI.normalize(s.api))?.host?.lowercased() ?? ""
             let toHTTP = api.lowercased().hasPrefix("http://")
             s.api = api
             categoryCache[id] = nil
-            for i in sources.indices where sources[i].id != id && CMSAPI.dedupeKey(sources[i]) == key {
+            for i in sources.indices where sources[i].id != id
+                && (URL(string: CMSAPI.normalize(sources[i].api))?.host?.lowercased() ?? "") == host && !host.isEmpty {
                 let a = sources[i].api
                 if toHTTP, a.lowercased().hasPrefix("https://") {
                     sources[i].api = "http://" + String(a.dropFirst("https://".count))
@@ -394,14 +396,19 @@ final class VODStore: ObservableObject {
         refreshLatencies()
     }
 
+    /// 2.6.12（B6）：手动加源去重按“归一化地址 + ext”（同 api 不同 ext 的 type 4 源是两个源）
+    static func sameSource(_ s: VODSource, api: String, ext: String) -> Bool {
+        CMSAPI.normalize(s.api) == CMSAPI.normalize(api) && s.ext == ext
+    }
+
     /// 添加源；同一地址不重复添加。返回是否新加
     @discardableResult
-    func addSource(name: String, api: String, format: VODSource.Format = .auto, searchable: Bool = true) -> Bool {
+    func addSource(name: String, api: String, format: VODSource.Format = .auto, searchable: Bool = true, ext: String = "") -> Bool {
         let u = CMSAPI.normalize(api)
-        guard u.lowercased().hasPrefix("http"), !sources.contains(where: { CMSAPI.normalize($0.api) == u }) else { return false }
+        guard u.lowercased().hasPrefix("http"), !sources.contains(where: { Self.sameSource($0, api: u, ext: ext) }) else { return false }
         var n = name.trimmingCharacters(in: .whitespacesAndNewlines)
         if n.isEmpty { n = URL(string: u)?.host ?? LF("影视源 %@", "\(sources.count + 1)") }
-        let s = VODSource(name: n, api: u, searchable: searchable, format: format)
+        let s = VODSource(name: n, api: u, searchable: searchable, format: format, ext: ext)
         sources.append(s)
         if currentSource == nil || currentSourceID == nil { currentSourceID = s.id }
         return true
@@ -601,7 +608,9 @@ final class VODStore: ObservableObject {
                 guard let p = self.status[s.id] else { continue }
                 if p.ok { okCount += 1 } else { reasons[Self.reasonKey(p.message), default: 0] += 1 }
             }
-            let reasonText = ["双超时(网络不通)", "HTML挑战", "HTTP错误", "TLS失败", "证书问题", "配置地址", "没有影片", "其他"]
+            let reasonText = ["双超时(网络不通)", "HTML挑战", "HTTP错误", "TLS失败", "证书问题", "配置地址", "没有影片",
+                              // 2.6.12（B4）：DNS / 连接失败单独立类；A1：App 加密接口暂不支持
+                              "DNS解析失败", "无法连接", "App加密接口暂不支持", "其他"]
                 .compactMap { k in reasons[k].map { "\(k) \($0)" } }
                 .joined(separator: "、")
             VODLog.i("检测", "完成：\(okCount) 个可用，\(targets.count - okCount) 个失效"
@@ -621,6 +630,11 @@ final class VODStore: ObservableObject {
         case "cert": return "证书问题"
         case "config": return "配置地址"
         case "empty": return "没有影片"
+        // 2.6.12（B4）：DNS / 连接失败单独立类，不归进“超时”桶
+        case "dns": return "DNS解析失败"
+        case "conn": return "无法连接"
+        // 2.6.12（A1）：App 加密接口暂不支持
+        case "appapi": return "App加密接口暂不支持"
         default: return message.hasPrefix("HTTP") ? "HTTP错误" : "其他"
         }
     }

@@ -109,6 +109,9 @@ enum VODConfigMerge {
             u.changeable = n.changeable
             u.quickSearch = n.quickSearch
             u.timeout = n.timeout
+            // 2.6.12（A5）：同步时也更新 filterable / playerType
+            u.filterable = n.filterable
+            u.playerType = n.playerType
             // 配置把站点改成不可搜索时跟着关；配置可搜索时保留用户 / 自动判断的结果
             if !n.searchable { u.searchable = false }
             if u != e { r.updated += 1 }

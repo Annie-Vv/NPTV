@@ -40,10 +40,16 @@ struct VODSource: Codable, Identifiable, Hashable {
     var quickSearch = true
     /// 2.5.0（TVBox timeout，秒）：这个源每次请求的超时；0 = 默认
     var timeout: Double = 0
+    /// 2.6.12（A5，TVBox 站点 filterable）：false = 不显示筛选行（只影响界面显示）
+    var filterable = true
+    /// 2.6.12（A5，TVBox 站点 playerType）：1=IJK、2=EXO，配置作者的内核提示；
+    /// NPTV 的内核是用户全局选的，这里只记录，不改变播放内核
+    var playerType = 0
 
     init(id: UUID = UUID(), name: String, api: String, enabled: Bool = true, searchable: Bool = true, format: Format = .auto,
          kind: Kind = .cms, ext: String = "", headers: [String: String] = [:], playUrl: String = "", configID: String = "",
-         categories: [String] = [], changeable: Bool = true, quickSearch: Bool = true, timeout: Double = 0) {
+         categories: [String] = [], changeable: Bool = true, quickSearch: Bool = true, timeout: Double = 0,
+         filterable: Bool = true, playerType: Int = 0) {
         self.id = id
         self.name = name
         self.api = api
@@ -59,6 +65,8 @@ struct VODSource: Codable, Identifiable, Hashable {
         self.changeable = changeable
         self.quickSearch = quickSearch
         self.timeout = timeout
+        self.filterable = filterable
+        self.playerType = playerType
     }
 
     /// 请求超时：站点 timeout（秒）优先，否则用调用方给的默认值
@@ -85,10 +93,12 @@ struct VODSource: Codable, Identifiable, Hashable {
         changeable = (try? c.decode(Bool.self, forKey: .changeable)) ?? true
         quickSearch = (try? c.decode(Bool.self, forKey: .quickSearch)) ?? true
         timeout = (try? c.decode(Double.self, forKey: .timeout)) ?? 0
+        filterable = (try? c.decode(Bool.self, forKey: .filterable)) ?? true
+        playerType = (try? c.decode(Int.self, forKey: .playerType)) ?? 0
     }
 }
 
-/// 解析接口：前缀 + 剧集网页地址。type 0 网页嗅探 / 1 JSON / 2·3·4 聚合竞速
+/// 解析接口：前缀 + 剧集网页地址。type 0 网页嗅探 / 1 JSON；2·3·4 是聚合/插件类型，NPTV 不用
 struct VODParse: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
@@ -127,6 +137,18 @@ struct VODCategory: Codable, Hashable, Identifiable {
 struct VODEpisode: Codable, Hashable {
     var name: String
     var url: String
+    /// 2.6.12（A7）：剧集地址 `|User-Agent=…` 后缀拆出的请求头，播放时带上
+    var headers: [String: String] = [:]
+    init(name: String, url: String, headers: [String: String] = [:]) {
+        self.name = name; self.url = url; self.headers = headers
+    }
+    /// 旧数据没有 headers 字段也能读出来
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        name = (try? c.decode(String.self, forKey: .name)) ?? ""
+        url = (try? c.decode(String.self, forKey: .url)) ?? ""
+        headers = (try? c.decode([String: String].self, forKey: .headers)) ?? [:]
+    }
 }
 
 /// 一条播放线路（vod_play_from 里的一项）
@@ -196,9 +218,13 @@ struct VODFilter: Codable, Hashable {
             let fs: [VODFilter] = list.compactMap { f in
                 let key = VODText.str(f["key"])
                 guard !key.isEmpty else { return nil }
-                let opts: [Option] = ((f["value"] as? [[String: Any]]) ?? []).compactMap { o in
+                var opts: [Option] = ((f["value"] as? [[String: Any]]) ?? []).compactMap { o in
                     let n = VODText.str(o["n"])
                     return n.isEmpty ? nil : Option(n: n, v: VODText.str(o["v"]))
+                }
+                // 2.6.12（B1）：value 也可能是字符串数组 ["2024","2023"]，n=v=该字符串
+                if opts.isEmpty, let arr = f["value"] as? [Any] {
+                    opts = arr.map { VODText.str($0) }.filter { !$0.isEmpty }.map { Option(n: $0, v: $0) }
                 }
                 guard !opts.isEmpty else { return nil }
                 let name = VODText.str(f["name"])
@@ -621,7 +647,8 @@ enum CMSAPI {
         guard var c = URLComponents(string: b) ?? URLComponents(string: b.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? b) else { return nil }
         // 主机名被百分号编码过（旧数据）先解回来，否则 URLSession 报 -1000
         if let h = c.host, h.contains("%"), let dec = h.removingPercentEncoding { c.host = dec }
-        guard let host = c.host, !host.isEmpty, host.contains(".") || host == "localhost" else { return nil }
+        // 2.6.12（A9）：主机名只要非空就行——局域网主机名（如 nas）无点，IP地址也放行
+        guard c.host?.isEmpty == false else { return nil }
         if c.scheme == nil { c.scheme = "http" }
         let names = Set(params.map { $0.0 })
         var q = (c.queryItems ?? []).filter { !names.contains($0.name) }
@@ -639,6 +666,18 @@ enum CMSAPI {
         case .json: return false
         case .auto: return s.api.lowercased().contains("/at/xml") || s.api.lowercased().hasSuffix(".xml")
         }
+    }
+
+    /// 2.6.12（A1）：苹果CMS App 加密接口（api.php/app/）：NPTV 没有它的请求格式与解密，
+    /// 探测会静默失败；调用方遇到它要明确提示“App 加密接口暂不支持”，不要当普通 CMS 源测
+    static func isAppAPI(_ s: VODSource) -> Bool { isAppAPIURL(s.api) }
+    static func isAppAPIURL(_ s: String) -> Bool { normalize(s).lowercased().contains("api.php/app") }
+
+    /// 2.6.12（A10）：地址看起来像苹果CMS 采集接口（保存时判断要不要先试 TVBox 配置识别）
+    static func looksLikeCMSEndpoint(_ s: String) -> Bool {
+        let l = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return ["/provide/vod", "api.php/provide", "inc/api", "api_mac", "/api/vod", "api.php/app",
+                "ac=list", "ac=detail", "ac=videolist"].contains(where: { l.contains($0) })
     }
 
     /// 严格编码（只保留字母数字和 -._~）：type 4 的 id 经常本身就是带 ? & = 的网址
@@ -703,7 +742,7 @@ enum CMSAPI {
 
 /// 苹果CMS 接口返回内容解析：自动识别 JSON / XML
 enum CMSParser {
-    static func parse(_ data: Data, sourceID: UUID) throws -> VODPage {
+    static func parse(_ data: Data, sourceID: UUID, base: String? = nil) throws -> VODPage {
         guard let text = VODText.decode(data) else { throw VODError.unreadable }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if t.isEmpty { throw VODError.empty }
@@ -714,7 +753,7 @@ enum CMSParser {
         if t.hasPrefix("<") {
             if t.range(of: "<rss", options: .caseInsensitive) != nil || t.range(of: "<list", options: .caseInsensitive) != nil
                 || t.hasPrefix("<?xml") {
-                return try parseXML(Data(t.utf8), sourceID: sourceID)
+                return try parseXML(Data(t.utf8), sourceID: sourceID, base: base)
             }
             // 有的接口出错 / 失效时返回 HTML 页面（官网、跳转页）
             if isHTML(t) { throw VODError.html }
@@ -724,8 +763,9 @@ enum CMSParser {
         // JSONP / 前面有杂字符：从第一个 { 开始
         var body = t
         if !body.hasPrefix("{"), let i = body.firstIndex(of: "{") { body = String(body[i...]) }
-        if body.hasSuffix(");"), let j = body.lastIndex(of: "}") { body = String(body[...j]) }
-        return try parseJSON(Data(body.utf8), sourceID: sourceID)
+        // 2.6.12（B5）：始终截到最后一个 }——尾部带注释/统计代码等垃圾时，旧的 hasSuffix(");") 认不出，整包解析失败
+        if let j = body.lastIndex(of: "}") { body = String(body[...j]) }
+        return try parseJSON(Data(body.utf8), sourceID: sourceID, base: base)
     }
 
     /// 内容是不是网页（开头可能有 <!-- 注释 -->）
@@ -736,7 +776,7 @@ enum CMSParser {
 
     // MARK: JSON
 
-    static func parseJSON(_ data: Data, sourceID: UUID) throws -> VODPage {
+    static func parseJSON(_ data: Data, sourceID: UUID, base: String? = nil) throws -> VODPage {
         guard let obj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
               let root = obj as? [String: Any] else { throw VODError.unreadable }
         var p = VODPage()
@@ -750,19 +790,33 @@ enum CMSParser {
                 guard !id.isEmpty, !name.isEmpty else { return nil }
                 return VODCategory(id: id, name: name, parent: VODText.str(c["type_pid"]))
             }
+        } else if let clsDict = root["class"] as? [String: Any] {
+            // 2.6.12（A13）：class 也可能是字典 {"1": "电影"} / {"1": {"type_name": "电影"}}
+            p.categories = clsDict.compactMap { (k, v) -> VODCategory? in
+                let name: String
+                if let s = v as? String { name = s }
+                else if let d = v as? [String: Any] { name = VODText.str(d["type_name"]) }
+                else { return nil }
+                guard !name.isEmpty else { return nil }
+                return VODCategory(id: k, name: name, parent: "")
+            }.sorted { VODText.int($0.id, Int.max) < VODText.int($1.id, Int.max) }
         }
-        let list = (root["list"] as? [[String: Any]]) ?? (root["data"] as? [[String: Any]]) ?? []
-        p.items = list.compactMap { item(json: $0, sourceID: sourceID) }
+        // 2.6.12（A13）：data 也可能是嵌套字典 {"data": {"list": [...]}}
+        let list = (root["list"] as? [[String: Any]])
+            ?? (root["data"] as? [[String: Any]])
+            ?? ((root["data"] as? [String: Any])?["list"] as? [[String: Any]])
+            ?? []
+        p.items = list.compactMap { item(json: $0, sourceID: sourceID, base: base) }
         p.filters = VODFilter.parse(root["filters"])
         return p
     }
 
-    static func item(json v: [String: Any], sourceID: UUID) -> VODItem? {
+    static func item(json v: [String: Any], sourceID: UUID, base: String? = nil) -> VODItem? {
         let id = VODText.str(v["vod_id"])
         let name = VODText.str(v["vod_name"])
         guard !id.isEmpty, !name.isEmpty else { return nil }
         var it = VODItem(sourceID: sourceID, vodID: id, name: VODText.decodeEntities(name))
-        it.pic = fixPic(VODText.str(v["vod_pic"]))
+        it.pic = fixPic(VODText.str(v["vod_pic"]), base: base)
         it.typeName = VODText.str(v["type_name"])
         it.year = cleanYear(VODText.str(v["vod_year"]))
         it.area = VODText.str(v["vod_area"])
@@ -802,27 +856,50 @@ enum CMSParser {
         for raw in parts {
             let e = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if e.isEmpty { continue }
-            let segs = e.components(separatedBy: "$").map { $0.trimmingCharacters(in: .whitespaces) }
+            // 2.6.12（A7）：剧集地址可能带 |User-Agent=…|Referer=… 后缀，先拆出来当请求头
+            let pipe = e.components(separatedBy: "|")
+            let head = pipe[0].trimmingCharacters(in: .whitespaces)
+            var headers: [String: String] = [:]
+            for h in pipe.dropFirst() {
+                let kv = h.trimmingCharacters(in: .whitespaces)
+                if let i = kv.firstIndex(of: "=") ?? kv.firstIndex(of: ":") {
+                    let k = kv[..<i].trimmingCharacters(in: .whitespaces)
+                    let v = kv[kv.index(after: i)...].trimmingCharacters(in: .whitespaces)
+                    if !k.isEmpty, !v.isEmpty { headers[k] = v }
+                }
+            }
+            let segs = head.components(separatedBy: "$").map { $0.trimmingCharacters(in: .whitespaces) }
             var url = ""
             var name = ""
             if segs.count == 1 {
                 url = segs[0]
+            } else if let i = segs.firstIndex(where: { $0.contains("://") }) {
+                // 2.6.12（A8）：地址里可能含 $（签名 token）：从第一个带 :// 的段起，把剩余段用 $ 拼回
+                url = segs[i...].joined(separator: "$")
+                name = i == 0 ? "" : segs[0]
             } else {
-                // 地址是带 :// 的那一段；名字是第一段
-                if let u = segs.first(where: { $0.contains("://") }) { url = u } else { url = segs[1] }
-                name = segs[0] == url ? "" : segs[0]
+                url = segs[1]
+                name = segs[0]
             }
             if url.isEmpty { continue }
             if url.hasPrefix("//") { url = "https:" + url }
             if name.isEmpty { name = "第\(eps.count + 1)集" }
-            eps.append(VODEpisode(name: VODText.decodeEntities(name), url: url))
+            eps.append(VODEpisode(name: VODText.decodeEntities(name), url: url, headers: headers))
         }
         return eps
     }
 
-    static func fixPic(_ s: String) -> String {
+    /// 2.6.12（A6）：相对地址按源主机补全（base = 源的 api 地址，如 https://站/api.php/provide/vod/）
+    static func fixPic(_ s: String, base: String? = nil) -> String {
         var p = s.trimmingCharacters(in: .whitespacesAndNewlines)
         if p.hasPrefix("//") { p = "https:" + p }
+        if !p.lowercased().hasPrefix("http"), let b = base,
+           let bc = URLComponents(string: CMSAPI.normalize(b)), let host = bc.host, !host.isEmpty,
+           // 带 scheme 的值（mac://、data:、ftp://…）不是相对路径，不补全
+           !p.contains(":"), (p.hasPrefix("/") || p.contains("/")) {
+            let scheme = (bc.scheme ?? "https").lowercased()
+            p = scheme + "://" + host + (p.hasPrefix("/") ? p : "/" + p)
+        }
         // mac://xxx 这类苹果CMS 内部协议的图片地址不能用
         if !p.lowercased().hasPrefix("http") { return "" }
         return p
@@ -832,8 +909,8 @@ enum CMSParser {
 
     // MARK: XML
 
-    static func parseXML(_ data: Data, sourceID: UUID) throws -> VODPage {
-        let d = CMSXMLDelegate(sourceID: sourceID)
+    static func parseXML(_ data: Data, sourceID: UUID, base: String? = nil) throws -> VODPage {
+        let d = CMSXMLDelegate(sourceID: sourceID, base: base)
         let parser = XMLParser(data: data)
         parser.delegate = d
         let ok = parser.parse()
@@ -845,6 +922,8 @@ enum CMSParser {
 /// 苹果CMS XML：<rss><list page pagecount recordcount><video>…<dl><dd flag="">ep$url#…</dd></dl></video></list><class><ty id="1">电影</ty></class></rss>
 final class CMSXMLDelegate: NSObject, XMLParserDelegate {
     let sourceID: UUID
+    /// 2.6.12（A6）：源的 api 地址，海报相对路径按它补全
+    let base: String?
     var page = VODPage()
     private var text = ""
     private var video: [String: String]?
@@ -853,7 +932,7 @@ final class CMSXMLDelegate: NSObject, XMLParserDelegate {
     private var tyID = ""
     private var tyPID = ""
 
-    init(sourceID: UUID) { self.sourceID = sourceID }
+    init(sourceID: UUID, base: String? = nil) { self.sourceID = sourceID; self.base = base }
 
     func parser(_ parser: XMLParser, didStartElement name: String, namespaceURI: String?, qualifiedName: String?, attributes a: [String: String] = [:]) {
         text = ""
@@ -904,7 +983,7 @@ final class CMSXMLDelegate: NSObject, XMLParserDelegate {
         let name = v["name"] ?? ""
         guard !id.isEmpty, !name.isEmpty else { return }
         var it = VODItem(sourceID: sourceID, vodID: id, name: VODText.decodeEntities(name))
-        it.pic = CMSParser.fixPic(v["pic"] ?? "")
+        it.pic = CMSParser.fixPic(v["pic"] ?? "", base: base)
         it.typeName = v["type"] ?? ""
         it.year = CMSParser.cleanYear(v["year"] ?? "")
         it.area = v["area"] ?? ""
@@ -939,6 +1018,8 @@ struct TVBoxImport {
         var epg = ""
         var logo = ""
         var content: String? = nil
+        /// 2.6.12（A4）：原始 type（0 = 直链；非 0 = 需先请求接口再解析列表，NPTV 暂不导入）
+        var type = 0
     }
     struct Repo: Hashable { var name: String; var url: String }
     /// 2.5.0：配置根级 flags（VIP 线路名）、ads（广告主机）、hosts（a=b 主机映射）、doh（加密 DNS 服务器）
@@ -963,6 +1044,10 @@ struct TVBoxImport {
     /// type 4 远程爬虫站点数量（已导入）
     var remote = 0
     var skippedParses = 0
+    /// 2.6.12（A4）：type 非 0 的直播项数量（需先请求接口再解析出列表，NPTV 没有这套逻辑，已跳过）
+    var skippedLives = 0
+    /// 2.6.12（A2）：导入时实际请求验证通过的源 id（“可用”按这个数，不按解析数）
+    var verifiedIDs: Set<UUID> = []
     /// 配置里的去广告规则（rules 字段里带 hosts + regex 的），导入时存到本机，识别插播广告时优先用
     var adRules: [VODAdRule] = []
     var isRepoList: Bool { !repos.isEmpty && sources.isEmpty }
@@ -1068,7 +1153,7 @@ enum TVBoxConfig {
         hay.range(of: needle, options: .backwards)
     }
 
-    /// 去掉 // 和 /* */ 注释、行尾 #注释不处理；字符串里的 // （网址）保留；顺便去掉 } ] 前多余的逗号
+    /// 去掉 // 和 /* */ 注释、行首 # 注释；字符串里的 // （网址）保留；顺便去掉 } ] 前多余的逗号
     static func stripComments(_ s: String) -> String {
         var out = [Character]()
         out.reserveCapacity(s.count)
@@ -1076,6 +1161,8 @@ enum TVBoxConfig {
         var i = 0
         var inStr = false
         var quote: Character = "\""
+        // 2.6.12（B2）：行首 # 是行注释（只认行首，URL 里的 #fragment 在字符串里，不动）
+        var atLineStart = true
         while i < c.count {
             let ch = c[i]
             if inStr {
@@ -1087,7 +1174,11 @@ enum TVBoxConfig {
             }
             if ch == "\"" || ch == "'" {
                 inStr = true; quote = ch
-                out.append(ch); i += 1; continue
+                out.append(ch); i += 1; atLineStart = false; continue
+            }
+            if atLineStart, ch == "#" {
+                while i < c.count, c[i] != "\n" { i += 1 }
+                continue
             }
             if ch == "/", i + 1 < c.count, c[i + 1] == "/" {
                 while i < c.count, c[i] != "\n" { i += 1 }
@@ -1106,6 +1197,7 @@ enum TVBoxConfig {
                 if j >= 0, out[j] == "," { out.remove(at: j) }
             }
             out.append(ch)
+            if ch == "\n" { atLineStart = true } else if !ch.isWhitespace { atLineStart = false }
             i += 1
         }
         return String(out)
@@ -1138,10 +1230,14 @@ enum TVBoxConfig {
             let changeable = VODText.int(s["changeable"], 1) != 0
             let quick = VODText.int(s["quickSearch"], 1) != 0
             let timeout = Double(VODText.int(s["timeout"], 0))
+            // 2.6.12（A5）：站点 filterable / playerType 只影响界面与记录，不改变播放内核
+            let filterable = VODText.int(s["filterable"], 1) != 0
+            let playerType = VODText.int(s["playerType"], 0)
             func decorate(_ x: VODSource) -> VODSource {
                 var y = x
                 y.headers = hdr; y.playUrl = playUrl; y.categories = cats
                 y.changeable = changeable; y.quickSearch = quick; y.timeout = timeout > 0 ? timeout : 0
+                y.filterable = filterable; y.playerType = playerType
                 return y
             }
             func add(_ src0: VODSource) {
@@ -1183,9 +1279,9 @@ enum TVBoxConfig {
         for p in (root["parses"] as? [[String: Any]]) ?? [] {
             let type = VODText.int(p["type"], -1)
             let url = VODText.str(p["url"])
-            // type 0 网页嗅探 / 1 JSON / 2·4 聚合竞速保留；type 3 聚合（url=Web）和
-            // 127.0.0.1 本地代理（安卓端本地服务，iOS 没有）不当普通解析导入
-            guard (0...4).contains(type), url.lowercased() != "web",
+            // 2.6.12（A3）：只有 type 0 网页嗅探 / 1 JSON 播放时真会用；type 2/3/4 是聚合/插件类型，
+            // 本身不发请求（竞速就是聚合），导入后也不计入可用解析数，免得计数虚高
+            guard (0...1).contains(type), url.lowercased() != "web",
                   let full = resolve(url, base: base), full.lowercased().hasPrefix("http"), !CMSAPI.isLocal(full) else {
                 r.skippedParses += 1
                 continue
@@ -1200,7 +1296,9 @@ enum TVBoxConfig {
             r.parses.append(VODParse(name: name.isEmpty ? (URL(string: full)?.host ?? full) : name, url: full,
                                      type: type, headers: headers, flags: flags, click: VODText.str(p["click"])))
         }
-        r.lives = lives(root["lives"], base: base)
+        let lv = lives(root["lives"], base: base)
+        r.lives = lv.lives
+        r.skippedLives = lv.skipped
         if let rules = root["rules"] as? [[String: Any]] { r.adRules = VODAdRules.fromConfig(rules) }
         // 2.5.0：根级 flags / ads / hosts / doh
         r.flags = strings(root["flags"])
@@ -1241,11 +1339,12 @@ enum TVBoxConfig {
 
     // MARK: lives
 
-    /// 配置里的 lives：
+    /// 配置里的 lives：返回直链直播项 + 跳过的非 0 type 项数
     /// - 新版 [{name, url, ua, referer/header, epg, logo}]，url 可能是 proxy://do=live&type=txt&ext=<base64 或地址>
     /// - 旧版 [{group, channels:[{name, urls:[…]}]}]：全部合成一个 M3U 文本（content），导入时存本地文件再订阅
-    static func lives(_ v: Any?, base: URL?) -> [TVBoxImport.Live] {
+    static func lives(_ v: Any?, base: URL?) -> (lives: [TVBoxImport.Live], skipped: Int) {
         var out: [TVBoxImport.Live] = []
+        var skipped = 0
         var m3u: [String] = []
         for l in (v as? [[String: Any]]) ?? [] {
             if let chans = l["channels"] as? [[String: Any]] {
@@ -1263,6 +1362,10 @@ enum TVBoxConfig {
             }
             let raw = VODText.str(l["url"])
             let name0 = VODText.str(l["name"])
+            // 2.6.12（A4）：type 非 0 的直播项要先请求接口再解析出列表，NPTV 没有这套逻辑；
+            // 当直链导入会静默失败（订阅加了但没频道），这里直接跳过并计数
+            let liveType = VODText.int(l["type"], 0)
+            if liveType != 0 { skipped += 1; continue }
             var ua = VODText.str(l["ua"])
             let hdr = headerDict(l["header"])
             if ua.isEmpty { ua = hdr.first { $0.key.lowercased() == "user-agent" }?.value ?? "" }
@@ -1289,7 +1392,7 @@ enum TVBoxConfig {
         if !m3u.isEmpty {
             out.append(.init(name: "TVBox 直播", url: "", content: "#EXTM3U\n" + m3u.joined(separator: "\n") + "\n"))
         }
-        return out
+        return (out, skipped)
     }
 
     enum ProxyLive: Equatable { case url(String), content(String), none }
@@ -1297,14 +1400,29 @@ enum TVBoxConfig {
     /// proxy://do=live&type=txt&ext=<base64(地址或内容)> / ext=<地址>
     static func proxyLive(_ s: String, base: URL?) -> ProxyLive {
         let body = String(s.dropFirst("proxy://".count))
+        // 2.6.12（B3）：ext 经常是未编码的原始 URL 且自带查询参数（…?type=m3u&token=abc），
+        // 先按 & 切会把 ext 截断；先取 ext= 后的整段，其他参数只从 ext 之前那段里取
         var params: [String: String] = [:]
-        for pair in body.components(separatedBy: "&") {
-            guard let eq = pair.firstIndex(of: "=") else { continue }
-            let k = String(pair[..<eq]).lowercased()
-            let v = String(pair[pair.index(after: eq)...])
-            params[k] = v.removingPercentEncoding ?? v
+        var extRaw: String?
+        if let r = body.range(of: "ext=", options: [.caseInsensitive]) {
+            extRaw = String(body[r.upperBound...])
+            let head = String(body[..<r.lowerBound])
+            for pair in head.components(separatedBy: "&") {
+                guard let eq = pair.firstIndex(of: "=") else { continue }
+                let k = String(pair[..<eq]).lowercased()
+                let v = String(pair[pair.index(after: eq)...])
+                params[k] = v.removingPercentEncoding ?? v
+            }
+        } else {
+            for pair in body.components(separatedBy: "&") {
+                guard let eq = pair.firstIndex(of: "=") else { continue }
+                let k = String(pair[..<eq]).lowercased()
+                let v = String(pair[pair.index(after: eq)...])
+                params[k] = v.removingPercentEncoding ?? v
+            }
         }
-        guard params["do"]?.lowercased() == "live" || params["do"] == nil, let ext = params["ext"], !ext.isEmpty else { return .none }
+        let ext = (extRaw?.removingPercentEncoding ?? extRaw) ?? params["ext"] ?? ""
+        guard params["do"]?.lowercased() == "live" || params["do"] == nil, !ext.isEmpty else { return .none }
         if let u = resolve(ext, base: base), u.lowercased().hasPrefix("http") { return CMSAPI.isLocal(u) ? .none : .url(u) }
         guard let dec = base64Text(ext), !dec.isEmpty else { return .none }
         let t = dec.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1336,7 +1454,8 @@ enum TVBoxConfig {
         guard !t.isEmpty, !t.hasPrefix("{"), !t.hasPrefix("[") else { return nil }
         guard let full = resolve(t, base: base), full.lowercased().hasPrefix("http"), !CMSAPI.isLocal(full) else { return nil }
         let l = full.lowercased()
-        let hints = ["/provide/vod", "api.php/provide", "inc/api", "api_mac", "/api/vod", "api.php/app", "ac=list", "ac=detail", "ac=videolist"]
+        // 2.6.12（A1）：api.php/app 不再当 CMS 采集地址（App 加密接口，NPTV 没有请求格式与解密）
+        let hints = ["/provide/vod", "api.php/provide", "inc/api", "api_mac", "/api/vod", "ac=list", "ac=detail", "ac=videolist"]
         guard hints.contains(where: { l.contains($0) }) else { return nil }
         // .js / .py / .jar 是脚本或插件，不是接口
         if l.hasSuffix(".js") || l.hasSuffix(".py") || l.hasSuffix(".jar") { return nil }

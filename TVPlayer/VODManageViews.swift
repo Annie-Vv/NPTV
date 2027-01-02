@@ -497,7 +497,11 @@ struct VODSourcesView: View {
         let tls = count { $0.message == "tls" }
         let timeout = count { $0.message == "timeout" }
         let http = count { $0.message.hasPrefix("HTTP") }
-        let other = dead.count - html - tls - timeout - http
+        // 2.6.12（B4）：DNS / 连接失败单独立类；A1：App 加密接口暂不支持
+        let dns = count { $0.message == "dns" }
+        let conn = count { $0.message == "conn" }
+        let appapi = count { $0.message == "appapi" }
+        let other = dead.count - html - tls - timeout - http - dns - conn - appapi
         return GlassSection {
             HStack(spacing: 14) {
                 stat(L("可用"), ok.count, .green)
@@ -506,7 +510,8 @@ struct VODSourcesView: View {
             }
             .frame(maxWidth: .infinity)
             if !dead.isEmpty {
-                let parts = [(L("返回网页"), html), ("HTTP", http), (L("超时"), timeout), ("TLS", tls), (L("其他"), other)]
+                let parts = [(L("返回网页"), html), ("HTTP", http), (L("超时"), timeout), ("TLS", tls),
+                             (L("DNS 解析失败"), dns), (L("无法连接"), conn), (L("App 加密接口暂不支持"), appapi), (L("其他"), other)]
                     .filter { $0.1 > 0 }.map { "\($0.0) \($0.1)" }
                 Text(parts.joined(separator: " · ")).font(.caption).foregroundColor(.secondary)
                 Button(role: .destructive) { confirmDead = true } label: {
@@ -705,13 +710,19 @@ struct VODSourceEditView: View {
 
     private var configSummary: String {
         guard let r = pendingConfig else { return "" }
-        var lines = [LF("可用影视源 %@ 个，解析接口 %@ 个，直播源 %@ 个",
-                        "\(r.sources.count)", "\(r.parses.count)", "\(r.lives.count)")]
+        // 2.6.12（A2）：已验证的可播数，未验证的单独列（type 0/1 死站不再数成可用；远程爬虫导入后按需验证）
+        let verified = r.verifiedIDs.count
+        let unverified = r.sources.filter { !$0.isT4 && !r.verifiedIDs.contains($0.id) }.count
+        var lines = [LF("可用影视源 %@ 个（已验证），未验证 %@ 个，解析接口 %@ 个，直播源 %@ 个",
+                        "\(verified)", "\(unverified)", "\(r.parses.count)", "\(r.lives.count)")]
         if r.skippedSites > 0 {
             lines.append(LF("另有 %@ 个 jar / js 插件站点，iOS 无法运行，会跳过", "\(r.skippedSites)"))
         }
         if r.skippedParses > 0 {
-            lines.append(LF("已跳过 %@ 个本地代理 / 聚合解析（iOS 用不了）", "\(r.skippedParses)"))
+            lines.append(LF("已跳过 %@ 个聚合 / 本地代理解析（iOS 用不了）", "\(r.skippedParses)"))
+        }
+        if r.skippedLives > 0 {
+            lines.append(LF("已跳过 %@ 个需先请求接口再解析的直播项（type 非 0，iOS 暂不支持）", "\(r.skippedLives)"))
         }
         lines.append(L("导入后不会把这个配置地址存成影视源，而是记成「配置订阅」，以后自动同步。"))
         return lines.joined(separator: "\n")
@@ -726,8 +737,14 @@ struct VODSourceEditView: View {
         do {
             let data = try await VODService.fetchConfig(u)
             var r = try TVBoxConfig.parse(data, base: u, key: key)
-            if r.isRepoList { return false }
+            // 2.6.12（A10）：多仓列表不是单个源，提示去导入页选仓库
+            if r.isRepoList {
+                result = VODService.Ping(ok: false, ms: 0, total: 0, message: "repolist")
+                return false
+            }
             if !r.salvagedIDs.isEmpty { r = await VODService.verifySalvaged(r) }
+            // 2.6.12（A2）：导入屏“可用”按实际验证数，不按解析数
+            r = await VODService.verifyImportSources(r)
             pendingConfig = r
             showConfigConfirm = true
             return true
@@ -760,9 +777,20 @@ struct VODSourceEditView: View {
     }
 
     private func save() {
-        if source == nil && TVBoxConfig.looksLikeConfig(trimmed) {
+        // 2.6.12（A1）：App 加密接口（api.php/app/）NPTV 没有请求格式与解密，
+        // 明确提示“暂不支持”，不要存成一个永远测不通的源
+        if source == nil && CMSAPI.isAppAPIURL(trimmed) {
+            result = VODService.Ping(ok: false, ms: 0, total: 0, message: "appapi")
+            return
+        }
+        // 2.6.12（A10）：保存时也像 test() 一样兜底识别 TVBox 配置
+        // （.php / 裸路径配置地址：looksLikeConfig 只认 .jpg/.json/.txt 等后缀，
+        // 这类地址 save() 以前直接存成源，永远测不通）
+        if source == nil && !CMSAPI.looksLikeCMSEndpoint(trimmed) {
             Task {
                 if await detectConfig() { return }
+                // 多仓列表不是单个源，提示去导入页选仓库，不存成源
+                if result?.message == "repolist" { return }
                 saveAsSource()
             }
             return
@@ -773,11 +801,12 @@ struct VODSourceEditView: View {
     private func saveAsSource() {
         if let _ = source {
             let d = draft()
-            if vod.sources.contains(where: { CMSAPI.normalize($0.api) == CMSAPI.normalize(d.api) && $0.id != d.id }) { dupe = true; return }
+            // 2.6.12（B6）：编辑时去重也按“地址 + ext”（同 api 不同 ext 的 type 4 源是两个源）
+            if vod.sources.contains(where: { $0.id != d.id && VODStore.sameSource($0, api: d.api, ext: d.ext) }) { dupe = true; return }
             vod.update(d)
             if let r = result { vod.status[d.id] = r }
         } else {
-            guard vod.addSource(name: name, api: trimmed, format: format, searchable: searchable) else { dupe = true; return }
+            guard vod.addSource(name: name, api: trimmed, format: format, searchable: searchable, ext: draft().ext) else { dupe = true; return }
             if var s = vod.sources.last {
                 let d = draft()
                 s.headers = d.headers; s.playUrl = d.playUrl; s.timeout = d.timeout
@@ -958,7 +987,10 @@ struct VODImportView: View {
 
     @ViewBuilder private func previewSection(_ r: TVBoxImport) -> some View {
         GlassSection {
-            Text(LF("%@ 个可用影视源，已跳过 %@ 个安卓插件源", "\(r.sources.count)", "\(r.skippedSites)"))
+            // 2.6.12（A2）：“可用”按实际验证数，未验证的单独列（type 0/1 死站不再数成可用）
+            let verified = r.verifiedIDs.count
+            let unverified = r.sources.filter { !$0.isT4 && !r.verifiedIDs.contains($0.id) }.count
+            Text(LF("%@ 个可用影视源（已验证），%@ 个未验证，已跳过 %@ 个安卓插件源", "\(verified)", "\(unverified)", "\(r.skippedSites)"))
                 .font(.subheadline.weight(.semibold))
             if r.sources.isEmpty && (!r.parses.isEmpty || !r.lives.isEmpty) {
                 Text(LF("没有可直接导入的影视源，但可以导入下面的 %@ 个解析接口和 %@ 个直播源",
@@ -998,14 +1030,22 @@ struct VODImportView: View {
                     Toggle(LF("导入 %@ 个解析接口", "\(r.parses.count)"), isOn: $importParses)
                 }
                 if r.skippedParses > 0 {
-                    Text(LF("已跳过 %@ 个无效解析接口（本地代理 / 聚合 Web，iOS 用不了；网页嗅探解析已支持并保留）", "\(r.skippedParses)"))
+                    // 2.6.12（A3）：type 2/3/4 聚合/插件解析不导入（本身不发请求）
+                    Text(LF("已跳过 %@ 个聚合 / 本地代理解析接口（iOS 用不了；网页嗅探 / JSON 解析已支持并保留）", "\(r.skippedParses)"))
                         .font(.footnote).foregroundColor(.secondary)
                 }
             } header: { Text(L("解析接口")) }
         }
-        if !r.lives.isEmpty {
+        if !r.lives.isEmpty || r.skippedLives > 0 {
             GlassSection {
-                Toggle(LF("把 %@ 个直播源加到订阅", "\(r.lives.count)"), isOn: $importLives)
+                if !r.lives.isEmpty {
+                    Toggle(LF("把 %@ 个直播源加到订阅", "\(r.lives.count)"), isOn: $importLives)
+                }
+                // 2.6.12（A4）：type 非 0 的直播项需先请求接口再解析列表，iOS 暂不支持
+                if r.skippedLives > 0 {
+                    Text(LF("已跳过 %@ 个需先请求接口再解析的直播项（type 非 0，iOS 暂不支持）", "\(r.skippedLives)"))
+                        .font(.footnote).foregroundColor(.secondary)
+                }
                 ForEach(r.lives, id: \.self) { l in
                     VStack(alignment: .leading, spacing: 1) {
                         Text(l.name).font(.caption)
@@ -1063,6 +1103,8 @@ struct VODImportView: View {
             var r = try TVBoxConfig.parse(data, base: base, key: key)
             // 插件站点里转换出来的CMS接口：先实际请求确认能用
             if !r.salvagedIDs.isEmpty { r = await VODService.verifySalvaged(r) }
+            // 2.6.12（A2）：导入屏“可用”按实际验证数，不按解析数
+            r = await VODService.verifyImportSources(r)
             parsedBase = base
             // 没有可用影视源时，直播源默认勾上（不然导入等于什么都没导）
             importLives = r.sources.isEmpty && !r.lives.isEmpty

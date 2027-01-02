@@ -434,6 +434,12 @@ enum VODErrorText {
         case "tls": return L("TLS 失败")
         case "cert": return L("证书问题")
         case "nosearch": return L("不支持搜索")
+        // 2.6.12（A1）：App 加密接口暂不支持（B4：DNS / 连接失败单独立类）
+        case "appapi": return L("App 加密接口暂不支持")
+        case "dns": return L("DNS 解析失败")
+        case "conn": return L("无法连接")
+        // 2.6.12（A10）：多仓列表，请去“导入 TVBox 配置”页选仓库
+        case "repolist": return L("这是多仓配置，请去“导入 TVBox 配置”页选择一个仓库")
         default: return p.message.hasPrefix("HTTP") ? p.message : L("失败")
         }
     }
@@ -688,12 +694,15 @@ struct VODHomeView: View {
                 chips(kids, selected: model.sub, small: true) { model.selectSub($0, source: s) }
             }
             // 2.5.0：type 4 筛选（首页 filters，每个筛选项一行）
-            ForEach(model.currentFilters, id: \.key) { f in
-                chips(f.values.map { VODCategory(id: $0.v, name: $0.n, parent: "") },
-                      selected: model.selected[f.key] ?? f.defaultValue, small: true) { model.setFilter(f.key, $0, source: s) }
+            // 2.6.12（A5）：站点 filterable=false 时不显示筛选行（配置作者的意思：这个站没有筛选）
+            if s.filterable {
+                ForEach(model.currentFilters, id: \.key) { f in
+                    chips(f.values.map { VODCategory(id: $0.v, name: $0.n, parent: "") },
+                          selected: model.selected[f.key] ?? f.defaultValue, small: true) { model.setFilter(f.key, $0, source: s) }
+                }
             }
             // 苹果CMS：当前页筛选（只筛已加载的影片）
-            if !s.isT4, !model.items.isEmpty { localFilterBar }
+            if s.filterable, !s.isT4, !model.items.isEmpty { localFilterBar }
         }
         .padding(.vertical, 6)
     }

@@ -416,7 +416,7 @@ enum VODService {
                 // echproxy 中转最后一层（用户自填 Worker 地址才启用）
                 guard VODDoH.relayEndpoint != nil else { throw error }
                 let d = try await VODDoH.relayFetch(base, timeout: leg(min(5, timeout)))
-                var pg = try CMSParser.parse(d, sourceID: s.id)
+                var pg = try CMSParser.parse(d, sourceID: s.id, base: s.api)
                 if s.isT4 { pg = t4Fix(pg) }
                 VODLog.i("接口", "\(s.name)：echproxy 中转救回")
                 return (pg, "relay")
@@ -440,11 +440,11 @@ enum VODService {
         if let target = htmlRedirect(d, base: u), target.absoluteString != u.absoluteString,
            target.host?.lowercased() == u.host?.lowercased(),
            let d2 = try? await VODDoH.fetch(target, timeout: min(timeout, 5)), d2.count < 524288 {
-            var pg = try CMSParser.parse(d2, sourceID: s.id)
+            var pg = try CMSParser.parse(d2, sourceID: s.id, base: s.api)
             if s.isT4 { pg = t4Fix(pg) }
             return pg
         }
-        var pg = try CMSParser.parse(d, sourceID: s.id)
+        var pg = try CMSParser.parse(d, sourceID: s.id, base: s.api)
         if s.isT4 { pg = t4Fix(pg) }
         VODLog.i("接口", "\(s.name)：DoH-IP 通道 \(pg.items.count) 部 · 分类 \(pg.categories.count) 个 · 共 \(pg.total)")
         return pg
@@ -453,7 +453,7 @@ enum VODService {
     /// 网页通道取数并解析
     private static func webPage(_ s: VODSource, _ u: URL, timeout: TimeInterval) async throws -> VODPage {
         guard let d = await VODWebFetch.fetch(u, timeout: timeout), !d.isEmpty else { throw VODError.timeout }
-        var pg = try CMSParser.parse(d, sourceID: s.id)
+        var pg = try CMSParser.parse(d, sourceID: s.id, base: s.api)
         if s.isT4 { pg = t4Fix(pg) }
         VODLog.i("接口", "\(s.name)：网页通道 \(pg.items.count) 部 · 分类 \(pg.categories.count) 个 · 共 \(pg.total)")
         return pg
@@ -470,7 +470,7 @@ enum VODService {
             if let d2 = try? await get(target, timeout: min(timeout, 6), headers: h, ua: ua).0, d2.count < 524288 { d = d2 }
         }
         do {
-            var pg = try CMSParser.parse(d, sourceID: s.id)
+            var pg = try CMSParser.parse(d, sourceID: s.id, base: s.api)
             if s.isT4 { pg = t4Fix(pg) }
             VODLog.i("接口", "\(s.name)：\(pg.items.count) 部 · 分类 \(pg.categories.count) 个 · 第 \(pg.page)/\(pg.pageCount) 页 · 共 \(pg.total)")
             return pg
@@ -682,8 +682,15 @@ enum VODService {
             if isTLS(e.code) {
                 return (false, nil, "tls")
             }
-            // DNS / 连接失败等其他网络错误：reasonKey 只认上面几个 token，归入超时桶
-            return (false, nil, "timeout")
+            // 2.6.12（B4）：DNS / 连接失败单独立类，不归进“超时”桶
+            switch e.code {
+            case .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .networkConnectionLost:
+                return (false, nil, "dns")
+            case .notConnectedToInternet, .internationalRoamingOff, .callIsActive, .dataNotAllowed:
+                return (false, nil, "conn")
+            default:
+                return (false, nil, "conn")
+            }
         } catch {
             return (false, nil, "timeout")
         }
@@ -863,7 +870,7 @@ enum VODService {
         let t0 = Date()
         do {
             let d = try await VODDoH.relayFetch(CMSAPI.probeURL(s) ?? URL(string: CMSAPI.normalize(s.api))!, timeout: timeout)
-            let pg = try CMSParser.parse(d, sourceID: s.id)
+            let pg = try CMSParser.parse(d, sourceID: s.id, base: s.api)
             if !pg.items.isEmpty || !pg.categories.isEmpty || pg.total > 0 {
                 VODLog.i("检测", "\(s.name)：ech-wk 中转救回（\(VODLog.ms(t0)) ms）")
                 return Ping(ok: true, ms: VODLog.ms(t0), total: max(pg.total, pg.items.count),
@@ -893,6 +900,11 @@ enum VODService {
                 VODProbeCache.Store.shared.clearRelayFirst(h)
             }
             return sampled
+        }
+        // 2.6.12（A1）：App 加密接口（api.php/app/）NPTV 没有它的请求格式与解密，
+        // 不走整条流水线：直接失败并提示“App 加密接口暂不支持”
+        if CMSAPI.isAppAPI(s) {
+            return await finish(Ping(ok: false, ms: 0, total: 0, message: "appapi"))
         }
         // 中转优先：这台主机直连失败过（中转救回过），跳过直连/备用/网页直接走中转；
         // 中转失败直接返回，不再回头试直连
@@ -937,7 +949,7 @@ enum VODService {
                 let legT0 = Date()
                 do {
                     let d = try await VODDoH.fetchByName(url, timeout: 3)
-                    var pg = try CMSParser.parse(d, sourceID: s.id)
+                    var pg = try CMSParser.parse(d, sourceID: s.id, base: s.api)
                     if s.isT4 { pg = t4Fix(pg) }
                     guard !pg.items.isEmpty || !pg.categories.isEmpty || pg.total > 0 else {
                         return (1, Ping(ok: false, ms: VODLog.ms(legT0), total: 0, message: "empty"))
@@ -1087,10 +1099,12 @@ enum VODService {
     /// 3. 再按顺序试用户配置的解析接口（前缀 + 地址），从 {"url": …} 里取真实地址，同样预检
     /// 4. 都不行：.failed
     static func resolve(_ raw: String, parses: [VODParse], source: VODSource? = nil, flag: String = "",
-                        timeout: TimeInterval = 8) async -> Resolved {
+                        timeout: TimeInterval = 8, extraHeaders: [String: String] = [:]) async -> Resolved {
         var url = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // 2.5.0：站点 header 同时作为播放请求头（爬虫 play 返回的 header 优先）
         var extra: [String: String] = source?.headers ?? [:]
+        // 2.6.12（A7）：剧集地址 |User-Agent=… 后缀拆出的请求头，优先于站点 header
+        extra.merge(extraHeaders) { _, b in b }
         let timeout = source?.requestTimeout(timeout) ?? timeout
         if let s = source, s.isT4 {
             guard let r = await t4Play(s, id: url, flag: flag, timeout: timeout) else {
@@ -1342,7 +1356,7 @@ enum VODService {
     }
 
     /// resolve 的缓存版：打开详情时预热解析过的，点击时直接用
-    static func resolveCached(_ raw: String, parses: [VODParse], source: VODSource?, flag: String) async -> Resolved {
+    static func resolveCached(_ raw: String, parses: [VODParse], source: VODSource?, flag: String, extraHeaders: [String: String] = [:]) async -> Resolved {
         // 这一集在这条线路上已知失效（源站 404 / 410，30 分钟内）：不再请求
         if let why = VODDead.shared.reason(raw, source: source, flag: flag) {
             VODLog.w("地址", "线路 \(flag) 这一集已知失效（\(why)），跳过")
@@ -1354,7 +1368,7 @@ enum VODService {
             return .media(p)
         }
         let t = memo.task(k) {
-            Task { await VODService.resolve(raw, parses: parses, source: source, flag: flag) }
+            Task { await VODService.resolve(raw, parses: parses, source: source, flag: flag, extraHeaders: extraHeaders) }
         }
         let r = await t.value
         memo.finish(k, r)
@@ -1459,6 +1473,28 @@ enum VODService {
         x.salvaged = max(x.salvaged - bad.count, 0)
         x.skippedSites += bad.count
         VODLog.i("配置", "转换的接口：\(cands.count - bad.count) 个可用，\(bad.count) 个不可用（已跳过）")
+        return x
+    }
+
+    /// 2.6.12（A2）：导入屏“可用影视源”改按实际验证数——把全部非 t4 源并发 ping 一次（6 秒超时），
+    /// 通过的记进 verifiedIDs；未通过的不计入可用、也不删（type 0/1 死站只是“未验证”，仍可手动留着）
+    static func verifyImportSources(_ r: TVBoxImport) async -> TVBoxImport {
+        let cands = r.sources.filter { !$0.isT4 }
+        guard !cands.isEmpty else { return r }
+        let good: Set<UUID> = await withTaskGroup(of: (UUID, Bool).self) { g -> Set<UUID> in
+            for s in cands {
+                g.addTask {
+                    let p = await ping(s, timeout: 6)
+                    return (s.id, p.ok)
+                }
+            }
+            var out = Set<UUID>()
+            for await x in g where x.1 { out.insert(x.0) }
+            return out
+        }
+        var x = r
+        x.verifiedIDs = good
+        VODLog.i("配置", "导入源验证：\(good.count)/\(cands.count) 个可用")
         return x
     }
 

@@ -230,7 +230,7 @@ final class VODPlayback: ObservableObject, Identifiable {
         }
         if let r = nextReady, r.episode != e || r.line != curLine || Date().timeIntervalSince(r.at) >= 600 { nextReady = nil }
         task = Task { [weak self] in
-            let r = await VODService.resolveCached(ep.url, parses: parses, source: src, flag: flag)
+            let r = await VODService.resolveCached(ep.url, parses: parses, source: src, flag: flag, extraHeaders: ep.headers)
             guard let self = self, !Task.isCancelled, self.episode == e, self.line == curLine else { return }
             switch r {
             case .media(let m):
