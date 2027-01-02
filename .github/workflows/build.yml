@@ -60,9 +60,10 @@ jobs:
           pod install
       - name: Build
         run: |
+          set -o pipefail
           xcodebuild -workspace NPTV.xcworkspace -scheme NPTV -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" COMPILER_INDEX_STORE_ENABLE=NO build > build.log 2>&1 || { grep -E "error:" build.log | sort -u | head -60; tail -40 build.log; exit 1; }
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" COMPILER_INDEX_STORE_ENABLE=NO build 2>&1 | tee build.log || { grep -E "error:" build.log | sort -u | head -60; tail -40 build.log; exit 1; }
           grep -c "warning:" build.log || true
       - name: Package unsigned IPA
         run: |
